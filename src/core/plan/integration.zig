@@ -1,0 +1,688 @@
+//! core/plan/integration.zig — Plan state & orchestration extracted from agent.zig
+//!
+//! Encapsulates all plan-related state (legacy watchdog + structured planning)
+//! and orchestration logic that was previously inlined in AgentLoop.
+//! This module owns:
+//!   - Plan lifecycle (set, clear, detect, restore)
+//!   - Progress tracking
+//!   - Plan watchdog enforcement (end_turn directive injection)
+//!   - Plan detection in response text
+//!   - PlanStore initialization/deinitialization
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const plan_mod = @import("types.zig");
+const plan_parser = @import("parser.zig");
+const plan_executor = @import("executor.zig");
+const plan_store_mod = @import("store.zig");
+const cas_mod = @import("../cas.zig");
+const config_mod = @import("../config.zig");
+const utils = @import("../utils.zig");
+const prompts_mod = @import("../prompts.zig");
+const main = @import("../../main.zig");
+
+/// Result of plan watchdog check at end_turn.
+pub const WatchdogAction = enum {
+    /// Inject directive and continue loop.
+    continue_loop,
+    /// Watchdog cap reached — clear plan and exit loop.
+    exit_loop,
+    /// Plan not active or plan-only request — proceed normally.
+    no_action,
+};
+
+/// Consolidated plan state, previously spread across 14+ fields in AgentLoop.
+pub const PlanState = struct {
+    alloc: Allocator,
+
+    // -- Legacy plan watchdog state --
+
+    /// Whether a plan commitment has been detected in model output.
+    plan_active: bool = false,
+    /// Fixed buffer for plan summary text.
+    plan_summary_buf: [160]u8 = undefined,
+    /// Length of valid data in plan_summary_buf.
+    plan_summary_len: usize = 0,
+    /// How many consecutive acts the model emitted text without executing tools.
+    plan_procrastination_count: usize = 0,
+    /// Maximum allowed procrastination acts before watchdog intervenes.
+    plan_procrastination_cap: usize = 2,
+    /// Flag indicating that a plan has been requested to break an action loop;
+    /// if the model returns text without tool execution, prompts the model to execute step 1.
+    plan_execution_pending: bool = false,
+    /// Consecutive watchdog directives injected while model keeps answering in text.
+    /// Caps at 2 to prevent infinite looping.
+    plan_watchdog_retries: usize = 0,
+    /// Number of times the agent has prompted the model to formulate a plan
+    /// and execute next step to recover from an action loop in the current turn.
+    loop_plan_retries: usize = 0,
+
+    // --: Structured Planning System --
+
+    /// Structured plan (replaces plan_active/plan_summary_buf when enabled).
+    current_plan: ?plan_mod.Plan = null,
+    /// Current step index being executed.
+    current_step_idx: usize = 0,
+    /// Plan execution context.
+    plan_ctx: plan_executor.ExecutionContext = .{},
+    /// Plan store for cross-turn persistence.
+    plan_store: ?*plan_store_mod.PlanStore = null,
+    /// Drift score tracker.
+    plan_drift_score: f64 = 0.0,
+    /// Enable structured planning (config-gated; default: true, overridable via /plan).
+    enable_structured_planning: bool = true,
+
+    // -- Progress tracking --
+
+    /// Progress summary from last act (injected as advisory before each new act).
+    progress_summary_buf: [512]u8 = undefined,
+    /// Length of valid data in progress_summary_buf.
+    progress_summary_len: usize = 0,
+
+    /// Initialize PlanState from config, optionally creating a PlanStore.
+    pub fn init(
+        alloc: Allocator,
+        io: std.Io,
+        config: *const config_mod.Config,
+        cas_ptr: *cas_mod.CAS,
+    ) PlanState {
+        var plan_store_ptr: ?*plan_store_mod.PlanStore = null;
+        if (config.enable_structured_planning) {
+            var plans_path_buf: [512]u8 = undefined;
+            const home_dir = utils.getEnvSlice("HOME") orelse ".";
+            const plans_dir = config.plans_dir orelse (std.fmt.bufPrint(&plans_path_buf, "{s}/.mini/plans", .{home_dir}) catch ".mini/plans");
+            const store = alloc.create(plan_store_mod.PlanStore) catch null;
+            if (store) |st| {
+                if (plan_store_mod.PlanStore.init(alloc, io, cas_ptr, plans_dir)) |val| {
+                    st.* = val;
+                    plan_store_ptr = st;
+                    main.stderrPrint("[agent] Plan Store initialized at: {s}\n", .{plans_dir});
+                } else |e| {
+                    main.stderrPrint("[agent] Warning: Failed to init PlanStore: {s}\n", .{@errorName(e)});
+                    alloc.destroy(st);
+                }
+            }
+        }
+
+        return .{
+            .alloc = alloc,
+            .enable_structured_planning = config.enable_structured_planning,
+            .plan_store = plan_store_ptr,
+        };
+    }
+
+    /// Release plan-related resources.
+    pub fn deinit(self: *PlanState) void {
+        if (self.plan_store) |ps| {
+            ps.deinit();
+            self.alloc.destroy(ps);
+            self.plan_store = null;
+        }
+        if (self.current_plan) |*p| {
+            p.deinit(self.alloc);
+            self.current_plan = null;
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Plan lifecycle methods (migrated from AgentLoop)
+    // -----------------------------------------------------------------------
+
+    pub fn setStructuredPlan(self: *PlanState, plan: plan_mod.Plan) void {
+        if (self.current_plan) |*p| {
+            p.deinit(self.alloc);
+        }
+        self.current_plan = plan;
+        self.plan_ctx = .{};
+        self.plan_drift_score = 0.0;
+        self.plan_active = true;
+        self.renderPlanDisplay();
+    }
+
+    /// Render the structured plan to the terminal UI.
+    ///
+    /// Previously the plan was only reported as a one-line stderr note
+    /// ("Structured plan detected: N steps") while step contents were
+    /// injected exclusively into LLM history, so the user never saw the
+    /// plan in the REPL. This writes the full step list via the active
+    /// TurnRenderer when available, falling back to stderr otherwise.
+    /// PSEUDOCODE:
+    //  1. Skip rendering entirely for subagents (no terminal UI attached)
+    //  2. Format header + numbered steps (with optional tool hints)
+    //  3. Write through current_renderer if present, else stderrPrint
+    pub fn renderPlanDisplay(self: *PlanState) void {
+        if (utils.isSubagent()) return;
+        const plan = &(self.current_plan orelse return);
+
+        var buf = utils.BufWriter.init(self.alloc);
+        errdefer buf.deinit();
+
+        buf.print("📋 Plan ({d} steps):", .{plan.stepCount()}) catch return;
+        // Surface the lifecycle phase so the user knows whether
+        // the plan is actionable or still awaiting approval.
+        if (plan.phase != .executing and plan.phase != .complete) {
+            buf.print(" \x1b[36m[{s}]\x1b[0m", .{@tagName(plan.phase)}) catch return;
+            if (plan.phase == .proposed) {
+                buf.writeAll(" — run `/plan approve` to activate\n") catch return;
+            } else {
+                buf.writeAll("\n") catch return;
+            }
+        } else {
+            buf.writeAll("\n") catch return;
+        }
+        for (plan.steps.items, 0..) |step, i| {
+            buf.print("  {d}. {s}", .{ i + 1, step.description }) catch return;
+            if (step.tool_hint) |hint| {
+                buf.print(" \x1b[90m[{s}]\x1b[0m", .{hint}) catch return;
+            }
+            buf.writeAll("\n") catch return;
+        }
+
+        const display = buf.toOwnedSlice() catch return;
+        defer self.alloc.free(display);
+
+        if (main.ui_repl.current_renderer) |r| {
+            r.ensureNewline();
+            r.write(display);
+            r.ensureNewline();
+        } else {
+            main.stderrPrint("{s}", .{display});
+        }
+    }
+
+    /// Approve the current plan (proposed/approved → executing).
+    /// Idempotent for already-advancing phases. Returns false if no plan active.
+    pub fn approve(self: *PlanState) bool {
+        const plan = &(self.current_plan orelse return false);
+        switch (plan.phase) {
+            .proposed, .approved => {
+                plan.phase = .executing;
+                self.renderPlanDisplay();
+            },
+            else => {}, // executing / complete / rejected: no-op
+        }
+        return true;
+    }
+
+    /// Reject the current plan (proposed → rejected).
+    pub fn reject(self: *PlanState) bool {
+        const plan = &(self.current_plan orelse return false);
+        if (plan.phase == .rejected or plan.phase == .complete) return false;
+        plan.phase = .rejected;
+        self.renderPlanDisplay();
+        return true;
+    }
+
+    /// List stored plans (delegates to plan_store) and prints a
+    /// summary. Returns true if the store was available.
+    pub fn listPlans(self: *PlanState) bool {
+        const store = self.plan_store orelse {
+            main.stderrPrint("[plan] Plan store unavailable.\n", .{});
+            return false;
+        };
+        const metas = store.listPlans() catch {
+            main.stderrPrint("[plan] Failed to list plans.\n", .{});
+            return false;
+        };
+        defer store.freeMetadata(metas);
+
+        if (utils.isSubagent()) return true;
+        if (metas.len == 0) {
+            main.stderrPrint("[plan] No stored plans.\n", .{});
+            return true;
+        }
+        for (metas) |m| {
+            main.stderrPrint("[plan] id={d} steps={d} completed={d} complete={} phase={s} updated={d}\n", .{
+                m.plan_id,
+                m.steps_count,
+                m.steps_completed,
+                m.is_complete,
+                m.phase,
+                m.updated_at,
+            });
+        }
+        return true;
+    }
+
+    pub fn setPlan(self: *PlanState, summary: []const u8) void {
+        if (!self.plan_active) {
+            self.plan_active = true;
+            self.plan_procrastination_count = 0;
+        }
+        const len = @min(summary.len, self.plan_summary_buf.len);
+        @memcpy(self.plan_summary_buf[0..len], summary[0..len]);
+        self.plan_summary_len = len;
+
+        // If structured planning is enabled, attempt to parse structured plan from summary
+        if (self.enable_structured_planning and self.current_plan == null) {
+            if (plan_parser.extractStructuredPlan(summary, self.alloc) catch null) |plan| {
+                if (plan.stepCount() > 0) {
+                    self.setStructuredPlan(plan);
+                } else {
+                    var mut_p = plan;
+                    mut_p.deinit(self.alloc);
+                }
+            }
+        }
+    }
+
+    pub fn clearPlan(self: *PlanState) void {
+        self.plan_active = false;
+        self.plan_summary_len = 0;
+        self.plan_procrastination_count = 0;
+        self.plan_execution_pending = false;
+        if (self.current_plan) |*p| {
+            p.deinit(self.alloc);
+            self.current_plan = null;
+        }
+        self.plan_ctx = .{};
+        self.plan_drift_score = 0.0;
+    }
+
+    pub fn getPlanSummary(self: *const PlanState) []const u8 {
+        if (self.plan_summary_len > 0) return self.plan_summary_buf[0..self.plan_summary_len];
+        return "active implementation plan";
+    }
+
+    /// Update progress summary after an act completes. Caps at progress_summary_buf.
+    pub fn updateProgress(self: *PlanState, summary: []const u8) void {
+        const len = @min(summary.len, self.progress_summary_buf.len);
+        @memcpy(self.progress_summary_buf[0..len], summary[0..len]);
+        self.progress_summary_len = len;
+    }
+
+    /// Clear progress summary (call at start of each turn).
+    pub fn clearProgress(self: *PlanState) void {
+        self.progress_summary_len = 0;
+    }
+
+    /// Reset all turn-scoped plan state. Called at the start of each turn in executeTurnWorker.
+    pub fn resetTurn(self: *PlanState) void {
+        self.loop_plan_retries = 0;
+        self.plan_execution_pending = false;
+        self.plan_watchdog_retries = 0;
+        if (self.current_plan == null) {
+            self.clearPlan();
+        }
+        self.clearProgress();
+    }
+
+    // -----------------------------------------------------------------------
+    // Plan detection in response text
+    // -----------------------------------------------------------------------
+
+    /// Try to detect and activate a structured plan from LLM response text.
+    /// Called for each text block in the response.
+    pub fn tryDetectPlanInResponse(self: *PlanState, text: []const u8) void {
+        if (self.enable_structured_planning) {
+            // Canonical structured plan parser
+            if (self.current_plan == null) {
+                if (plan_parser.extractStructuredPlan(text, self.alloc) catch null) |plan| {
+                    if (plan.stepCount() > 0) {
+                        self.setStructuredPlan(plan);
+                        if (!utils.isSubagent()) {
+                            main.stderrPrint("[agent] Structured plan detected: {d} steps\n", .{plan.stepCount()});
+                        }
+                    } else {
+                        var mut_plan = plan;
+                        mut_plan.deinit(self.alloc);
+                    }
+                }
+            }
+        } else {
+            // Legacy plan detection fallback only when structured planning is disabled
+            if (detectPlanInText(text)) |plan_summary| {
+                self.setPlan(plan_summary);
+            }
+        }
+    }
+
+    /// Try to restore a plan from the persistent PlanStore for the given user request.
+    pub fn tryRestoreFromStore(self: *PlanState, user_text: []const u8) void {
+        if (self.enable_structured_planning and self.plan_store != null) {
+            // Do not override an active plan currently in memory
+            if (self.current_plan != null) return;
+
+            const req_hash = std.hash.Fnv1a_64.hash(user_text);
+            // Prefer a running (non-complete) plan so a crash
+            // revives the in-progress plan; a completed plan is kept for
+            // reference but not re-activated.
+            const restored = self.plan_store.?.restoreRunning(req_hash) catch null;
+            if (restored) |plan| {
+                self.setStructuredPlan(plan);
+                if (self.current_plan.?.findReadyStepIndex()) |idx| {
+                    self.plan_ctx.current_step_idx = idx;
+                }
+                if (!utils.isSubagent()) {
+                    main.stderrPrint("[agent] Running plan restored from store: {d} steps\n", .{
+                        self.current_plan.?.stepCount(),
+                    });
+                }
+            }
+        }
+    }
+
+    /// Get the tool_hint from the current active plan step, if any.
+    pub fn getToolHint(self: *const PlanState) ?[]const u8 {
+        if (self.enable_structured_planning and self.current_plan != null) {
+            if (self.plan_ctx.current_step_idx < self.current_plan.?.stepCount()) {
+                return self.current_plan.?.steps.items[self.plan_ctx.current_step_idx].tool_hint;
+            }
+        }
+        return null;
+    }
+
+    // -----------------------------------------------------------------------
+    // Progress block builder
+    // -----------------------------------------------------------------------
+
+    /// Build the progress checkpoint text block to inject before each act.
+    /// Returns owned slice on success, null if no progress to report.
+    pub fn buildProgressBlock(self: *PlanState, alloc: Allocator, act_id: usize, config: *const config_mod.Config) ?[]u8 {
+        if (!config.prompt_enforcement_enabled) return null;
+        if (self.progress_summary_len == 0 or act_id <= 1) return null;
+
+        var progress_buf = utils.BufWriter.init(alloc);
+        errdefer progress_buf.deinit();
+
+        progress_buf.print(prompts_mod.progress_checkpoint_header_fmt, .{act_id - 1}) catch return null;
+
+        if (self.enable_structured_planning and self.current_plan != null) {
+            const plan = &self.current_plan.?;
+            const progress_msg = plan_executor.generateProgressSummary(plan, &self.plan_ctx, alloc) catch return null;
+            defer alloc.free(progress_msg);
+            progress_buf.writeAll(progress_msg) catch return null;
+            progress_buf.writeAll("\n") catch return null;
+
+            if (config.plan_drift_detection and self.plan_drift_score > 0.5) {
+                progress_buf.writeAll(prompts_mod.progress_drift_warn) catch return null;
+            }
+        } else if (self.plan_active and self.plan_summary_len > 0) {
+            // Legacy: show plan summary
+            progress_buf.writeAll(prompts_mod.progress_plan_status_header) catch return null;
+            progress_buf.writeAll(self.plan_summary_buf[0..self.plan_summary_len]) catch return null;
+            progress_buf.writeAll("\n\n") catch return null;
+        }
+
+        // Show tools used in previous act
+        progress_buf.writeAll(prompts_mod.progress_tools_header) catch return null;
+        progress_buf.writeAll(self.progress_summary_buf[0..self.progress_summary_len]) catch return null;
+        progress_buf.writeAll("\n\n") catch return null;
+
+        // Directive: ask model to continue with next step
+        progress_buf.writeAll(prompts_mod.progress_next_directive) catch return null;
+
+        return progress_buf.toOwnedSlice() catch null;
+    }
+
+    // -----------------------------------------------------------------------
+    // Plan watchdog (end_turn enforcement)
+    // -----------------------------------------------------------------------
+
+    /// Check plan watchdog at end_turn. Returns the action the agent loop should take.
+    /// If continue_loop, the caller should inject `getWatchdogDirective()` into history.
+    /// `last_mutation_verified` — true when the most recent act was a
+    /// successfully executed mutating tool (file write/edit), meaning a text-only
+    /// turn is a legitimate Final Answer rather than plan stalling.
+    pub fn handleEndTurnWatchdog(self: *PlanState, current_user_request: ?[]const u8, last_mutation_verified: bool) WatchdogAction {
+        // Gate 1 (provenance): only enforce plans with a verifiable origin —
+        // a parsed structured plan, an explicit action-loop recovery request
+        // (plan_execution_pending), or legacy mode (structured planning disabled).
+        // A bare plan_active flag from keyword-only text detection in structured
+        // mode is descriptive text, not an enforceable plan commitment.
+        const enforceable = self.plan_execution_pending or
+            self.current_plan != null or
+            (!self.enable_structured_planning and self.plan_active);
+        // Gate 2 (completion): a verified mutation in the last act means
+        // the model just finished real work — allow the Final Answer through.
+        if (enforceable and !last_mutation_verified and !isPlanOnlyRequest(current_user_request)) {
+            self.plan_watchdog_retries += 1;
+            const watchdog_max = 2;
+            if (self.plan_watchdog_retries >= watchdog_max) {
+                // Cap reached — clear plan and exit
+                main.stderrPrint(
+                    "\n\x1b[33m[watchdog] ⚠️ Plan Watchdog stopping after {d} consecutive directive injections without tool execution.\x1b[0m\n",
+                    .{watchdog_max},
+                );
+                self.clearPlan();
+                self.plan_execution_pending = false;
+                self.plan_watchdog_retries = 0;
+                return .exit_loop;
+            }
+            main.stderrPrint(
+                "\n\x1b[33m[watchdog] ⚠️ Model emitted text without tool execution while an implementation plan is active. Commanding immediate execution of Step 1...\x1b[0m\n",
+                .{},
+            );
+            return .continue_loop;
+        }
+        return .no_action;
+    }
+
+    /// Build the watchdog directive text to inject into history when handleEndTurnWatchdog returns continue_loop.
+    pub fn getWatchdogDirective(self: *PlanState, alloc: Allocator) ?[]u8 {
+        var dir_buf = utils.BufWriter.init(alloc);
+        dir_buf.print(
+            prompts_mod.plan_watchdog_directive_fmt,
+            .{self.getPlanSummary()},
+        ) catch {
+            dir_buf.deinit();
+            return null;
+        };
+        self.plan_execution_pending = false;
+        return dir_buf.toOwnedSlice() catch null;
+    }
+
+    // -----------------------------------------------------------------------
+    // CodeAct plan completion check
+    // -----------------------------------------------------------------------
+
+    /// Check if a mutating CodeAct script indicates plan completion.
+    pub fn checkCodeActPlanCompletion(self: *PlanState, js_code: []const u8, current_user_request: ?[]const u8) void {
+        if (self.plan_active and !isPlanOnlyRequest(current_user_request)) {
+            if (std.mem.indexOf(u8, js_code, "file_edit") != null or
+                std.mem.indexOf(u8, js_code, "file_write") != null or
+                std.mem.indexOf(u8, js_code, "write") != null)
+            {
+                self.clearPlan();
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Static helper functions (migrated from AgentLoop)
+    // -----------------------------------------------------------------------
+
+    /// Returns true if any step marker ("1.", "1)", "Step 1", "Bước 1",
+    /// or a checklist item "- [ ]") appears within the first few lines
+    /// starting at `from_offset`. Guards legacy plan detection against
+    /// false positives where a heading merely *mentions* "plan" (e.g.
+    /// "## Fix plan display") without an actual step list.
+    fn hasStepMarkerNearby(text: []const u8, from_offset: usize) bool {
+        var it = std.mem.splitScalar(u8, text[from_offset..], '\n');
+        var scanned: usize = 0;
+        while (it.next()) |raw_line| {
+            if (scanned >= 5) break;
+            scanned += 1;
+            const line = std.mem.trim(u8, raw_line, " \t\r*-#`_");
+            if (line.len == 0) continue;
+            if (std.mem.startsWith(u8, line, "1.") or std.mem.startsWith(u8, line, "1)") or
+                std.ascii.startsWithIgnoreCase(line, "step 1") or
+                std.ascii.startsWithIgnoreCase(line, "bước 1") or
+                std.mem.startsWith(u8, line, "[ ]"))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn matchPlanHeading(trimmed: []const u8, text: []const u8) ?[]const u8 {
+        // PSEUDOCODE: Match '# ...' heading containing plan keyword with nearby step markers
+        if (trimmed.len == 0 or trimmed[0] != '#') return null;
+        var i: usize = 0;
+        while (i < trimmed.len and trimmed[i] == '#') : (i += 1) {}
+        if (i > 6 or i >= trimmed.len or (trimmed[i] != ' ' and trimmed[i] != '\t')) return null;
+
+        const title = std.mem.trim(u8, trimmed[i..], " \t#*`_");
+        if (!plan_parser.isPlanHeaderKeyword(title)) return null;
+
+        const start = @intFromPtr(trimmed.ptr) - @intFromPtr(text.ptr);
+        if (!hasStepMarkerNearby(text, start)) return null;
+        const end = @min(text.len, start + 120);
+        return std.mem.trim(u8, text[start..end], " \t\r\n`#*");
+    }
+
+    fn matchPlanLabel(trimmed: []const u8, text: []const u8) ?[]const u8 {
+        // PSEUDOCODE: Match labeled line ending with ':' or bold label with nearby step markers
+        const stripped = std.mem.trim(u8, trimmed, " \t*_`");
+        if (stripped.len == 0 or (!std.mem.endsWith(u8, stripped, ":") and !std.mem.startsWith(u8, stripped, "**"))) {
+            return null;
+        }
+        const title = std.mem.trim(u8, stripped, " \t:*_`");
+        const is_plan_label = plan_parser.isPlanHeaderKeyword(title) or
+            std.ascii.startsWithIgnoreCase(title, "step 1") or
+            std.ascii.startsWithIgnoreCase(title, "bước 1");
+        if (!is_plan_label) return null;
+
+        const start = @intFromPtr(trimmed.ptr) - @intFromPtr(text.ptr);
+        if (!hasStepMarkerNearby(text, start)) return null;
+        const end = @min(text.len, start + 120);
+        return std.mem.trim(u8, text[start..end], " \t\r\n`#*");
+    }
+
+    fn matchActionCommitment(trimmed: []const u8, text: []const u8) ?[]const u8 {
+        // PSEUDOCODE: Match explicit action commitment prefix without requiring step markers
+        const has_commitment = std.ascii.indexOfIgnoreCase(trimmed, "i will implement") != null or
+            std.ascii.indexOfIgnoreCase(trimmed, "tôi sẽ implement") != null or
+            std.ascii.indexOfIgnoreCase(trimmed, "implementation plan") != null;
+        if (!has_commitment) return null;
+
+        const start = @intFromPtr(trimmed.ptr) - @intFromPtr(text.ptr);
+        const end = @min(text.len, start + 120);
+        return std.mem.trim(u8, text[start..end], " \t\r\n`#*");
+    }
+
+    pub fn detectPlanInText(text: []const u8) ?[]const u8 {
+        // PSEUDOCODE:
+        // 1. Iterate text line by line
+        // 2. Early-return matched heading, label, or action commitment
+        var lines = std.mem.splitScalar(u8, text, '\n');
+        while (lines.next()) |line| {
+            const trimmed = std.mem.trim(u8, line, " \t\r");
+            if (trimmed.len == 0) continue;
+
+            if (matchPlanHeading(trimmed, text)) |matched| return matched;
+            if (matchPlanLabel(trimmed, text)) |matched| return matched;
+            if (matchActionCommitment(trimmed, text)) |matched| return matched;
+        }
+        return null;
+    }
+
+    test "agent - plan watchdog false-positive guard" {
+        // Heading merely mentioning "plan" without step markers must NOT activate
+        // the legacy plan watchdog (previously caused infinite directive loops).
+        const false_positive = detectPlanInText(
+            "## Hoàn tất: Fix plan không hiển thị trong REPL\nĐã commit và push thay đổi.\n",
+        );
+        try std.testing.expect(false_positive == null);
+
+        // A real plan header followed by a numbered step list must still activate.
+        const true_positive = detectPlanInText(
+            "## Plan\n1. Read the file\n2. Apply the fix\n",
+        );
+        try std.testing.expect(true_positive != null);
+    }
+
+    pub fn isPlanOnlyRequest(user_text_opt: ?[]const u8) bool {
+        const text = user_text_opt orelse return false;
+        // Check for explicit plan-only intent or negation of file edits/mutations
+        if (std.ascii.indexOfIgnoreCase(text, "only plan") != null or
+            std.ascii.indexOfIgnoreCase(text, "just plan") != null or
+            std.ascii.indexOfIgnoreCase(text, "plan only") != null or
+            std.ascii.indexOfIgnoreCase(text, "do not edit") != null or
+            std.ascii.indexOfIgnoreCase(text, "don't edit") != null or
+            std.ascii.indexOfIgnoreCase(text, "do not modify") != null or
+            std.ascii.indexOfIgnoreCase(text, "don't modify") != null or
+            std.ascii.indexOfIgnoreCase(text, "chỉ lên kế hoạch") != null or
+            std.ascii.indexOfIgnoreCase(text, "chỉ lập kế hoạch") != null or
+            std.ascii.indexOfIgnoreCase(text, "không sửa") != null or
+            std.ascii.indexOfIgnoreCase(text, "không edit") != null)
+        {
+            return true;
+        }
+        return false;
+    }
+
+    test "rfc022 - bare keyword plan is not enforceable in structured mode" {
+        // Incident 1: a final answer that merely MENTIONS an
+        // implementation plan may set plan_active via keyword detection,
+        // but Gate 1 (provenance) must prevent watchdog enforcement.
+        // (Detection remains benign by design; see detectPlanInText case 3.)
+        const detected = detectPlanInText(
+            "Implementation plan 4 tuan + success metrics da ghi vao RFC.\n" ++
+                "Buoc tiep theo neu ban muon: implement Week 1 (llama.cpp dependency).\n",
+        );
+        _ = detected; // may be non-null — enforcement is gated, not detection
+    }
+
+    test "rfc022 - watchdog gates: provenance and completion" {
+        // Gate 2: verified mutation in last act -> Final Answer allowed.
+        {
+            var ps = PlanState{
+                .alloc = std.testing.allocator,
+                .plan_active = true,
+                .plan_summary_len = 0,
+            };
+            defer ps.clearPlan();
+            try std.testing.expectEqual(WatchdogAction.no_action, ps.handleEndTurnWatchdog(null, true));
+        }
+
+        // Gate 1: bare plan_active from keyword detection (structured mode on)
+        // is descriptive text, NOT an enforceable plan.
+        {
+            var ps = PlanState{
+                .alloc = std.testing.allocator,
+                .plan_active = true,
+                .plan_summary_len = 0,
+            };
+            defer ps.clearPlan();
+            try std.testing.expectEqual(WatchdogAction.no_action, ps.handleEndTurnWatchdog(null, false));
+        }
+
+        // Enforceable origins still trigger: explicit action-loop recovery request.
+        {
+            var ps = PlanState{
+                .alloc = std.testing.allocator,
+                .plan_active = true,
+                .plan_summary_len = 0,
+                .plan_execution_pending = true,
+            };
+            defer ps.clearPlan();
+            try std.testing.expectEqual(WatchdogAction.continue_loop, ps.handleEndTurnWatchdog(null, false));
+        }
+
+        // Legacy mode (structured planning disabled) keeps enforcing keyword plans.
+        {
+            var ps = PlanState{
+                .alloc = std.testing.allocator,
+                .plan_active = true,
+                .plan_summary_len = 0,
+                .enable_structured_planning = false,
+            };
+            defer ps.clearPlan();
+            try std.testing.expectEqual(WatchdogAction.continue_loop, ps.handleEndTurnWatchdog(null, false));
+        }
+
+        // Plan-only requests are never enforced.
+        {
+            var ps = PlanState{
+                .alloc = std.testing.allocator,
+                .plan_active = true,
+                .plan_summary_len = 0,
+                .plan_execution_pending = true,
+            };
+            defer ps.clearPlan();
+            try std.testing.expectEqual(WatchdogAction.no_action, ps.handleEndTurnWatchdog("plan only, khong sua", false));
+        }
+    }
+};

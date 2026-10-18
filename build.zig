@@ -1,0 +1,298 @@
+//! build.zig — Build system for mini-agent.
+//!
+//! ## Targets
+//!   zig build              → zig-out/bin/mini (native)
+//!   zig build run          → build and run interactive REPL
+//!   zig build run -- -e .. → build and run single-shot
+//!
+//! ## Cross-compile
+//!   zig build -Dtarget=x86_64-linux-gnu
+//!   zig build -Dtarget=aarch64-linux-gnu
+//! ## Dependencies
+//!   QuickJS    — embedded JavaScript VM (CodeAct, statically linked)
+//!   libsqlite3 — (reserved for future history persistence)
+
+const std = @import("std");
+const builtin = @import("builtin");
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+
+    // -----------------------------------------------------------------------
+    // Build info: timestamp + metadata, injected into binary via options module.
+    // Value changes on each `zig build` invocation → cache is invalidated,
+    // and binary always reflects the timestamp of the latest build.
+    // -----------------------------------------------------------------------
+    const now_ts = std.Io.Timestamp.now(b.graph.io, .real);
+    const build_info = b.addOptions();
+    build_info.addOption([]const u8, "build_time", formatBuildTime(b.allocator, now_ts.toSeconds()));
+    build_info.addOption([]const u8, "optimize_mode", @tagName(optimize));
+    build_info.addOption([]const u8, "target_triple", target.result.zigTriple(b.allocator) catch "unknown");
+    build_info.addOption([]const u8, "zig_version", builtin.zig_version_string);
+
+    const quickjs_dep = b.dependency("quickjs", .{});
+    const qjs_path = quickjs_dep.path("");
+
+    const qjs_mod = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    qjs_mod.addCSourceFiles(.{
+        .root = qjs_path,
+        .files = &.{
+            "quickjs.c",
+            "libregexp.c",
+            "libunicode.c",
+            "cutils.c",
+            "libbf.c",
+        },
+        .flags = &.{
+            "-D_GNU_SOURCE",
+            "-DCONFIG_VERSION=\"0.8.0\"",
+            "-DCONFIG_BIGNUM",
+        },
+    });
+    qjs_mod.addIncludePath(qjs_path);
+
+    const qjs_lib = b.addLibrary(.{
+        .linkage = .static,
+        .name = "quickjs",
+        .root_module = qjs_mod,
+    });
+
+    // -----------------------------------------------------------------------
+    // mini-agent executable
+    // -----------------------------------------------------------------------
+
+    const exe_mod = b.createModule(.{
+        .root_source_file = b.path("src/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    exe_mod.addIncludePath(qjs_path);
+    exe_mod.linkLibrary(qjs_lib);
+    exe_mod.addOptions("build_info", build_info);
+
+    const exe = b.addExecutable(.{
+        .name = "mini",
+        .root_module = exe_mod,
+    });
+
+    b.installArtifact(exe);
+
+    // -----------------------------------------------------------------------
+    // Run step: `zig build run -- [args]`
+    // -----------------------------------------------------------------------
+
+    const run_cmd = b.addRunArtifact(exe);
+    run_cmd.step.dependOn(b.getInstallStep());
+    if (b.args) |args| run_cmd.addArgs(args);
+
+    const run_step = b.step("run", "Build and run mini-agent");
+    run_step.dependOn(&run_cmd.step);
+
+    // -----------------------------------------------------------------------
+    // Test step: `zig build test` (All-In-One: unit tests + testcases + E2E mock)
+    // -----------------------------------------------------------------------
+
+    const skip_e2e = b.option(bool, "skip-e2e", "Skip E2E tests with mock LLM server") orelse false;
+    const test_port = b.option([]const u8, "test-port", "Port for mock LLM server (default: 8399)") orelse "8399";
+
+    const test_mod = b.createModule(.{
+        .root_source_file = b.path("src/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    test_mod.addIncludePath(qjs_path);
+    test_mod.linkLibrary(qjs_lib);
+    test_mod.addOptions("build_info", build_info);
+
+    // "mini" module for testcases/ import (rooted at src/main.zig)
+    const testcase_mod = b.createModule(.{
+        .root_source_file = b.path("testcases/test_codeact_security.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    testcase_mod.addImport("mini", test_mod);
+    testcase_mod.addIncludePath(qjs_path);
+    testcase_mod.linkLibrary(qjs_lib);
+
+    // 1. Unit tests (src/main.zig)
+    const unit_tests = b.addTest(.{ .root_module = test_mod });
+    const run_tests = b.addRunArtifact(unit_tests);
+
+    // 2. Integration / Security testcases (testcases/test_codeact_security.zig)
+    const testcase_tests = b.addTest(.{ .root_module = testcase_mod });
+    const run_testcase_tests = b.addRunArtifact(testcase_tests);
+
+    // 3. Workspace Context testcases (testcases/test_workspace_context.zig)
+    const ws_ctx_mod = b.createModule(.{
+        .root_source_file = b.path("testcases/test_workspace_context.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    ws_ctx_mod.addImport("mini", test_mod);
+    ws_ctx_mod.addIncludePath(qjs_path);
+    ws_ctx_mod.linkLibrary(qjs_lib);
+    const ws_ctx_tests = b.addTest(.{ .root_module = ws_ctx_mod });
+    const run_ws_ctx_tests = b.addRunArtifact(ws_ctx_tests);
+
+    // 3c. Deferred Tool Loading testcases
+    const deferred_mod = b.createModule(.{
+        .root_source_file = b.path("testcases/test_deferred_tool_loading.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    deferred_mod.addImport("mini", test_mod);
+    deferred_mod.addIncludePath(qjs_path);
+    deferred_mod.linkLibrary(qjs_lib);
+    const deferred_tests = b.addTest(.{ .root_module = deferred_mod });
+    const run_deferred_tests = b.addRunArtifact(deferred_tests);
+    const test_deferred_step = b.step("test-deferred", "Run deferred tool loading tests only");
+    test_deferred_step.dependOn(&run_deferred_tests.step);
+
+    // 3d. Connect/interrupt regression (Ctrl+C must not stall on blackholed TCP)
+    const connect_mod = b.createModule(.{
+        .root_source_file = b.path("testcases/test_connect_interrupt.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    connect_mod.addImport("mini", test_mod);
+    connect_mod.addIncludePath(qjs_path);
+    connect_mod.linkLibrary(qjs_lib);
+    const connect_tests = b.addTest(.{ .root_module = connect_mod });
+    const run_connect_tests = b.addRunArtifact(connect_tests);
+    const test_connect_step = b.step("test-connect", "Run connect/interrupt regression tests only");
+    test_connect_step.dependOn(&run_connect_tests.step);
+
+    // 3e. Leak detection tests (issue #23)
+    const leak_mod = b.createModule(.{
+        .root_source_file = b.path("testcases/test_leak_turn.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    leak_mod.addImport("mini", test_mod);
+    leak_mod.addIncludePath(qjs_path);
+    leak_mod.linkLibrary(qjs_lib);
+    leak_mod.addOptions("build_info", build_info);
+    const leak_tests = b.addTest(.{ .root_module = leak_mod });
+    const run_leak_tests = b.addRunArtifact(leak_tests);
+    const test_leak_step = b.step("test-leak", "Run issue #23 memory leak regression tests");
+    test_leak_step.dependOn(&run_leak_tests.step);
+
+    // 3f. Capabilities testcases (issue #27)
+    const capabilities_mod = b.createModule(.{
+        .root_source_file = b.path("testcases/test_capabilities.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    capabilities_mod.addImport("mini", test_mod);
+    capabilities_mod.addIncludePath(qjs_path);
+    capabilities_mod.linkLibrary(qjs_lib);
+    capabilities_mod.addOptions("build_info", build_info);
+    const capabilities_tests = b.addTest(.{ .root_module = capabilities_mod });
+    const run_capabilities_tests = b.addRunArtifact(capabilities_tests);
+    const test_capabilities_step = b.step("test-capabilities", "Run issue #27 model capabilities tests");
+    test_capabilities_step.dependOn(&run_capabilities_tests.step);
+
+    // 4. Linux parent-death regression for managed process groups
+    const parent_death_exe = b.addExecutable(.{
+        .name = "test-process-parent-death",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("testcases/test_process_parent_death.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    const run_parent_death = b.addRunArtifact(parent_death_exe);
+    run_parent_death.addArtifactArg(exe);
+    run_parent_death.stdio = .inherit;
+
+    const test_parent_death_step = b.step(
+        "test-process-parent-death",
+        "Verify managed process groups die with their parent",
+    );
+    test_parent_death_step.dependOn(&run_parent_death.step);
+
+    // 5. Subagent watchdog-SIGKILL / child.wait BADF regression
+    const race_mod = b.createModule(.{
+        .root_source_file = b.path("testcases/test_subagent_wait_race.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    race_mod.addImport("mini", test_mod);
+    race_mod.addIncludePath(qjs_path);
+    race_mod.linkLibrary(qjs_lib);
+    const race_exe = b.addExecutable(.{ .name = "test-subagent-wait-race", .root_module = race_mod });
+    const run_race = b.addRunArtifact(race_exe);
+    run_race.stdio = .inherit;
+
+    const test_race_step = b.step("test-race", "Repro subagent watchdog-SIGKILL / child.wait BADF race");
+    test_race_step.dependOn(&run_race.step);
+
+    // test-unit step: run unit tests and testcases only
+    const test_unit_step = b.step("test-unit", "Run unit tests & testcases only (without E2E mock)");
+    test_unit_step.dependOn(&run_tests.step);
+    test_unit_step.dependOn(&run_testcase_tests.step);
+    test_unit_step.dependOn(&run_ws_ctx_tests.step);
+    test_unit_step.dependOn(&run_deferred_tests.step);
+    test_unit_step.dependOn(&run_connect_tests.step);
+    test_unit_step.dependOn(&run_leak_tests.step);
+    test_unit_step.dependOn(&run_capabilities_tests.step);
+    test_unit_step.dependOn(&run_parent_death.step);
+
+    // 3. E2E tests with mock LLM server
+    const run_e2e = b.addSystemCommand(&.{
+        "bash",
+        "scripts/run_tests_with_mock.sh",
+        "--e2e-only",
+    });
+    run_e2e.addArtifactArg(exe);
+    run_e2e.addArg(test_port);
+    run_e2e.stdio = .inherit;
+    run_e2e.step.dependOn(b.getInstallStep());
+
+    // test-e2e step: run E2E tests only
+    const test_e2e_step = b.step("test-e2e", "Run E2E tests only with mock LLM server");
+    test_e2e_step.dependOn(&run_e2e.step);
+
+    // Main test step: ALL-IN-ONE (unit tests -> testcases -> E2E mock LLM)
+    const test_step = b.step("test", "Run all-in-one test suite (unit tests + testcases + mock LLM E2E)");
+    test_step.dependOn(test_unit_step);
+    if (!skip_e2e) {
+        // Ensure unit tests finish successfully before running E2E
+        run_e2e.step.dependOn(test_unit_step);
+        test_step.dependOn(&run_e2e.step);
+    }
+}
+
+/// Format Unix timestamp to "YYYY-MM-DD HH:MM:SS UTC" (independent of libc).
+fn formatBuildTime(alloc: std.mem.Allocator, ts: i64) []const u8 {
+    const epoch: u64 = if (ts > 0) @intCast(ts) else 0;
+    const es = std.time.epoch.EpochSeconds{ .secs = epoch };
+    const day = es.getEpochDay();
+    const yd = day.calculateYearDay();
+    const md = yd.calculateMonthDay();
+    const ds = es.getDaySeconds();
+
+    return std.fmt.allocPrint(alloc, "{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}:{d:0>2} UTC", .{
+        yd.year,
+        md.month.numeric(),
+        md.day_index + 1,
+        ds.getHoursIntoDay(),
+        ds.getMinutesIntoHour(),
+        ds.getSecondsIntoMinute(),
+    }) catch "unknown";
+}

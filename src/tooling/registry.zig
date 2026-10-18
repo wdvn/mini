@@ -234,7 +234,8 @@ pub const definitions = [_]proto.ToolDefinition{
             "- Shell & Jobs: mini.sh(command), mini.shBackground(command), mini.jobStatus(jobId), mini.jobLogs(jobId, lines?), mini.jobKill(jobId, signal?)\n" ++
             "- Network: mini.http(method, url, opts?) -> { status, body, headers }\n" ++
             "- Reasoning: mini.setThinking(\"low\"|\"medium\"|\"high\"|\"none\"|tokens)\n" ++
-            "- Artifacts & Skills: mini.artifact(name, content), mini.skill(name, file_path?), mini.env(name)",
+            "- Artifacts & Skills: mini.artifact(name, content), mini.skill(name, file_path?), mini.env(name)\n" ++
+            "- Metadata & Reflection: mini.workspaceRoot, mini.sessionId, mini.home, mini.sessions(), mini.sessionDetail(pid)",
         .input_schema_json =
         \\{"type":"object","properties":{"code":{"type":"string","description":"JavaScript code to execute synchronously in the CodeAct VM. Must use console.log(...) to return outputs in the observation. Accesses the global mini.* API."}},"required":["code"]}
         ,
@@ -288,14 +289,14 @@ pub const definitions = [_]proto.ToolDefinition{
     },
     .{
         .name = "skills",
-        .description = "Inspect available skills (from ~/.mini/skills) and tools. operation=\"list\" lists all, operation=\"detail\" with name=<skill|tool> shows details. Optional file_path loads sub-resources (references/, templates/, scripts/).",
+        .description = "Inspect available skills (from ~/.mini/skills and .agent/skills) and tools. operation=\"list\" lists all, operation=\"detail\" with name=<skill|tool> shows details. Optional file_path loads sub-resources (references/, templates/, scripts/). Skills are directories containing SKILL.md with YAML frontmatter.",
         .input_schema_json =
         \\{"type":"object","properties":{"operation":{"type":"string","enum":["list","detail"],"description":"list or detail"},"name":{"type":"string","description":"Skill or tool name (for detail)"},"file_path":{"type":"string","description":"Optional sub-path relative to skill folder (e.g. 'references/api.md', 'templates/spec.md')"}},"required":[]}
         ,
     },
     .{
         .name = "session_diagnostics",
-        .description = "Query process status, subagents, and session logs (Event Sourcing Journal in ~/.mini/sessions). Inspect process liveness, REPL vs Subagent mode, executed acts, operational state, or terminate hanging processes.",
+        .description = "Diagnose previous run issues, inspect session logs (~/.mini/sessions/journal_<pid>.jsonl), query process status, and manage background tasks. Use operation=\"list\" to list past and active sessions with error counts, or operation=\"detail\" with pid=<pid> to get root cause, HTTP errors, and journal events without searching codebase.",
         .input_schema_json =
         \\{"type":"object","properties":{"operation":{"type":"string","enum":["list","detail","kill"],"description":"list (session list), detail (session detail by PID), kill (stop process)"},"pid":{"type":"integer","description":"PID of mini-agent or subagent process"},"signal":{"type":"string","description":"Signal for kill (default: SIGTERM or SIGKILL)"}},"required":["operation"]}
         ,

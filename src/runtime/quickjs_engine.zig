@@ -635,3 +635,33 @@ test "codeact dedup - second identical call throws and skips execution" {
         return error.ExpectedReturnValue;
     }
 }
+
+test "codeact metadata properties - workspaceRoot, sessionId, and home" {
+    // PSEUDOCODE:
+    // 1. Initialize QuickJS Engine and register bindings.
+    // 2. Evaluate JS expression verifying workspaceRoot, sessionId, and home are non-empty strings.
+    // 3. Assert execution succeeds and returns true.
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const js_bindings = @import("js_bindings.zig");
+    var engine = try Engine.init(alloc, io);
+    defer engine.deinit();
+    try js_bindings.registerBindings(engine);
+
+    var res = try engine.eval(
+        \\typeof mini.workspaceRoot === 'string' &&
+        \\mini.workspaceRoot.length > 0 &&
+        \\typeof mini.sessionId === 'string' &&
+        \\mini.sessionId.length > 0 &&
+        \\typeof mini.home === 'string' &&
+        \\mini.home.length > 0;
+    , "test_metadata.js");
+    defer res.deinit();
+
+    try std.testing.expect(!res.is_error);
+    if (res.return_value_json) |rv| {
+        try std.testing.expect(std.mem.indexOf(u8, rv, "true") != null);
+    } else {
+        return error.ExpectedReturnValue;
+    }
+}

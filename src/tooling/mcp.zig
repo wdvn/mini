@@ -457,10 +457,10 @@ pub const McpClientManager = struct {
 
     fn parseConfig(self: *McpClientManager, config_json: []const u8) void {
         // PSEUDOCODE:
-        // 1. Locate servers JSON object
+        // 1. Locate servers JSON object (supports both "servers" and standard "mcpServers")
         // 2. Scan each key (server name) and value (server config object)
         // 3. Extract command and spawn server
-        const servers_obj = json.findObject(config_json, "servers") orelse return;
+        const servers_obj = json.findObject(config_json, "servers") orelse json.findObject(config_json, "mcpServers") orelse return;
 
         var i: usize = 1; // skip {
         while (i < servers_obj.len) {
@@ -654,3 +654,20 @@ pub const McpClientManager = struct {
         self.servers.deinit(self.alloc);
     }
 };
+
+test "mcp parseConfig accepts servers and mcpServers" {
+    // PSEUDOCODE:
+    // 1. Initialize McpClientManager with testing allocator.
+    // 2. Call parseConfig with JSON using "mcpServers" key and "servers" key.
+    // 3. Verify manager does not crash or leak memory.
+    const alloc = std.testing.allocator;
+    var mgr = McpClientManager.init(alloc);
+    defer mgr.deinit();
+
+    mgr.parseConfig("{\"mcpServers\":{}}");
+    try std.testing.expectEqual(@as(usize, 0), mgr.toolCount());
+
+    mgr.parseConfig("{\"servers\":{}}");
+    try std.testing.expectEqual(@as(usize, 0), mgr.toolCount());
+}
+

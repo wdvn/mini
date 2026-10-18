@@ -19,7 +19,7 @@
 //!   - mini.env(varName)
 //!   - mini.setThinking(levelOrTokens)
 //!   - mini.skill(name, file_path?)
-//!   - mini.workspaceRoot, mini.sessionId
+//!   - mini.workspaceRoot, mini.sessionId, mini.home
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -1240,6 +1240,22 @@ pub fn registerBindings(engine: *Engine) !void {
 
     const session_id = artifacts_mod.getSessionId();
     _ = c.JS_SetPropertyStr(ctx, mini_obj, "sessionId", c.JS_NewStringLen(ctx, session_id.ptr, session_id.len));
+
+    var home_buf: [512]u8 = undefined;
+    const home_str: []const u8 = blk: {
+        if (utils.getEnvSlice("MINI_HOME")) |mh| {
+            if (mh.len > 0) break :blk mh;
+        }
+        if (utils.getEnvSlice("HOME")) |h| {
+            if (h.len > 0) {
+                if (std.fmt.bufPrint(&home_buf, "{s}/.mini", .{h})) |s| {
+                    break :blk s;
+                } else |_| {}
+            }
+        }
+        break :blk "~/.mini";
+    };
+    _ = c.JS_SetPropertyStr(ctx, mini_obj, "home", c.JS_NewStringLen(ctx, home_str.ptr, home_str.len));
 
     _ = c.JS_SetPropertyStr(ctx, global_obj, "mini", mini_obj);
 }

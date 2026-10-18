@@ -27,3 +27,4 @@ testcases/reports/*
 .worktrees/
 media
 releases/
+.tools/

@@ -1,0 +1,92 @@
+# Woodpecker CI Pipeline for mini-agent
+# Triggers ONLY on push to branch 'main' to generate rolling Nightly/Latest prereleases.
+# All other branches and pull requests are skipped.
+
+when:
+  - event: push
+    branch: main
+
+steps:
+  - name: test
+    image: alpine:3.21
+    commands:
+      - apk add --no-cache curl xz tar bash git
+      - mkdir -p .tools/zig
+      - |
+        if [ ! -x ".tools/zig/zig" ]; then
+          echo "[ci] Downloading Zig 0.16.0 static toolchain..."
+          curl -sSL https://ziglang.org/download/0.16.0/zig-x86_64-linux-0.16.0.tar.xz | tar -xJ --strip-components=1 -C .tools/zig
+        fi
+      - export PATH="$(pwd)/.tools/zig:$PATH"
+      - zig version
+      - echo "[ci] Running unit tests..."
+      - zig build test-unit --summary all
+
+  - name: build-release
+    image: alpine:3.21
+    commands:
+      - apk add --no-cache curl xz tar zip bash git
+      - export PATH="$(pwd)/.tools/zig:$PATH"
+      - zig version
+      - echo "[ci] Building multi-target release packages..."
+      - chmod +x scripts/build_release.sh
+      - ./scripts/build_release.sh
+
+  - name: publish-rolling-prerelease
+    image: alpine:3.21
+    environment:
+      GITHUB_TOKEN:
+        from_secret: GITHUB_TOKEN
+    commands:
+      - apk add --no-cache github-cli git bash
+      - |
+        AUTH_TOKEN="${GITHUB_TOKEN:-$GH_TOKEN}"
+        if [ -z "$AUTH_TOKEN" ]; then
+          echo "[ci] ERROR: GITHUB_TOKEN secret is not set in Woodpecker repository settings."
+          exit 1
+        fi
+        export GH_TOKEN="$AUTH_TOKEN"
+
+        git config user.name "woodpecker-ci[bot]"
+        git config user.email "woodpecker-ci[bot]@users.noreply.github.com"
+
+        echo "[ci] Updating remote 'nightly' tag to ${CI_COMMIT_SHA}..."
+        git tag -f nightly
+        git push -f "https://x-access-token:${AUTH_TOKEN}@github.com/${CI_REPO}.git" nightly
+
+        echo "[ci] Purging previous GitHub release for tag 'nightly'..."
+        gh release delete nightly -R "${CI_REPO}" --yes --cleanup-tag=false 2>/dev/null || true
+
+        echo "[ci] Publishing fresh Nightly / Latest Rolling Prerelease..."
+        BUILD_TIME=$(date -u '+%Y-%m-%d %H:%M:%S UTC')
+        cat <<EOF | sed -e 's/^[ \t]*//' > /tmp/release_notes.md
+        ### 🚀 Rolling Prerelease (Nightly / Latest)
+
+        Automated rolling build produced by Woodpecker CI from the \`main\` branch.
+
+        - **Repository**: [\`${CI_REPO}\`](https://github.com/${CI_REPO})
+        - **Branch**: \`main\`
+        - **Commit**: [\`${CI_COMMIT_SHA:0:8}\`](https://github.com/${CI_REPO}/commit/${CI_COMMIT_SHA})
+        - **Commit Message**: ${CI_COMMIT_MESSAGE}
+        - **Pipeline Build**: #${CI_PIPELINE_NUMBER}
+        - **Timestamp**: ${BUILD_TIME}
+
+        #### Precompiled Artifacts
+        - **Linux x86_64**: \`mini-agent-linux-x86_64.tar.gz\`
+        - **Linux aarch64**: \`mini-agent-linux-aarch64.tar.gz\`
+        - **macOS x86_64**: \`mini-agent-macos-x86_64.tar.gz\`
+        - **macOS Apple Silicon**: \`mini-agent-macos-aarch64.tar.gz\`
+        - **Windows x86_64**: \`mini-agent-windows-x86_64.zip\`
+        - **Checksums**: \`SHA256SUMS.txt\`
+
+        > [!NOTE]
+        > This release is continuously updated whenever new commits are pushed to the \`main\` branch.
+        EOF
+
+        gh release create nightly releases/* \
+          -R "${CI_REPO}" \
+          --title "Development Build (Nightly / Latest)" \
+          --notes-file /tmp/release_notes.md \
+          --prerelease
+
+        echo "[ci] Rolling prerelease updated successfully!"

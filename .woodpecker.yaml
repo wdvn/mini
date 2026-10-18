@@ -1,13 +1,30 @@
 # Woodpecker CI Pipeline for mini-agent
 # Triggers ONLY on push to branch 'main' to generate rolling Nightly/Latest prereleases.
+# Target platform: Linux x86_64 (AMD64)
 # All other branches and pull requests are skipped.
-# Uses pre-baked Zig 0.16.0 Docker image so Zig is NEVER re-downloaded on each build.
 
 when:
   - event: push
     branch: main
 
+# Disable default unauthenticated clone to support private/authenticated GitHub repositories
+skip_clone: true
+
 steps:
+  - name: clone
+    image: alpine:3.21
+    environment:
+      GITHUB_TOKEN:
+        from_secret: GITHUB_TOKEN
+    commands:
+      - apk add --no-cache git
+      - git config --global --replace-all safe.directory '*'
+      - git init -b main .
+      - git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${CI_REPO}.git"
+      - echo "[ci] Fetching commit ${CI_COMMIT_SHA}..."
+      - git fetch --depth=1 origin "${CI_COMMIT_SHA}"
+      - git checkout -qf FETCH_HEAD
+
   - name: test
     image: kassany/alpine-ziglang:0.16.0
     commands:
@@ -16,14 +33,14 @@ steps:
       - echo "[ci] Running unit tests..."
       - zig build test-unit --summary all
 
-  - name: build-release
+  - name: build-nightly-linux-x86_64
     image: kassany/alpine-ziglang:0.16.0
     commands:
       - echo "[ci] Toolchain version:"
       - zig version
-      - echo "[ci] Building multi-target release packages..."
+      - echo "[ci] Building Nightly release for Linux x86_64 (AMD64)..."
       - chmod +x scripts/build_release.sh
-      - ./scripts/build_release.sh
+      - ./scripts/build_release.sh "x86_64-linux-gnu:mini-agent-linux-x86_64"
       - ls -lh releases/
 
   - name: publish-rolling-prerelease
@@ -51,27 +68,24 @@ steps:
         echo "[ci] Purging previous GitHub release for tag 'nightly'..."
         gh release delete nightly -R "${CI_REPO}" --yes --cleanup-tag=false 2>/dev/null || true
 
-        echo "[ci] Publishing fresh Nightly / Latest Rolling Prerelease..."
+        echo "[ci] Publishing fresh Nightly / Latest Rolling Prerelease (Linux x86_64 AMD64)..."
         BUILD_TIME=$(date -u '+%Y-%m-%d %H:%M:%S UTC')
         cat <<EOF | sed -e 's/^[ \t]*//' > /tmp/release_notes.md
         ### 🚀 Rolling Prerelease (Nightly / Latest)
 
-        Automated rolling build produced by Woodpecker CI from the \`main\` branch.
+        Automated rolling build produced by Woodpecker CI for Linux x86_64 (AMD64) from the \`main\` branch.
 
         - **Repository**: [\`${CI_REPO}\`](https://github.com/${CI_REPO})
         - **Branch**: \`main\`
         - **Commit**: [\`${CI_COMMIT_SHA:0:8}\`](https://github.com/${CI_REPO}/commit/${CI_COMMIT_SHA})
         - **Commit Message**: ${CI_COMMIT_MESSAGE}
         - **Pipeline Build**: #${CI_PIPELINE_NUMBER}
+        - **Platform**: Linux x86_64 (AMD64)
         - **Timestamp**: ${BUILD_TIME}
 
-        #### Precompiled Artifacts
-        - **Linux x86_64**: \`mini-agent-linux-x86_64.tar.gz\`
-        - **Linux aarch64**: \`mini-agent-linux-aarch64.tar.gz\`
-        - **macOS x86_64**: \`mini-agent-macos-x86_64.tar.gz\`
-        - **macOS Apple Silicon**: \`mini-agent-macos-aarch64.tar.gz\`
-        - **Windows x86_64**: \`mini-agent-windows-x86_64.zip\`
-        - **Checksums**: \`SHA256SUMS.txt\`
+        #### Artifacts
+        - \`mini-agent-linux-x86_64.tar.gz\`
+        - \`SHA256SUMS.txt\`
 
         > [!NOTE]
         > This release is continuously updated whenever new commits are pushed to the \`main\` branch.

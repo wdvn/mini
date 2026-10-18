@@ -17,17 +17,32 @@ steps:
   - name: clone
     image: alpine:3.21
     environment:
-      GITHUB_TOKEN:
+      TOKEN_LOWER:
+        from_secret: github_token
+      TOKEN_UPPER:
         from_secret: GITHUB_TOKEN
     commands:
       - apk add --no-cache git
-      - git config --global --replace-all safe.directory '*'
-      - git init -b main .
-      - git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${CI_REPO}.git"
-      - echo "=== Fetching commit ${CI_COMMIT_SHA} ==="
-      - git fetch --depth=1 origin "+${CI_COMMIT_SHA}:"
-      - git checkout -qf FETCH_HEAD
-      - git log -n 1 --oneline
+      - |
+        AUTH_TOKEN="${TOKEN_LOWER:-${TOKEN_UPPER:-$GITHUB_TOKEN}}"
+        if [ -z "$AUTH_TOKEN" ]; then
+          echo "=================================================================="
+          echo "ERROR: GitHub Token secret is missing or empty!"
+          echo "Please add a secret in Woodpecker Web UI:"
+          echo "  Repository -> Settings -> Secrets -> Add Secret"
+          echo "  Name: 'github_token' (lowercase)"
+          echo "  Value: your GitHub Personal Access Token (PAT) with 'repo' scope"
+          echo "  Events: enable 'Push', 'Tag', and 'Manual'"
+          echo "=================================================================="
+          exit 1
+        fi
+        git config --global --replace-all safe.directory '*'
+        git init -b main .
+        git remote add origin "https://x-access-token:${AUTH_TOKEN}@github.com/${CI_REPO}.git"
+        echo "=== Fetching commit ${CI_COMMIT_SHA} ==="
+        git fetch --depth=1 origin "+${CI_COMMIT_SHA}:"
+        git checkout -qf FETCH_HEAD
+        git log -n 1 --oneline
     when:
       branch: main
       event: [push, manual]
@@ -66,14 +81,16 @@ steps:
   - name: publish-release
     image: alpine:3.21
     environment:
-      GITHUB_TOKEN:
+      TOKEN_LOWER:
+        from_secret: github_token
+      TOKEN_UPPER:
         from_secret: GITHUB_TOKEN
     commands:
       - apk add --no-cache github-cli git bash
       - |
-        AUTH_TOKEN="${GITHUB_TOKEN:-$GH_TOKEN}"
+        AUTH_TOKEN="${TOKEN_LOWER:-${TOKEN_UPPER:-$GITHUB_TOKEN}}"
         if [ -z "$AUTH_TOKEN" ]; then
-          echo "ERROR: GITHUB_TOKEN secret is not set in Woodpecker repository settings."
+          echo "ERROR: GitHub Token secret is not set in Woodpecker repository settings."
           exit 1
         fi
         export GH_TOKEN="$AUTH_TOKEN"

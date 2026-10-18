@@ -1,49 +1,45 @@
 # Woodpecker CI Pipeline for mini-agent
-# Triggers ONLY on push to branch 'main' to generate rolling Nightly/Latest prereleases.
-# Target platform: Linux x86_64 (AMD64)
-# All other branches and pull requests are skipped.
+# Modeled after ocypode CI architecture
+# Docs: https://woodpecker-ci.org/docs/usage/pipeline-syntax
 
+# Chỉ chạy pipeline trên nhánh main
 when:
-  - event: push
-    branch: main
-
-# Disable default unauthenticated clone to support private/authenticated GitHub repositories
-skip_clone: true
+  branch: main
+  event: [push, manual]
 
 steps:
-  - name: clone
-    image: alpine:3.21
-    environment:
-      GITHUB_TOKEN:
-        from_secret: GITHUB_TOKEN
-    commands:
-      - apk add --no-cache git
-      - git config --global --replace-all safe.directory '*'
-      - git init -b main .
-      - git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${CI_REPO}.git"
-      - echo "[ci] Fetching commit ${CI_COMMIT_SHA}..."
-      - git fetch --depth=1 origin "${CI_COMMIT_SHA}"
-      - git checkout -qf FETCH_HEAD
-
+  # -----------------------------------------------------------
+  # 1. Chạy Unit Test Suite
+  # -----------------------------------------------------------
   - name: test
     image: kassany/alpine-ziglang:0.16.0
     commands:
-      - echo "[ci] Toolchain version:"
+      - echo "=== 1. Checking Toolchain ==="
       - zig version
-      - echo "[ci] Running unit tests..."
+      - echo "=== 2. Running Test Suite ==="
       - zig build test-unit --summary all
+    when:
+      branch: main
+      event: [push, manual]
 
-  - name: build-nightly-linux-x86_64
+  # -----------------------------------------------------------
+  # 2. Build Nightly Release cho Linux x86_64 (AMD64)
+  # -----------------------------------------------------------
+  - name: build-nightly
     image: kassany/alpine-ziglang:0.16.0
     commands:
-      - echo "[ci] Toolchain version:"
-      - zig version
-      - echo "[ci] Building Nightly release for Linux x86_64 (AMD64)..."
+      - echo "=== 1. Building Nightly Package (Linux x86_64 AMD64) ==="
       - chmod +x scripts/build_release.sh
       - ./scripts/build_release.sh "x86_64-linux-gnu:mini-agent-linux-x86_64"
       - ls -lh releases/
+    when:
+      branch: main
+      event: [push, manual]
 
-  - name: publish-rolling-prerelease
+  # -----------------------------------------------------------
+  # 3. Đẩy Rolling Prerelease lên GitHub Releases
+  # -----------------------------------------------------------
+  - name: publish-release
     image: alpine:3.21
     environment:
       GITHUB_TOKEN:
@@ -53,7 +49,7 @@ steps:
       - |
         AUTH_TOKEN="${GITHUB_TOKEN:-$GH_TOKEN}"
         if [ -z "$AUTH_TOKEN" ]; then
-          echo "[ci] ERROR: GITHUB_TOKEN secret is not set in Woodpecker repository settings."
+          echo "ERROR: GITHUB_TOKEN secret is not set in Woodpecker repository settings."
           exit 1
         fi
         export GH_TOKEN="$AUTH_TOKEN"
@@ -61,14 +57,14 @@ steps:
         git config user.name "woodpecker-ci[bot]"
         git config user.email "woodpecker-ci[bot]@users.noreply.github.com"
 
-        echo "[ci] Updating remote 'nightly' tag to ${CI_COMMIT_SHA}..."
+        echo "=== Updating remote 'nightly' tag to ${CI_COMMIT_SHA} ==="
         git tag -f nightly
         git push -f "https://x-access-token:${AUTH_TOKEN}@github.com/${CI_REPO}.git" nightly
 
-        echo "[ci] Purging previous GitHub release for tag 'nightly'..."
+        echo "=== Purging previous GitHub release for tag 'nightly' ==="
         gh release delete nightly -R "${CI_REPO}" --yes --cleanup-tag=false 2>/dev/null || true
 
-        echo "[ci] Publishing fresh Nightly / Latest Rolling Prerelease (Linux x86_64 AMD64)..."
+        echo "=== Publishing fresh Nightly Prerelease (Linux x86_64 AMD64) ==="
         BUILD_TIME=$(date -u '+%Y-%m-%d %H:%M:%S UTC')
         cat <<EOF | sed -e 's/^[ \t]*//' > /tmp/release_notes.md
         ### 🚀 Rolling Prerelease (Nightly / Latest)
@@ -97,4 +93,20 @@ steps:
           --notes-file /tmp/release_notes.md \
           --prerelease
 
-        echo "[ci] Rolling prerelease updated successfully!"
+        echo "Rolling prerelease updated successfully!"
+    when:
+      branch: main
+      event: [push, manual]
+
+  # -----------------------------------------------------------
+  # 4. Dọn dẹp ổ đĩa cuối cùng (chạy cả khi success lẫn failure trên nhánh main)
+  # -----------------------------------------------------------
+  - name: cleanup
+    image: alpine:3.21
+    commands:
+      - echo "=== Running Final Workspace & Disk Cleanup ==="
+      - rm -rf .zig-cache zig-out releases /tmp/release_notes.md
+      - echo "Workspace and disk cleaned successfully."
+    when:
+      branch: main
+      status: [success, failure]

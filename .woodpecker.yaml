@@ -7,7 +7,31 @@ when:
   branch: main
   event: [push, manual]
 
+# Bỏ qua clone mặc định không xác thực để hỗ trợ private GitHub repository
+skip_clone: true
+
 steps:
+  # -----------------------------------------------------------
+  # 0. Authenticated Clone cho Private Repository
+  # -----------------------------------------------------------
+  - name: clone
+    image: alpine:3.21
+    environment:
+      GITHUB_TOKEN:
+        from_secret: GITHUB_TOKEN
+    commands:
+      - apk add --no-cache git
+      - git config --global --replace-all safe.directory '*'
+      - git init -b main .
+      - git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${CI_REPO}.git"
+      - echo "=== Fetching commit ${CI_COMMIT_SHA} ==="
+      - git fetch --depth=1 origin "+${CI_COMMIT_SHA}:"
+      - git checkout -qf FETCH_HEAD
+      - git log -n 1 --oneline
+    when:
+      branch: main
+      event: [push, manual]
+
   # -----------------------------------------------------------
   # 1. Chạy Unit Test Suite
   # -----------------------------------------------------------

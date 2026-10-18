@@ -1,6 +1,7 @@
 # Woodpecker CI Pipeline for mini-agent
 # Triggers ONLY on push to branch 'main' to generate rolling Nightly/Latest prereleases.
 # All other branches and pull requests are skipped.
+# Uses pre-baked Zig 0.16.0 Docker image so Zig is NEVER re-downloaded on each build.
 
 when:
   - event: push
@@ -8,29 +9,22 @@ when:
 
 steps:
   - name: test
-    image: alpine:3.21
+    image: kassany/alpine-ziglang:0.16.0
     commands:
-      - apk add --no-cache curl xz tar bash git
-      - mkdir -p .tools/zig
-      - |
-        if [ ! -x ".tools/zig/zig" ]; then
-          echo "[ci] Downloading Zig 0.16.0 static toolchain..."
-          curl -sSL https://ziglang.org/download/0.16.0/zig-x86_64-linux-0.16.0.tar.xz | tar -xJ --strip-components=1 -C .tools/zig
-        fi
-      - export PATH="$(pwd)/.tools/zig:$PATH"
+      - echo "[ci] Toolchain version:"
       - zig version
       - echo "[ci] Running unit tests..."
       - zig build test-unit --summary all
 
   - name: build-release
-    image: alpine:3.21
+    image: kassany/alpine-ziglang:0.16.0
     commands:
-      - apk add --no-cache curl xz tar zip bash git
-      - export PATH="$(pwd)/.tools/zig:$PATH"
+      - echo "[ci] Toolchain version:"
       - zig version
       - echo "[ci] Building multi-target release packages..."
       - chmod +x scripts/build_release.sh
       - ./scripts/build_release.sh
+      - ls -lh releases/
 
   - name: publish-rolling-prerelease
     image: alpine:3.21

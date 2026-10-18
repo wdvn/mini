@@ -1,0 +1,10 @@
+FROM kassany/alpine-ziglang:0.16.0
+USER root
+
+# Install bash, git, zip, and github-cli
+RUN apk add --no-cache bash git zip github-cli ca-certificates
+
+# Verify tools
+RUN zig version && gh --version
+
+WORKDIR /build

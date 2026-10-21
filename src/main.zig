@@ -15,6 +15,7 @@ pub const agent_mod = @import("core/agent.zig");
 pub const protocol_mod = @import("core/protocol.zig");
 pub const history_mod = @import("core/history.zig");
 pub const skills_mod = @import("core/skills.zig");
+pub const prompts_mod = @import("core/prompts.zig");
 pub const json_mod = @import("core/json.zig");
 pub const backends = struct {
     pub const openai_mod = @import("backends/openai.zig");
@@ -756,4 +757,5 @@ test {
     _ = task_history_log_mod;
     _ = task_retention_mod;
     _ = task_root_mod;
+    _ = prompts_mod;
 }

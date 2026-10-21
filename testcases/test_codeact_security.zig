@@ -46,6 +46,7 @@ test {
     _ = @import("test_rfc000_validation.zig");
     _ = @import("test_durable_task.zig");
     _ = @import("test_skills_multitier.zig");
+    _ = @import("test_prompts_mod.zig");
 }
 
 

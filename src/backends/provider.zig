@@ -16,10 +16,46 @@ pub const WireProtocol = enum {
     chat_completions,
     /// OpenAI Responses API (POST /v1/responses)
     responses,
+    /// Anthropic Messages API (POST /v1/messages)
+    messages,
     /// OpenRouter Decision Models API (POST /api/alpha/decisions)
     decisions,
     /// Try Responses first, fallback to Chat Completions (default auto-negotiate)
     auto,
+
+    /// Parse protocol from string: supports canonical wire names and short aliases.
+    pub fn fromString(raw: []const u8) ?WireProtocol {
+        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        if (trimmed.len == 0) return null;
+
+        if (std.ascii.eqlIgnoreCase(trimmed, "chat_completions") or std.ascii.eqlIgnoreCase(trimmed, "complete")) {
+            return .chat_completions;
+        }
+        if (std.ascii.eqlIgnoreCase(trimmed, "responses") or std.ascii.eqlIgnoreCase(trimmed, "response")) {
+            return .responses;
+        }
+        if (std.ascii.eqlIgnoreCase(trimmed, "messages") or std.ascii.eqlIgnoreCase(trimmed, "message")) {
+            return .messages;
+        }
+        if (std.ascii.eqlIgnoreCase(trimmed, "decisions") or std.ascii.eqlIgnoreCase(trimmed, "decision")) {
+            return .decisions;
+        }
+        if (std.ascii.eqlIgnoreCase(trimmed, "auto")) {
+            return .auto;
+        }
+        return null;
+    }
+
+    /// Return canonical wire endpoint name.
+    pub fn toCanonicalName(self: WireProtocol) []const u8 {
+        return switch (self) {
+            .chat_completions => "chat_completions",
+            .responses => "responses",
+            .messages => "messages",
+            .decisions => "decisions",
+            .auto => "auto",
+        };
+    }
 };
 
 pub const ReasoningField = enum {

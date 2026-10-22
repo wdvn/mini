@@ -237,6 +237,22 @@ pub fn build(b: *std.Build) void {
     const test_wire_proto_step = b.step("test-wire-proto", "Run WireProtocol canonical and alias parsing tests");
     test_wire_proto_step.dependOn(&run_wire_proto_tests.step);
 
+    // 3i. Chat Completions protocol adapter testcases
+    const chat_proto_mod = b.createModule(.{
+        .root_source_file = b.path("testcases/test_protocol_chat_completions.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    chat_proto_mod.addImport("mini", test_mod);
+    chat_proto_mod.addIncludePath(qjs_path);
+    chat_proto_mod.linkLibrary(qjs_lib);
+    chat_proto_mod.addOptions("build_info", build_info);
+    const chat_proto_tests = b.addTest(.{ .root_module = chat_proto_mod });
+    const run_chat_proto_tests = b.addRunArtifact(chat_proto_tests);
+    const test_chat_proto_step = b.step("test-chat-proto", "Run Chat Completions wire protocol adapter tests");
+    test_chat_proto_step.dependOn(&run_chat_proto_tests.step);
+
     // 4. Linux parent-death regression for managed process groups
     const parent_death_exe = b.addExecutable(.{
         .name = "test-process-parent-death",
@@ -285,6 +301,7 @@ pub fn build(b: *std.Build) void {
     test_unit_step.dependOn(&run_capabilities_tests.step);
     test_unit_step.dependOn(&run_decision_proto_tests.step);
     test_unit_step.dependOn(&run_wire_proto_tests.step);
+    test_unit_step.dependOn(&run_chat_proto_tests.step);
     test_unit_step.dependOn(&run_parent_death.step);
 
     // 3. E2E tests with mock LLM server

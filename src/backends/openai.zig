@@ -34,6 +34,7 @@ const provider = @import("provider.zig");
 const capabilities = @import("capabilities.zig");
 const JsProviderAdapter = @import("js_provider.zig").JsProviderAdapter;
 const ThinkingFilter = @import("thinking_filter.zig").Filter;
+const protocols = @import("protocols/mod.zig");
 
 // ---------------------------------------------------------------------------
 // ---------------------------------------------------------------------------
@@ -45,12 +46,14 @@ pub const ProtocolMode = enum {
     auto,
     chat_completions,
     responses,
+    messages,
     decisions,
 
     pub fn fromString(s: []const u8) ProtocolMode {
         if (std.mem.eql(u8, s, "decisions") or std.mem.eql(u8, s, "decision")) return .decisions;
-        if (std.mem.eql(u8, s, "chat") or std.mem.eql(u8, s, "chat_completions") or std.mem.eql(u8, s, "completions")) return .chat_completions;
+        if (std.mem.eql(u8, s, "chat") or std.mem.eql(u8, s, "chat_completions") or std.mem.eql(u8, s, "completions") or std.mem.eql(u8, s, "complete")) return .chat_completions;
         if (std.mem.eql(u8, s, "responses") or std.mem.eql(u8, s, "response")) return .responses;
+        if (std.mem.eql(u8, s, "messages") or std.mem.eql(u8, s, "message") or std.mem.eql(u8, s, "claude")) return .messages;
         return .auto;
     }
 };
@@ -250,13 +253,14 @@ pub const Client = struct {
         return switch (profile.protocol) {
             .chat_completions => .chat_completions,
             .responses => .responses,
+            .messages => .messages,
             .decisions => .decisions,
             .auto => self.cached_protocol orelse .responses,
         };
     }
 
     pub fn formatEndpointUrl(base_url: []const u8, protocol: ProtocolMode, buf: *[512]u8) []const u8 {
-        // PSEUDOCODE: Append 'responses', 'chat/completions', or 'alpha/decisions' to root API URL.
+        // PSEUDOCODE: Append 'responses', 'messages', 'chat/completions', or 'alpha/decisions' to root API URL.
         const root_url = getRootApiUrl(base_url);
         if (protocol == .decisions) {
             if (std.mem.endsWith(u8, root_url, "/v1")) {
@@ -269,7 +273,7 @@ pub const Client = struct {
             const sep = if (std.mem.endsWith(u8, root_url, "/")) "" else "/";
             return std.fmt.bufPrint(buf, "{s}{s}decisions", .{ root_url, sep }) catch base_url;
         }
-        const endpoint_suffix = if (protocol == .responses) "responses" else "chat/completions";
+        const endpoint_suffix = if (protocol == .responses) "responses" else if (protocol == .messages) "messages" else "chat/completions";
         const sep = if (std.mem.endsWith(u8, root_url, "/")) "" else "/";
         return std.fmt.bufPrint(buf, "{s}{s}{s}", .{ root_url, sep, endpoint_suffix }) catch base_url;
     }
@@ -295,6 +299,8 @@ pub const Client = struct {
         // PSEUDOCODE: Build protocol-appropriate JSON request body and run adapter transform.
         const native_body = if (active_protocol == .decisions)
             try buildDecisionsRequestBody(self.alloc, self.model, system_prompt, msgs)
+        else if (active_protocol == .messages)
+            try protocols.messages.buildRequestBody(self.alloc, self.model, self.max_tokens, self.active_reasoning_max_tokens, system_prompt, msgs, tools)
         else if (active_protocol == .responses)
             try buildResponsesRequestBody(self.alloc, self.model, self.max_tokens, self.disable_reasoning_effort, self.active_reasoning_effort, self.active_reasoning_max_tokens, system_prompt, msgs, tools, profile)
         else

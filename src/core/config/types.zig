@@ -23,12 +23,14 @@ pub const OpenAiProtocol = enum {
     auto,
     chat_completions,
     responses,
+    messages,
     decisions,
 
     pub fn fromString(s: []const u8) OpenAiProtocol {
         if (std.mem.eql(u8, s, "decisions") or std.mem.eql(u8, s, "decision")) return .decisions;
         if (std.mem.eql(u8, s, "responses") or std.mem.eql(u8, s, "response")) return .responses;
-        if (std.mem.eql(u8, s, "chat") or std.mem.eql(u8, s, "chat_completions") or std.mem.eql(u8, s, "completions")) return .chat_completions;
+        if (std.mem.eql(u8, s, "messages") or std.mem.eql(u8, s, "message") or std.mem.eql(u8, s, "claude")) return .messages;
+        if (std.mem.eql(u8, s, "chat") or std.mem.eql(u8, s, "chat_completions") or std.mem.eql(u8, s, "completions") or std.mem.eql(u8, s, "complete")) return .chat_completions;
         return .auto;
     }
 };

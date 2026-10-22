@@ -19,7 +19,7 @@ pub const Backend = union(enum) {
     /// Display name of backend.
     pub fn name(self: Backend) []const u8 {
         return switch (self) {
-            .openai => "openai-compat",
+            .openai => "adaptive",
             .claude => "claude",
             .ollama => "ollama",
         };
@@ -38,7 +38,13 @@ pub const Backend = union(enum) {
     /// scattering if-else throughout agent loop).
     pub fn sanitizeHistory(self: *Backend, hist: *history_mod.History) bool {
         return switch (self.*) {
-            .openai => hist.ensureOpenAICompatible(),
+            .openai => |*c| {
+                const active = c.resolveActiveProtocol(c.profile);
+                if (active == .messages) {
+                    return hist.ensureClaudeCompatible();
+                }
+                return hist.ensureOpenAICompatible();
+            },
             .claude => hist.ensureClaudeCompatible(),
             // Ollama uses OpenAI-compatible format.
             .ollama => hist.ensureOpenAICompatible(),

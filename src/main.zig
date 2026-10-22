@@ -28,6 +28,7 @@ pub const backends = struct {
     pub const thinking_filter_mod = @import("backends/thinking_filter.zig");
     pub const capabilities_mod = @import("backends/capabilities.zig");
     pub const protocols = @import("backends/protocols/mod.zig");
+    pub const adaptive = @import("backends/adaptive.zig");
 };
 pub const capabilities_mod = backends.capabilities_mod;
 pub const journal_mod = @import("core/journal.zig");

@@ -1,0 +1,373 @@
+//! adaptive.zig — Unified Adaptive Provider client.
+//!
+//! Normalizes backend dispatch across all four wire protocols:
+//! - chat_completions (POST /chat/completions)
+//! - responses (POST /responses)
+//! - messages (POST /messages)
+//! - decisions (POST /api/alpha/decisions)
+//! Handles endpoint formatting, authentication header injection,
+//! and auto-negotiation protocol fallback.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const proto = @import("../core/protocol.zig");
+const json = @import("../core/json.zig");
+const http_lib = @import("../lib/http_request.zig");
+const utils = @import("../core/utils.zig");
+const hooks = @import("../core/hooks.zig");
+const main = @import("../main.zig");
+const provider = @import("provider.zig");
+const protocols = @import("protocols/mod.zig");
+const StreamCtx = protocols.StreamCtx;
+const JsProviderAdapter = @import("js_provider.zig").JsProviderAdapter;
+const ThinkingFilter = @import("thinking_filter.zig").Filter;
+
+pub fn formatEndpointUrl(base_url: []const u8, protocol: provider.WireProtocol, buf: *[512]u8) []const u8 {
+    if (protocol == .decisions) {
+        return protocols.decisions.formatEndpointUrl(base_url, buf);
+    }
+    const root_url = protocols.decisions.getRootApiUrl(base_url);
+    const suffix = switch (protocol) {
+        .chat_completions => "chat/completions",
+        .responses => "responses",
+        .messages => "messages",
+        .decisions => "decisions",
+        .auto => "responses",
+    };
+    const sep = if (std.mem.endsWith(u8, root_url, "/")) "" else "/";
+    return std.fmt.bufPrint(buf, "{s}{s}{s}", .{ root_url, sep, suffix }) catch base_url;
+}
+
+pub fn formatAuthHeader(api_header: []const u8, api_key: []const u8, protocol: provider.WireProtocol, buf: *[512]u8) []const u8 {
+    const api_key_str = if (api_key.len > 0) api_key else "nokey";
+    if (protocol == .messages) {
+        return std.fmt.bufPrint(buf, "x-api-key: {s}", .{api_key_str}) catch "x-api-key: nokey";
+    }
+    if (std.mem.eql(u8, api_header, "Authorization")) {
+        return std.fmt.bufPrint(buf, "Authorization: Bearer {s}", .{api_key_str}) catch "Authorization: Bearer nokey";
+    }
+    return std.fmt.bufPrint(buf, "{s}: {s}", .{ api_header, api_key_str }) catch "Authorization: Bearer nokey";
+}
+
+pub const Client = struct {
+    alloc: Allocator,
+    url: []const u8,
+    api_key: []const u8,
+    api_header: []const u8,
+    model: []const u8,
+    max_tokens: u32,
+    protocol_mode: provider.WireProtocol,
+    cached_protocol: ?provider.WireProtocol = null,
+    profile: provider.ProviderProfile,
+    provider_js_list: []const []const u8 = &.{},
+
+    active_reasoning_effort: ?[]const u8 = null,
+    active_reasoning_max_tokens: ?u32 = null,
+    active_thinking_budget: ?u32 = null,
+    disable_reasoning_effort: bool = false,
+    disable_stream_options: bool = false,
+    use_completion_tokens: bool = false,
+
+    pub fn init(
+        alloc: Allocator,
+        url: []const u8,
+        api_key: []const u8,
+        api_header: []const u8,
+        model: []const u8,
+        max_tokens: u32,
+        protocol_mode: provider.WireProtocol,
+    ) Client {
+        const prof = provider.resolveProfile(null, url);
+        return initWithProfile(alloc, url, api_key, api_header, model, max_tokens, protocol_mode, prof);
+    }
+
+    pub fn initWithProvider(
+        alloc: Allocator,
+        url: []const u8,
+        api_key: []const u8,
+        api_header: []const u8,
+        model: []const u8,
+        max_tokens: u32,
+        protocol_mode: provider.WireProtocol,
+        provider_key: []const u8,
+    ) Client {
+        const prof = provider.resolveProfile(provider_key, url);
+        return initWithProfile(alloc, url, api_key, api_header, model, max_tokens, protocol_mode, prof);
+    }
+
+    pub fn initWithProfile(
+        alloc: Allocator,
+        url: []const u8,
+        api_key: []const u8,
+        api_header: []const u8,
+        model: []const u8,
+        max_tokens: u32,
+        protocol_mode: provider.WireProtocol,
+        prof: provider.ProviderProfile,
+    ) Client {
+        return .{
+            .alloc = alloc,
+            .url = url,
+            .api_key = api_key,
+            .api_header = api_header,
+            .model = model,
+            .max_tokens = max_tokens,
+            .protocol_mode = protocol_mode,
+            .profile = prof,
+            .disable_stream_options = !prof.supports_stream_options,
+            .use_completion_tokens = prof.use_completion_tokens,
+        };
+    }
+
+    pub fn setReasoningEffort(self: *Client, effort: ?[]const u8) void {
+        self.active_reasoning_effort = effort;
+    }
+
+    pub fn setReasoningMaxTokens(self: *Client, max_tokens: ?u32) void {
+        self.active_reasoning_max_tokens = max_tokens;
+    }
+
+    pub fn setThinkingBudget(self: *Client, budget: ?u32) void {
+        self.active_thinking_budget = budget;
+    }
+
+    pub fn resolveActiveProtocol(self: *const Client) provider.WireProtocol {
+        if (self.protocol_mode != .auto) return self.protocol_mode;
+        if (self.cached_protocol) |cached| return cached;
+        if (self.profile.protocol != .auto) return self.profile.protocol;
+        return .responses;
+    }
+
+    pub fn checkProtocolFallback(
+        self: *Client,
+        active_protocol: *provider.WireProtocol,
+        profile: provider.ProviderProfile,
+        req_http_code: u32,
+        raw_resp: []const u8,
+        has_tools: bool,
+    ) bool {
+        if (self.protocol_mode != .auto or profile.protocol != .auto) return false;
+
+        if (req_http_code == 400 and (std.mem.indexOf(u8, raw_resp, "is a decisions model") != null or
+            std.mem.indexOf(u8, raw_resp, "decisions endpoint") != null))
+        {
+            active_protocol.* = .decisions;
+            self.cached_protocol = .decisions;
+            return true;
+        }
+
+        if (active_protocol.* == .chat_completions and req_http_code == 400) {
+            if (std.mem.indexOf(u8, raw_resp, "responses") != null or
+                std.mem.indexOf(u8, raw_resp, "unsupported_model") != null or
+                (std.mem.indexOf(u8, raw_resp, "reasoning") != null and has_tools))
+            {
+                active_protocol.* = .responses;
+                self.cached_protocol = .responses;
+                return true;
+            }
+        }
+        const responses_rejected = req_http_code == 400 and (std.mem.indexOf(u8, raw_resp, "not found") != null or
+            std.mem.indexOf(u8, raw_resp, "json_parse_error") != null or
+            std.mem.indexOf(u8, raw_resp, "ResponseInput") != null);
+        if (active_protocol.* == .responses and (req_http_code == 404 or responses_rejected)) {
+            active_protocol.* = .chat_completions;
+            self.cached_protocol = .chat_completions;
+            return true;
+        }
+
+        return false;
+    }
+
+    fn effectiveIdleTimeout(self: *const Client) u32 {
+        if (utils.getEnvSlice("MINI_WATCHDOG_ENABLED")) |s| {
+            const v = std.mem.trim(u8, s, " \t");
+            if (std.mem.eql(u8, v, "0") or std.mem.eql(u8, v, "false") or std.mem.eql(u8, v, "off")) return 0;
+        }
+        if (utils.getEnvSlice("MINI_STREAM_IDLE_TIMEOUT")) |s| {
+            return std.fmt.parseInt(u32, std.mem.trim(u8, s, " \t"), 10) catch 0;
+        }
+        if (self.active_thinking_budget) |b| {
+            if (b <= 1024) return 15;
+            if (b > 4096) return 60;
+        }
+        return 30;
+    }
+
+    fn buildActiveRequestBody(
+        self: *Client,
+        active_protocol: provider.WireProtocol,
+        profile: provider.ProviderProfile,
+        system_prompt: []const u8,
+        msgs: []const proto.Message,
+        tools: []const proto.ToolDefinition,
+    ) ![]const u8 {
+        return switch (active_protocol) {
+            .decisions => protocols.decisions.buildRequestBody(self.alloc, self.model, system_prompt, msgs),
+            .responses => protocols.responses.buildRequestBody(
+                self.alloc,
+                profile,
+                self.model,
+                self.max_tokens,
+                self.disable_reasoning_effort,
+                self.active_reasoning_effort,
+                self.active_reasoning_max_tokens,
+                system_prompt,
+                msgs,
+                tools,
+            ),
+            .messages => protocols.messages.buildRequestBody(
+                self.alloc,
+                self.model,
+                self.max_tokens,
+                self.active_thinking_budget orelse self.active_reasoning_max_tokens,
+                system_prompt,
+                msgs,
+                tools,
+            ),
+            .chat_completions, .auto => protocols.chat_completions.buildRequestBody(
+                self.alloc,
+                profile,
+                self.model,
+                self.max_tokens,
+                self.use_completion_tokens,
+                self.disable_reasoning_effort,
+                self.active_reasoning_effort,
+                self.active_reasoning_max_tokens,
+                self.disable_stream_options,
+                system_prompt,
+                msgs,
+                tools,
+            ),
+        };
+    }
+
+    const StreamDispatcher = struct {
+        ctx: *StreamCtx,
+        protocol: provider.WireProtocol,
+        model: []const u8,
+
+        fn onChunk(chunk: []const u8, userdata: *anyopaque) void {
+            const self: *StreamDispatcher = @ptrCast(@alignCast(userdata));
+            const ctx = self.ctx;
+            if (!ctx.raw_accum_init) {
+                ctx.raw_accum = .empty;
+                ctx.raw_accum_init = true;
+            }
+            const remaining = proto.MAX_RESPONSE_SNIPPET_LEN - @min(ctx.raw_accum.items.len, proto.MAX_RESPONSE_SNIPPET_LEN);
+            if (remaining > 0) {
+                ctx.raw_accum.appendSlice(ctx.alloc, chunk[0..@min(chunk.len, remaining)]) catch {};
+            }
+
+            for (chunk) |c| {
+                if (c == '\n') {
+                    self.dispatchLine(ctx.line_buf.items) catch {};
+                    ctx.line_buf.clearRetainingCapacity();
+                } else {
+                    ctx.line_buf.append(ctx.alloc, c) catch {};
+                }
+            }
+        }
+
+        fn dispatchLine(self: *StreamDispatcher, line: []const u8) !void {
+            switch (self.protocol) {
+                .chat_completions, .auto => try protocols.chat_completions.processLine(self.ctx, line),
+                .responses => try protocols.responses.processLine(self.ctx, line),
+                .messages => try protocols.messages.processLine(self.ctx, line),
+                .decisions => try protocols.decisions.processLine(self.ctx, line, self.model),
+            }
+        }
+    };
+
+    pub fn sendMessage(
+        self: *Client,
+        system_prompt: []const u8,
+        msgs: []const proto.Message,
+        tools: []const proto.ToolDefinition,
+        text_cb: ?*const fn ([]const u8) void,
+        think_cb: ?*const fn ([]const u8) void,
+    ) !proto.Response {
+        var active_protocol = self.resolveActiveProtocol();
+
+        var retry_count: u32 = 0;
+        while (retry_count < 4) : (retry_count += 1) {
+            const body = try self.buildActiveRequestBody(active_protocol, self.profile, system_prompt, msgs, tools);
+            defer self.alloc.free(body);
+
+            var ctx = StreamCtx.init(self.alloc);
+            ctx.text_cb = text_cb;
+            ctx.think_cb = think_cb;
+            ctx.filter = .{ .tags = self.profile.thinking_tags };
+            defer ctx.deinit();
+            errdefer ctx.response.deinit();
+
+            var endpoint_buf: [512]u8 = undefined;
+            const full_url = formatEndpointUrl(self.url, active_protocol, &endpoint_buf);
+
+            var auth_buf: [512]u8 = undefined;
+            const auth_hdr = formatAuthHeader(self.api_header, self.api_key, active_protocol, &auth_buf);
+
+            var dispatcher = StreamDispatcher{
+                .ctx = &ctx,
+                .protocol = active_protocol,
+                .model = self.model,
+            };
+
+            var idle_aborted = false;
+            const req_http_code = blk: {
+                if (active_protocol == .messages) {
+                    const headers = [_][]const u8{ auth_hdr, "anthropic-version: " ++ protocols.messages.ANTHROPIC_VERSION, "Content-Type: application/json" };
+                    break :blk http_lib.postStream(self.alloc, main.g_io, .{
+                        .url = full_url,
+                        .headers = &headers,
+                        .body = body,
+                        .timeout_secs = 120,
+                        .idle_timeout_secs = self.effectiveIdleTimeout(),
+                        .out_idle_aborted = &idle_aborted,
+                    }, StreamDispatcher.onChunk, &dispatcher) catch |e| switch (e) {
+                        error.StreamIdleTimeout => @as(u32, 0),
+                        else => return e,
+                    };
+                } else {
+                    const headers = [_][]const u8{ auth_hdr, "Content-Type: application/json" };
+                    break :blk http_lib.postStream(self.alloc, main.g_io, .{
+                        .url = full_url,
+                        .headers = &headers,
+                        .body = body,
+                        .timeout_secs = 120,
+                        .idle_timeout_secs = self.effectiveIdleTimeout(),
+                        .out_idle_aborted = &idle_aborted,
+                    }, StreamDispatcher.onChunk, &dispatcher) catch |e| switch (e) {
+                        error.StreamIdleTimeout => @as(u32, 0),
+                        else => return e,
+                    };
+                }
+            };
+
+            const raw_resp = if (ctx.raw_accum_init) ctx.raw_accum.items else "";
+
+            if (self.checkProtocolFallback(&active_protocol, self.profile, req_http_code, raw_resp, tools.len > 0)) {
+                continue;
+            }
+
+            ctx.response.http_code = req_http_code;
+            if (idle_aborted) {
+                ctx.response.stop_reason = .stream_aborted;
+                ctx.response.generation_stop = .stream_aborted;
+            } else if (req_http_code < 400 and ctx.response.stop_reason == .unknown) {
+                ctx.response.stop_reason = if (ctx.terminal_event_received) .end_turn else .missing_terminal_event;
+                ctx.response.generation_stop = proto.toGenerationStop(ctx.response.stop_reason, req_http_code);
+            }
+
+            if (ctx.raw_accum_init and ctx.raw_accum.items.len > 0) {
+                ctx.response.raw_debug_info = ctx.raw_accum.toOwnedSlice(self.alloc) catch null;
+            }
+
+            // Transfer ownership of response to caller
+            const res = ctx.response;
+            ctx.response = proto.Response.init(self.alloc);
+            return res;
+        }
+
+        return error.MaxRetriesExceeded;
+    }
+};

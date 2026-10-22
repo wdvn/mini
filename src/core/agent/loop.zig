@@ -335,6 +335,7 @@ pub const AgentLoop = struct {
                     .auto => .auto,
                     .chat_completions => .chat_completions,
                     .responses => .responses,
+                    .messages => .messages,
                     .decisions => .decisions,
                 };
                 var client = openai_mod.Client.initWithProvider(
@@ -974,6 +975,7 @@ fn recordSkillLoaded(self: *AgentLoop, tool_name: []const u8, input_json: ?[]con
                 .auto => .auto,
                 .chat_completions => .chat_completions,
                 .responses => .responses,
+                .messages => .messages,
                 .decisions => .decisions,
             };
             self.backend = .{ .openai = openai_mod.Client.initWithProvider(

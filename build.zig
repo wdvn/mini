@@ -301,6 +301,22 @@ pub fn build(b: *std.Build) void {
     const test_messages_proto_step = b.step("test-messages-proto", "Run Messages API wire protocol adapter tests");
     test_messages_proto_step.dependOn(&run_messages_proto_tests.step);
 
+    // 3m. Adaptive client testcases
+    const adaptive_mod = b.createModule(.{
+        .root_source_file = b.path("testcases/test_adaptive_client.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    adaptive_mod.addImport("mini", test_mod);
+    adaptive_mod.addIncludePath(qjs_path);
+    adaptive_mod.linkLibrary(qjs_lib);
+    adaptive_mod.addOptions("build_info", build_info);
+    const adaptive_tests = b.addTest(.{ .root_module = adaptive_mod });
+    const run_adaptive_tests = b.addRunArtifact(adaptive_tests);
+    const test_adaptive_step = b.step("test-adaptive", "Run AdaptiveClient integration tests");
+    test_adaptive_step.dependOn(&run_adaptive_tests.step);
+
     // 4. Linux parent-death regression for managed process groups
     const parent_death_exe = b.addExecutable(.{
         .name = "test-process-parent-death",
@@ -353,6 +369,7 @@ pub fn build(b: *std.Build) void {
     test_unit_step.dependOn(&run_responses_proto_tests.step);
     test_unit_step.dependOn(&run_decisions_proto_tests.step);
     test_unit_step.dependOn(&run_messages_proto_tests.step);
+    test_unit_step.dependOn(&run_adaptive_tests.step);
     test_unit_step.dependOn(&run_parent_death.step);
 
     // 3. E2E tests with mock LLM server

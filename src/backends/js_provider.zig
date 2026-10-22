@@ -384,14 +384,8 @@ pub const JsProviderAdapter = struct {
             if (cstr != null) {
                 defer c.JS_FreeCString(ctx, cstr);
                 const s = std.mem.span(cstr);
-                if (std.mem.eql(u8, s, "chat_completions")) {
-                    self.profile.protocol = .chat_completions;
-                } else if (std.mem.eql(u8, s, "responses")) {
-                    self.profile.protocol = .responses;
-                } else if (std.mem.eql(u8, s, "decisions")) {
-                    self.profile.protocol = .decisions;
-                } else if (std.mem.eql(u8, s, "auto")) {
-                    self.profile.protocol = .auto;
+                if (provider_mod.WireProtocol.fromString(s)) |p| {
+                    self.profile.protocol = p;
                 }
             }
         }

@@ -213,6 +213,7 @@ pub const Client = struct {
         const proto_str = switch (profile.protocol) {
             .chat_completions => "chat_completions",
             .responses => "responses",
+            .messages => "messages",
             .decisions => "decisions",
             .auto => "auto",
         };
@@ -245,7 +246,7 @@ pub const Client = struct {
 
     /// Send messages to API and receive streaming response.
     /// Supports 3-Tier Dual-Protocol Auto-Negotiation & Adaptive Fallback.
-    fn resolveActiveProtocol(self: *const Client, profile: provider.ProviderProfile) ProtocolMode {
+    pub fn resolveActiveProtocol(self: *const Client, profile: provider.ProviderProfile) ProtocolMode {
         // PSEUDOCODE: priority: explicit OPENAI_PROTOCOL > ProviderProfile.protocol > cached auto-negotiate.
         if (self.protocol_mode == .chat_completions) return .chat_completions;
         if (self.protocol_mode == .responses) return .responses;

@@ -9,6 +9,7 @@ const openai_mod = @import("../../backends/openai.zig");
 const claude_mod = @import("../../backends/claude.zig");
 const ollama_mod = @import("../../backends/ollama.zig");
 const history_mod = @import("../history.zig");
+const provider = @import("../../backends/provider.zig");
 
 /// Active AI backend.
 pub const Backend = union(enum) {
@@ -39,7 +40,8 @@ pub const Backend = union(enum) {
     pub fn sanitizeHistory(self: *Backend, hist: *history_mod.History) bool {
         return switch (self.*) {
             .openai => |*c| {
-                const active = c.resolveActiveProtocol(c.profile);
+                const profile = provider.resolveProfile(c.provider_key, c.base_url);
+                const active = c.resolveActiveProtocol(profile);
                 if (active == .messages) {
                     return hist.ensureClaudeCompatible();
                 }

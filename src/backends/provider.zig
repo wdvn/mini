@@ -28,7 +28,7 @@ pub const WireProtocol = enum {
         const trimmed = std.mem.trim(u8, raw, " \t\r\n");
         if (trimmed.len == 0) return null;
 
-        if (std.ascii.eqlIgnoreCase(trimmed, "chat_completions") or std.ascii.eqlIgnoreCase(trimmed, "complete")) {
+        if (std.ascii.eqlIgnoreCase(trimmed, "chat_completions") or std.ascii.eqlIgnoreCase(trimmed, "complete") or std.ascii.eqlIgnoreCase(trimmed, "chat")) {
             return .chat_completions;
         }
         if (std.ascii.eqlIgnoreCase(trimmed, "responses") or std.ascii.eqlIgnoreCase(trimmed, "response")) {

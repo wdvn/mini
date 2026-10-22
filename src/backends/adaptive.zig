@@ -21,6 +21,47 @@ const protocols = @import("protocols/mod.zig");
 const StreamCtx = protocols.StreamCtx;
 const JsProviderAdapter = @import("js_provider.zig").JsProviderAdapter;
 const ThinkingFilter = @import("thinking_filter.zig").Filter;
+const capabilities = @import("capabilities.zig");
+
+pub const ProtocolMode = provider.WireProtocol;
+pub const getRootApiUrl = protocols.getRootApiUrl;
+pub const sanitizeToolName = protocols.sanitizeToolName;
+
+/// Serialize ProviderProfile to JSON for passing to JS provider select() hook.
+pub fn providerProfileToJson(buf: *[512]u8, prof: provider.ProviderProfile) []const u8 {
+    const proto_str = switch (prof.protocol) {
+        .chat_completions => "chat_completions",
+        .responses => "responses",
+        .messages => "messages",
+        .decisions => "decisions",
+        .auto => "auto",
+    };
+    const rf_str = switch (prof.reasoning_field) {
+        .reasoning_content => "reasoning_content",
+        .reasoning => "reasoning",
+        .both => "both",
+    };
+    const echo_str = switch (prof.echo_policy) {
+        .drop => "drop",
+        .echo_required => "echo_required",
+        .echo_optional => "echo_optional",
+    };
+    const tags_str = switch (prof.thinking_tags) {
+        .english_only => "english_only",
+        .english_and_chinese => "english_and_chinese",
+        .none => "none",
+    };
+    const rp_str = switch (prof.reasoning_param) {
+        .top_level_effort => "top_level_effort",
+        .nested_reasoning_object => "nested_reasoning_object",
+        .unsupported => "unsupported",
+    };
+    return std.fmt.bufPrint(buf, "{{\"protocol\":\"{s}\",\"reasoning_field\":\"{s}\",\"echo_policy\":\"{s}\",\"thinking_tags\":\"{s}\",\"reasoning_param\":\"{s}\",\"supports_stream_options\":{s},\"use_completion_tokens\":{s}}}", .{
+        proto_str, rf_str, echo_str, tags_str, rp_str,
+        if (prof.supports_stream_options) "true" else "false",
+        if (prof.use_completion_tokens) "true" else "false",
+    }) catch "{}";
+}
 
 pub fn formatEndpointUrl(base_url: []const u8, protocol: provider.WireProtocol, buf: *[512]u8) []const u8 {
     if (protocol == .decisions) {
@@ -105,12 +146,13 @@ pub const Client = struct {
         protocol_mode: provider.WireProtocol,
         prof: provider.ProviderProfile,
     ) Client {
+        const norm_model = capabilities.normalizeModelAlias(model);
         return .{
             .alloc = alloc,
             .url = url,
             .api_key = api_key,
             .api_header = api_header,
-            .model = model,
+            .model = norm_model,
             .max_tokens = max_tokens,
             .protocol_mode = protocol_mode,
             .profile = prof,
@@ -278,6 +320,43 @@ pub const Client = struct {
         }
     };
 
+    pub fn loadAdapters(self: *const Client) !struct { adapters: []*JsProviderAdapter, active: ?*JsProviderAdapter } {
+        if (self.provider_js_list.len == 0) return .{ .adapters = &.{}, .active = null };
+        const alloc = self.alloc;
+        var list = std.ArrayListUnmanaged(*JsProviderAdapter).empty;
+        errdefer {
+            for (list.items) |a| a.deinit();
+            list.deinit(alloc);
+        }
+        const profile_base = self.profile;
+        var profile_json_buf: [512]u8 = undefined;
+        const profile_json = providerProfileToJson(&profile_json_buf, profile_base);
+        for (self.provider_js_list) |source| {
+            const adapter = JsProviderAdapter.initFromSourceWithProfile(alloc, source, profile_base) catch |err| {
+                main.stderrPrint("[js_provider] Failed to load adapter: {s}\n", .{@errorName(err)});
+                continue;
+            };
+            try list.append(alloc, adapter);
+        }
+        if (list.items.len == 0) {
+            return .{ .adapters = &.{}, .active = null };
+        }
+        const adapters_slice = try list.toOwnedSlice(alloc);
+        errdefer alloc.free(adapters_slice);
+        var active: ?*JsProviderAdapter = null;
+        for (adapters_slice) |adapter| {
+            if (adapter.select(alloc, self.model, self.url, profile_json)) {
+                active = adapter;
+                break;
+            }
+        }
+        return .{ .adapters = adapters_slice, .active = active };
+    }
+
+    pub fn transformBody(self: *const Client, adapter: ?*JsProviderAdapter, body: []const u8) ![]const u8 {
+        return if (adapter) |a| try a.transformRequest(self.alloc, body) else try self.alloc.dupe(u8, body);
+    }
+
     pub fn sendMessage(
         self: *Client,
         system_prompt: []const u8,
@@ -286,17 +365,27 @@ pub const Client = struct {
         text_cb: ?*const fn ([]const u8) void,
         think_cb: ?*const fn ([]const u8) void,
     ) !proto.Response {
+        const adapters_result = try self.loadAdapters();
+        defer {
+            for (adapters_result.adapters) |a| a.deinit();
+            self.alloc.free(adapters_result.adapters);
+        }
+        const adapter = adapters_result.active;
+        const profile = if (adapter) |a| a.profile else self.profile;
         var active_protocol = self.resolveActiveProtocol();
 
         var retry_count: u32 = 0;
         while (retry_count < 4) : (retry_count += 1) {
-            const body = try self.buildActiveRequestBody(active_protocol, self.profile, system_prompt, msgs, tools);
+            const native_body = try self.buildActiveRequestBody(active_protocol, profile, system_prompt, msgs, tools);
+            defer self.alloc.free(native_body);
+            const body = try self.transformBody(adapter, native_body);
             defer self.alloc.free(body);
 
             var ctx = StreamCtx.init(self.alloc);
+            ctx.adapter = adapter;
             ctx.text_cb = text_cb;
             ctx.think_cb = think_cb;
-            ctx.filter = .{ .tags = self.profile.thinking_tags };
+            ctx.filter = .{ .tags = profile.thinking_tags };
             defer ctx.deinit();
             errdefer ctx.response.deinit();
 
@@ -345,7 +434,7 @@ pub const Client = struct {
 
             const raw_resp = if (ctx.raw_accum_init) ctx.raw_accum.items else "";
 
-            if (self.checkProtocolFallback(&active_protocol, self.profile, req_http_code, raw_resp, tools.len > 0)) {
+            if (self.checkProtocolFallback(&active_protocol, profile, req_http_code, raw_resp, tools.len > 0)) {
                 continue;
             }
 

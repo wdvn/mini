@@ -11,10 +11,9 @@
 const std = @import("std");
 const mini = @import("mini");
 const capabilities = mini.capabilities_mod;
-const ModelCapability = capabilities.ModelCapability;
 const CapabilityCache = capabilities.CapabilityCache;
-const openai = mini.backends.openai_mod;
-const claude = mini.backends.claude_mod;
+const ModelCapability = capabilities.ModelCapability;
+const adaptive = mini.backends.adaptive;
 const agent_mod = mini.agent_mod;
 const config_mod = mini.config_mod;
 const journal_mod = mini.journal_mod;
@@ -167,26 +166,26 @@ test "capabilities: CapabilityCache memory lifecycle" {
 test "capabilities: Backend setReasoningMaxTokens dispatch" {
     const alloc = std.testing.allocator;
 
-    // 1. OpenAI Backend
-    var openai_backend: agent_mod.Backend = .{
-        .openai = openai.Client.init(alloc, "http://127.0.0.1:8000/v1", "key", "Authorization", "o3-mini", 4096),
+    // 1. Adaptive Backend with auto / reasoning_max_tokens
+    var adaptive_backend: agent_mod.Backend = .{
+        .client = adaptive.Client.init(alloc, "http://127.0.0.1:8000/v1", "key", "Authorization", "o3-mini", 4096, .auto),
     };
-    try std.testing.expect(openai_backend.openai.active_reasoning_max_tokens == null);
+    try std.testing.expect(adaptive_backend.client.active_reasoning_max_tokens == null);
 
-    openai_backend.setReasoningMaxTokens(2048);
-    try std.testing.expectEqual(@as(?u32, 2048), openai_backend.openai.active_reasoning_max_tokens);
+    adaptive_backend.setReasoningMaxTokens(2048);
+    try std.testing.expectEqual(@as(?u32, 2048), adaptive_backend.client.active_reasoning_max_tokens);
 
-    openai_backend.setReasoningMaxTokens(null);
-    try std.testing.expect(openai_backend.openai.active_reasoning_max_tokens == null);
+    adaptive_backend.setReasoningMaxTokens(null);
+    try std.testing.expect(adaptive_backend.client.active_reasoning_max_tokens == null);
 
-    // 2. Claude Backend
-    var claude_backend: agent_mod.Backend = .{
-        .claude = claude.Client.init(alloc, "sk-ant-test", "claude-3-7-sonnet", 4096),
+    // 2. Adaptive Backend with messages / thinking_budget
+    var messages_backend: agent_mod.Backend = .{
+        .client = adaptive.Client.init(alloc, "https://api.anthropic.com/v1", "sk-ant-test", "x-api-key", "claude-3-7-sonnet", 4096, .messages),
     };
-    try std.testing.expect(claude_backend.claude.active_thinking_budget == null);
+    try std.testing.expect(messages_backend.client.active_thinking_budget == null);
 
-    claude_backend.setReasoningMaxTokens(3072);
-    try std.testing.expectEqual(@as(?u32, 3072), claude_backend.claude.active_thinking_budget);
+    messages_backend.setThinkingBudget(3072);
+    try std.testing.expectEqual(@as(?u32, 3072), messages_backend.client.active_thinking_budget);
 }
 
 test "capabilities: journal act_generation_slow event exists" {

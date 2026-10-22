@@ -203,3 +203,24 @@ pub const StreamCtx = struct {
         }
     }
 };
+
+pub const getRootApiUrl = decisions.getRootApiUrl;
+
+/// Sanitize raw tool name from streaming chunks:
+/// Strips trailing XML/DSML tags (`<...`), newlines, and non-identifier characters.
+/// Returns null if name is empty or completely malformed.
+pub fn sanitizeToolName(raw: []const u8) ?[]const u8 {
+    var name = raw;
+    if (std.mem.indexOfScalar(u8, name, '<')) |idx| {
+        name = name[0..idx];
+    }
+    if (std.mem.indexOfScalar(u8, name, '\n')) |idx| {
+        name = name[0..idx];
+    }
+    name = std.mem.trim(u8, name, " \t\r");
+    if (name.len == 0) return null;
+    for (name) |c| {
+        if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-') return null;
+    }
+    return name;
+}

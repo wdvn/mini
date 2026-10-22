@@ -18,9 +18,8 @@ const testing = std.testing;
 const mini = @import("mini");
 
 const json = mini.json_mod;
-const openai = mini.backends.openai_mod;
-const claude = mini.backends.claude_mod;
-const ollama = mini.backends.ollama_mod;
+const protocols = mini.backends.protocols;
+const adaptive = mini.backends.adaptive;
 const provider_mod = mini.backends.provider_mod;
 const thinking_filter_mod = mini.backends.thinking_filter_mod;
 const proto = mini.protocol_mod;
@@ -383,10 +382,11 @@ fn emptyTools() []proto.ToolDefinition {
     return &.{};
 }
 
-test "backend_edge: openai buildRequestBody with empty history/tools" {
+test "backend_edge: chat_completions buildRequestBody with empty history/tools" {
     const alloc = testing.allocator;
-    const body = try openai.buildRequestBody(
-        alloc, "gpt-4o", 1024, false, false, null, false, "system",
+    const prof = provider_mod.getProfile("openai");
+    const body = try protocols.chat_completions.buildRequestBody(
+        alloc, prof, "gpt-4o", 1024, false, false, null, null, false, "system",
         emptyMsgs(), emptyTools(),
     );
     defer alloc.free(body);
@@ -394,53 +394,54 @@ test "backend_edge: openai buildRequestBody with empty history/tools" {
     try testing.expect(std.mem.indexOf(u8, body, "\"stream\":true") != null);
 }
 
-test "backend_edge: openai getRootApiUrl normalizes suffix variants" {
+test "backend_edge: adaptive getRootApiUrl normalizes suffix variants" {
     try testing.expectEqualStrings(
         "https://api.openai.com/v1",
-        openai.getRootApiUrl("https://api.openai.com/v1/chat/completions"),
+        adaptive.getRootApiUrl("https://api.openai.com/v1/chat/completions"),
     );
     try testing.expectEqualStrings(
         "https://api.openai.com/v1",
-        openai.getRootApiUrl("https://api.openai.com/v1/responses/"),
+        adaptive.getRootApiUrl("https://api.openai.com/v1/responses/"),
     );
     try testing.expectEqualStrings(
         "http://localhost:11434/v1",
-        openai.getRootApiUrl("http://localhost:11434/v1/"),
+        adaptive.getRootApiUrl("http://localhost:11434/v1/"),
     );
 }
 
-test "backend_edge: openai sanitizeToolName rejects malformed" {
+test "backend_edge: protocols sanitizeToolName rejects malformed" {
     // Invalid chars -> null.
     // Newline truncates at the first \n, remainder is "bash" (valid).
-    try testing.expectEqualStrings("bash", openai.sanitizeToolName("bash\n").?);
+    try testing.expectEqualStrings("bash", protocols.sanitizeToolName("bash\n").?);
     // "<" truncation leaves empty -> null.
-    try testing.expect(openai.sanitizeToolName("<bad>") == null);
+    try testing.expect(protocols.sanitizeToolName("<bad>") == null);
     // Non-identifier char not stripped -> null.
-    try testing.expect(openai.sanitizeToolName("ba$sh") == null);
-    try testing.expect(openai.sanitizeToolName("   ") == null);
-    try testing.expect(openai.sanitizeToolName("") == null);
+    try testing.expect(protocols.sanitizeToolName("ba$sh") == null);
+    try testing.expect(protocols.sanitizeToolName("   ") == null);
+    try testing.expect(protocols.sanitizeToolName("") == null);
     // Valid.
-    try testing.expectEqualStrings("bash", openai.sanitizeToolName("bash").?);
-    try testing.expectEqualStrings("file_read", openai.sanitizeToolName("file_read").?);
+    try testing.expectEqualStrings("bash", protocols.sanitizeToolName("bash").?);
+    try testing.expectEqualStrings("file_read", protocols.sanitizeToolName("file_read").?);
 }
 
-test "backend_edge: claude buildRequestBody with thinking budget" {
+test "backend_edge: messages buildRequestBody with thinking budget" {
     const alloc = testing.allocator;
     const msgs = emptyMsgs();
     const tools = emptyTools();
-    const body = try claude.buildRequestBody(alloc, "claude-3-5-sonnet", 1024, 2048, "sys", msgs, tools);
+    const body = try protocols.messages.buildRequestBody(alloc, "claude-3-5-sonnet", 1024, 2048, "sys", msgs, tools);
     defer alloc.free(body);
     try testing.expect(std.mem.indexOf(u8, body, "\"budget_tokens\":2048") != null);
     try testing.expect(std.mem.indexOf(u8, body, "\"max_tokens\":6144") != null);
 }
 
-test "backend_edge: ollama buildRequestBody with tools" {
+test "backend_edge: chat_completions buildRequestBody with tools" {
     const alloc = testing.allocator;
     const tool_defs = [_]proto.ToolDefinition{
         .{ .name = "bash", .description = "run a command", .input_schema_json = "{}" },
     };
     const msgs = emptyMsgs();
-    const body = try ollama.buildRequestBody(alloc, "llama3", "system", msgs, &tool_defs);
+    const prof = provider_mod.getProfile("generic");
+    const body = try protocols.chat_completions.buildRequestBody(alloc, prof, "llama3", 1024, false, false, null, null, false, "system", msgs, &tool_defs);
     defer alloc.free(body);
     try testing.expect(std.mem.indexOf(u8, body, "\"tools\":[") != null);
     try testing.expect(std.mem.indexOf(u8, body, "\"name\":\"bash\"") != null);

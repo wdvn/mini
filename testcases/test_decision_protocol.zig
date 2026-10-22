@@ -10,7 +10,8 @@
 
 const std = @import("std");
 const mini = @import("mini");
-const openai = mini.backends.openai_mod;
+const adaptive = mini.backends.adaptive;
+const protocols = mini.backends.protocols;
 const provider = mini.backends.provider_mod;
 const config_types = mini.config_mod.types;
 const proto = mini.proto;
@@ -23,30 +24,30 @@ test "decision protocol: enum parsing for decisions and decision alias" {
     try std.testing.expectEqual(config_types.OpenAiProtocol.chat_completions, config_types.OpenAiProtocol.fromString("chat_completions"));
     try std.testing.expectEqual(config_types.OpenAiProtocol.responses, config_types.OpenAiProtocol.fromString("responses"));
 
-    // ProtocolMode in openai.zig
-    try std.testing.expectEqual(openai.ProtocolMode.decisions, openai.ProtocolMode.fromString("decisions"));
-    try std.testing.expectEqual(openai.ProtocolMode.decisions, openai.ProtocolMode.fromString("decision"));
-    try std.testing.expectEqual(openai.ProtocolMode.chat_completions, openai.ProtocolMode.fromString("chat"));
-    try std.testing.expectEqual(openai.ProtocolMode.responses, openai.ProtocolMode.fromString("responses"));
+    // ProtocolMode in adaptive.zig / provider.WireProtocol
+    try std.testing.expectEqual(provider.WireProtocol.decisions, provider.WireProtocol.fromString("decisions").?);
+    try std.testing.expectEqual(provider.WireProtocol.decisions, provider.WireProtocol.fromString("decision").?);
+    try std.testing.expectEqual(provider.WireProtocol.chat_completions, provider.WireProtocol.fromString("chat").?);
+    try std.testing.expectEqual(provider.WireProtocol.responses, provider.WireProtocol.fromString("responses").?);
 }
 
 test "decision protocol: endpoint URL formatting" {
     var buf: [512]u8 = undefined;
 
     // OpenRouter /v1 style -> /alpha/decisions
-    const openrouter_url = openai.Client.formatEndpointUrl("https://openrouter.ai/api/v1", .decisions, &buf);
+    const openrouter_url = adaptive.formatEndpointUrl("https://openrouter.ai/api/v1", .decisions, &buf);
     try std.testing.expectEqualStrings("https://openrouter.ai/api/alpha/decisions", openrouter_url);
 
     // Standard /v1 style -> /alpha/decisions
-    const standard_url = openai.Client.formatEndpointUrl("https://api.openai.com/v1", .decisions, &buf);
+    const standard_url = adaptive.formatEndpointUrl("https://api.openai.com/v1", .decisions, &buf);
     try std.testing.expectEqualStrings("https://api.openai.com/alpha/decisions", standard_url);
 
     // Generic API base url -> /decisions
-    const generic_url = openai.Client.formatEndpointUrl("https://my-decision-proxy.local/api", .decisions, &buf);
+    const generic_url = adaptive.formatEndpointUrl("https://my-decision-proxy.local/api", .decisions, &buf);
     try std.testing.expectEqualStrings("https://my-decision-proxy.local/api/decisions", generic_url);
 
     // Alpha prefix base url -> /decisions
-    const alpha_url = openai.Client.formatEndpointUrl("https://openrouter.ai/api/alpha", .decisions, &buf);
+    const alpha_url = adaptive.formatEndpointUrl("https://openrouter.ai/api/alpha", .decisions, &buf);
     try std.testing.expectEqualStrings("https://openrouter.ai/api/alpha/decisions", alpha_url);
 }
 
@@ -56,7 +57,7 @@ test "decision protocol: buildDecisionsRequestBody serializes valid state and qu
     const blocks = [_]proto.ContentBlock{.{ .text = "Please examine repo state" }};
     const msgs = [_]proto.Message{.{ .role = .user, .content = &blocks }};
 
-    const body = try openai.buildDecisionsRequestBody(
+    const body = try protocols.decisions.buildRequestBody(
         alloc,
         "inception/mercury-decide:free",
         "You are an evaluator",
@@ -93,7 +94,7 @@ test "decision protocol: parseDecisionsResponse formats decisions into readable 
 
     const filter = mini.backends.thinking_filter_mod.Filter{ .tags = .english_only };
 
-    var ctx = openai.StreamCtx{
+    var ctx = protocols.StreamCtx{
         .alloc = alloc,
         .response = proto.Response.init(alloc),
         .adapter = null,
@@ -104,9 +105,8 @@ test "decision protocol: parseDecisionsResponse formats decisions into readable 
         .tool_calls = .empty,
     };
     defer ctx.deinit();
-    defer ctx.response.deinit();
 
-    try openai.parseDecisionsResponse(&ctx, raw_decisions, "inception/mercury-decide:free");
+    try protocols.decisions.parseDecisionsResponse(&ctx, raw_decisions, "inception/mercury-decide:free");
 
     try std.testing.expectEqual(@as(usize, 1), ctx.response.content.items.len);
     const content = ctx.response.content.items[0];
@@ -121,7 +121,7 @@ test "decision protocol: parseDecisionsResponse formats decisions into readable 
 test "decision protocol: auto-negotiation falls back on 400 'is a decisions model'" {
     const alloc = std.testing.allocator;
 
-    var client = openai.Client.initWithProtocol(
+    var client = adaptive.Client.init(
         alloc,
         "https://openrouter.ai/api/v1",
         "test-key",
@@ -142,7 +142,7 @@ test "decision protocol: auto-negotiation falls back on 400 'is a decisions mode
         .use_completion_tokens = false,
     };
 
-    var active_protocol: openai.ProtocolMode = .chat_completions;
+    var active_protocol: provider.WireProtocol = .chat_completions;
     const error_body =
         \\{"error":{"message":"inception/mercury-decide:free is a decisions model and cannot be used with the chat/completions endpoint. Use the /api/alpha/decisions endpoint instead.","code":400}}
     ;
@@ -151,8 +151,8 @@ test "decision protocol: auto-negotiation falls back on 400 'is a decisions mode
     const should_retry = client.checkProtocolFallback(&active_protocol, prof, 400, error_body, false);
 
     try std.testing.expect(should_retry);
-    try std.testing.expectEqual(openai.ProtocolMode.decisions, active_protocol);
-    try std.testing.expectEqual(openai.ProtocolMode.decisions, client.cached_protocol.?);
+    try std.testing.expectEqual(provider.WireProtocol.decisions, active_protocol);
+    try std.testing.expectEqual(provider.WireProtocol.decisions, client.cached_protocol.?);
 }
 
 test "decision protocol: error parser enriches error message with hint" {

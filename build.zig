@@ -285,6 +285,22 @@ pub fn build(b: *std.Build) void {
     const test_decisions_proto_step = b.step("test-decisions-proto", "Run Decisions API wire protocol adapter tests");
     test_decisions_proto_step.dependOn(&run_decisions_proto_tests.step);
 
+    // 3l. Messages protocol adapter testcases
+    const messages_proto_mod = b.createModule(.{
+        .root_source_file = b.path("testcases/test_protocol_messages.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    messages_proto_mod.addImport("mini", test_mod);
+    messages_proto_mod.addIncludePath(qjs_path);
+    messages_proto_mod.linkLibrary(qjs_lib);
+    messages_proto_mod.addOptions("build_info", build_info);
+    const messages_proto_tests = b.addTest(.{ .root_module = messages_proto_mod });
+    const run_messages_proto_tests = b.addRunArtifact(messages_proto_tests);
+    const test_messages_proto_step = b.step("test-messages-proto", "Run Messages API wire protocol adapter tests");
+    test_messages_proto_step.dependOn(&run_messages_proto_tests.step);
+
     // 4. Linux parent-death regression for managed process groups
     const parent_death_exe = b.addExecutable(.{
         .name = "test-process-parent-death",
@@ -336,6 +352,7 @@ pub fn build(b: *std.Build) void {
     test_unit_step.dependOn(&run_chat_proto_tests.step);
     test_unit_step.dependOn(&run_responses_proto_tests.step);
     test_unit_step.dependOn(&run_decisions_proto_tests.step);
+    test_unit_step.dependOn(&run_messages_proto_tests.step);
     test_unit_step.dependOn(&run_parent_death.step);
 
     // 3. E2E tests with mock LLM server

@@ -16,6 +16,8 @@ pub const WireProtocol = enum {
     chat_completions,
     /// OpenAI Responses API (POST /v1/responses)
     responses,
+    /// OpenRouter Decision Models API (POST /api/alpha/decisions)
+    decisions,
     /// Try Responses first, fallback to Chat Completions (default auto-negotiate)
     auto,
 };

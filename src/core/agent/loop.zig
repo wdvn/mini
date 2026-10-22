@@ -330,11 +330,12 @@ pub const AgentLoop = struct {
         // 2. Apply reasoning effort and thinking budget if enabled
         var backend: Backend = blk: {
             if (config.openai_compat_url) |url| {
-                if (!utils.isSubagent()) main.stderrPrint("[agent] Backend: OpenAI-compat @ {s} ({s})\n", .{ url, config.openai_compat_model });
+                if (!utils.isSubagent()) main.stderrPrint("[agent] Backend: Adaptive Provider @ {s} ({s})\n", .{ url, config.openai_compat_model });
                 const proto_mode: openai_mod.ProtocolMode = switch (config.openai_protocol) {
                     .auto => .auto,
                     .chat_completions => .chat_completions,
                     .responses => .responses,
+                    .decisions => .decisions,
                 };
                 var client = openai_mod.Client.initWithProvider(
                     alloc,
@@ -964,15 +965,16 @@ fn recordSkillLoaded(self: *AgentLoop, tool_name: []const u8, input_json: ?[]con
     pub fn switchBackend(self: *AgentLoop, backend_name: []const u8, model_override: ?[]const u8) void {
         const cfg = self.config;
 
-        if (std.mem.eql(u8, backend_name, "openai") or std.mem.eql(u8, backend_name, "openai-compat")) {
+        if (std.mem.eql(u8, backend_name, "openai") or std.mem.eql(u8, backend_name, "openai-compat") or std.mem.eql(u8, backend_name, "adaptive")) {
             const url = cfg.openai_compat_url orelse {
-                main.stderrPrint("[agent] OPENAI_COMPAT_URL is not configured\n", .{});
+                main.stderrPrint("[agent] MINI_LLM_URL / OPENAI_COMPAT_URL is not configured\n", .{});
                 return;
             };
             const proto_mode: openai_mod.ProtocolMode = switch (cfg.openai_protocol) {
                 .auto => .auto,
                 .chat_completions => .chat_completions,
                 .responses => .responses,
+                .decisions => .decisions,
             };
             self.backend = .{ .openai = openai_mod.Client.initWithProvider(
                 self.alloc,

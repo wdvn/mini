@@ -388,6 +388,8 @@ pub const JsProviderAdapter = struct {
                     self.profile.protocol = .chat_completions;
                 } else if (std.mem.eql(u8, s, "responses")) {
                     self.profile.protocol = .responses;
+                } else if (std.mem.eql(u8, s, "decisions")) {
+                    self.profile.protocol = .decisions;
                 } else if (std.mem.eql(u8, s, "auto")) {
                     self.profile.protocol = .auto;
                 }

@@ -75,7 +75,7 @@ pub const default_system_prompt =
     \\   - JavaScript Provider Adapters: For custom proxies or endpoints with non-standard streaming schemas, set `OPENAI_COMPAT_PROVIDER_JS=/path/to/adapter.js` (or inspect `providers/<name>.js`).
     \\   - Adapter structure (ES5-compatible module exporting default object):
     \\     * `name`: Provider label string.
-    \\     * `protocol`: `"chat_completions"` | `"responses"` | `"auto"`.
+    \\     * `protocol`: `"chat_completions"` | `"responses"` | `"decisions"` | `"auto"`.
     \\     * `extractReasoning(chunk)`: Extracts reasoning delta from non-standard JSON fields (e.g. `delta.detail.reasoning_content`), returns string or null.
     \\     * `extractContent(chunk)`: Extracts text delta from custom chunk fields, returns string or null.
     \\     * `transformRequest(req)`: Modifies outgoing request JSON before dispatch (e.g. cleans unsupported parameters, formats `reasoning_effort`).

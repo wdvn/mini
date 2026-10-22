@@ -205,6 +205,22 @@ pub fn build(b: *std.Build) void {
     const test_capabilities_step = b.step("test-capabilities", "Run issue #27 model capabilities tests");
     test_capabilities_step.dependOn(&run_capabilities_tests.step);
 
+    // 3g. Decision protocol testcases (Issue #1)
+    const decision_proto_mod = b.createModule(.{
+        .root_source_file = b.path("testcases/test_decision_protocol.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    decision_proto_mod.addImport("mini", test_mod);
+    decision_proto_mod.addIncludePath(qjs_path);
+    decision_proto_mod.linkLibrary(qjs_lib);
+    decision_proto_mod.addOptions("build_info", build_info);
+    const decision_proto_tests = b.addTest(.{ .root_module = decision_proto_mod });
+    const run_decision_proto_tests = b.addRunArtifact(decision_proto_tests);
+    const test_decision_step = b.step("test-decision", "Run Issue #1 decision model protocol tests");
+    test_decision_step.dependOn(&run_decision_proto_tests.step);
+
     // 4. Linux parent-death regression for managed process groups
     const parent_death_exe = b.addExecutable(.{
         .name = "test-process-parent-death",
@@ -251,6 +267,7 @@ pub fn build(b: *std.Build) void {
     test_unit_step.dependOn(&run_connect_tests.step);
     test_unit_step.dependOn(&run_leak_tests.step);
     test_unit_step.dependOn(&run_capabilities_tests.step);
+    test_unit_step.dependOn(&run_decision_proto_tests.step);
     test_unit_step.dependOn(&run_parent_death.step);
 
     // 3. E2E tests with mock LLM server

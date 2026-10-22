@@ -28,14 +28,17 @@ pub const BackendSettings = struct {
 };
 
 pub fn resolveBackendSettings(env_map: *const std.process.Environ.Map) !BackendSettings {
-    const openai_url = env_map.get("OPENAI_COMPAT_URL");
+    const openai_url = env_map.get("MINI_LLM_URL") orelse env_map.get("OPENAI_COMPAT_URL");
     const anthropic_key = env_map.get("ANTHROPIC_API_KEY");
     if (openai_url == null and anthropic_key == null) {
         main.stderrPrint(
             \\[config] Error: AI backend is not configured.
             \\
             \\Set one of the following environment variables:
-            \\  OPENAI_COMPAT_URL=http://localhost:11434/v1
+            \\  MINI_LLM_URL=http://localhost:11434/v1 (or OPENAI_COMPAT_URL)
+            \\  MINI_LLM_API_KEY=sk-... (or OPENAI_COMPAT_API_KEY)
+            \\  MINI_MODEL=gpt-4o-mini (or OPENAI_COMPAT_MODEL)
+            \\  MINI_PROVIDER=generic (optional, auto-detected from URL)
             \\  ANTHROPIC_API_KEY=sk-ant-...
             \\
             \\Or create a .env file in the current directory.
@@ -45,7 +48,7 @@ pub fn resolveBackendSettings(env_map: *const std.process.Environ.Map) !BackendS
     }
 
     const provider_key = blk: {
-        if (env_map.get("OPENAI_COMPAT_PROVIDER") orelse env_map.get("MINI_PROVIDER")) |p| {
+        if (env_map.get("MINI_PROVIDER") orelse env_map.get("OPENAI_COMPAT_PROVIDER")) |p| {
             if (p.len > 0) break :blk p;
         }
         if (openai_url) |url| {
@@ -62,11 +65,11 @@ pub fn resolveBackendSettings(env_map: *const std.process.Environ.Map) !BackendS
 
     return .{
         .exec_mode = if (env_map.get("MINI_EXECUTION_MODE")) |m| ExecutionMode.fromString(m) else .auto,
-        .openai_proto = if (env_map.get("OPENAI_PROTOCOL") orelse env_map.get("MINI_OPENAI_PROTOCOL") orelse env_map.get("OPENAI_COMPAT_PROTOCOL")) |p| OpenAiProtocol.fromString(p) else .auto,
+        .openai_proto = if (env_map.get("MINI_PROTOCOL") orelse env_map.get("OPENAI_PROTOCOL") orelse env_map.get("MINI_OPENAI_PROTOCOL") orelse env_map.get("OPENAI_COMPAT_PROTOCOL")) |p| OpenAiProtocol.fromString(p) else .auto,
         .openai_url = openai_url,
-        .openai_key = env_map.get("OPENAI_COMPAT_API_KEY") orelse env_map.get("OPENAI_API_KEY"),
-        .openai_api_header = env_map.get("OPENAI_COMPAT_API_HEADER") orelse "Authorization",
-        .openai_model = env_map.get("OPENAI_COMPAT_MODEL") orelse "gpt-4o-mini",
+        .openai_key = env_map.get("MINI_LLM_API_KEY") orelse env_map.get("OPENAI_COMPAT_API_KEY") orelse env_map.get("OPENAI_API_KEY"),
+        .openai_api_header = env_map.get("MINI_API_HEADER") orelse env_map.get("OPENAI_COMPAT_API_HEADER") orelse "Authorization",
+        .openai_model = env_map.get("MINI_MODEL") orelse env_map.get("OPENAI_COMPAT_MODEL") orelse "gpt-4o-mini",
         .openai_provider_key = provider_key,
         .anthropic_key = anthropic_key,
         .claude_model = env_map.get("CLAUDE_MODEL") orelse "claude-opus-4-5",
@@ -315,7 +318,7 @@ pub fn resolvePlanningAndWatchdogSettings(env_map: *const std.process.Environ.Ma
 
 pub fn printConfigDiagnostics(env_map: *const std.process.Environ.Map, b: *const BackendSettings, m: *const MemActSettings, r: *const ReasoningAndMediaSettings) void {
     if (utils.isSubagent()) return;
-    main.stderrPrint("[config] Env bindings: OPENAI_COMPAT_URL={s}, OPENAI_COMPAT_MODEL={s}, PROVIDER={s}, MINI_HOME={s}\n", .{
+    main.stderrPrint("[config] Env bindings: MINI_LLM_URL={s}, MINI_MODEL={s}, PROVIDER={s}, MINI_HOME={s}\n", .{
         b.openai_url orelse "(null)", b.openai_model, b.openai_provider_key, env_map.get("MINI_HOME") orelse "(null)",
     });
     main.stderrPrint("[config] Build: {s} | {s} | {s} | zig {s}\n", .{
@@ -358,7 +361,7 @@ pub fn applyBackendAndMemActToConfig(
     cfg.openai_compat_model = b.openai_model;
     cfg.openai_compat_use_completion_tokens = b.use_completion_tokens;
     cfg.openai_provider = b.openai_provider_key;
-    cfg.openai_provider_js = env_map.get("OPENAI_COMPAT_PROVIDER_JS");
+    cfg.openai_provider_js = env_map.get("MINI_PROVIDER_JS") orelse env_map.get("OPENAI_COMPAT_PROVIDER_JS");
     cfg.anthropic_key = b.anthropic_key;
     cfg.claude_model = b.claude_model;
     cfg.ollama_url = b.ollama_url;

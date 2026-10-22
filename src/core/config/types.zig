@@ -23,8 +23,10 @@ pub const OpenAiProtocol = enum {
     auto,
     chat_completions,
     responses,
+    decisions,
 
     pub fn fromString(s: []const u8) OpenAiProtocol {
+        if (std.mem.eql(u8, s, "decisions") or std.mem.eql(u8, s, "decision")) return .decisions;
         if (std.mem.eql(u8, s, "responses") or std.mem.eql(u8, s, "response")) return .responses;
         if (std.mem.eql(u8, s, "chat") or std.mem.eql(u8, s, "chat_completions") or std.mem.eql(u8, s, "completions")) return .chat_completions;
         return .auto;
@@ -254,7 +256,14 @@ pub const Config = struct {
 };
 
 pub const JsonConfig = struct {
-    // Backend
+    // Unified Adaptive Provider
+    mini_llm_url: ?[]const u8 = null,
+    mini_llm_api_key: ?[]const u8 = null,
+    mini_model: ?[]const u8 = null,
+    mini_provider: ?[]const u8 = null,
+    mini_protocol: ?[]const u8 = null,
+    mini_provider_js: ?[]const u8 = null,
+    // Legacy Backend fallbacks
     execution_mode: ?[]const u8 = null,
     openai_protocol: ?[]const u8 = null,
     openai_compat_url: ?[]const u8 = null,

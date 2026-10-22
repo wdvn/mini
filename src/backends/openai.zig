@@ -45,8 +45,10 @@ pub const ProtocolMode = enum {
     auto,
     chat_completions,
     responses,
+    decisions,
 
     pub fn fromString(s: []const u8) ProtocolMode {
+        if (std.mem.eql(u8, s, "decisions") or std.mem.eql(u8, s, "decision")) return .decisions;
         if (std.mem.eql(u8, s, "chat") or std.mem.eql(u8, s, "chat_completions") or std.mem.eql(u8, s, "completions")) return .chat_completions;
         if (std.mem.eql(u8, s, "responses") or std.mem.eql(u8, s, "response")) return .responses;
         return .auto;
@@ -56,7 +58,7 @@ pub const ProtocolMode = enum {
 /// Extracts root base URL (strips endpoint suffixes if present).
 pub fn getRootApiUrl(base_url: []const u8) []const u8 {
     const url = std.mem.trimEnd(u8, base_url, "/ \t\r\n");
-    const suffixes = [_][]const u8{ "/chat/completions", "/responses", "/response" };
+    const suffixes = [_][]const u8{ "/chat/completions", "/responses", "/response", "/decisions", "/alpha/decisions" };
     for (suffixes) |suffix| {
         if (std.mem.endsWith(u8, url, suffix)) {
             return std.mem.trimEnd(u8, url[0 .. url.len - suffix.len], "/");
@@ -208,6 +210,7 @@ pub const Client = struct {
         const proto_str = switch (profile.protocol) {
             .chat_completions => "chat_completions",
             .responses => "responses",
+            .decisions => "decisions",
             .auto => "auto",
         };
         const rf_str = switch (profile.reasoning_field) {
@@ -243,16 +246,29 @@ pub const Client = struct {
         // PSEUDOCODE: priority: explicit OPENAI_PROTOCOL > ProviderProfile.protocol > cached auto-negotiate.
         if (self.protocol_mode == .chat_completions) return .chat_completions;
         if (self.protocol_mode == .responses) return .responses;
+        if (self.protocol_mode == .decisions) return .decisions;
         return switch (profile.protocol) {
             .chat_completions => .chat_completions,
             .responses => .responses,
+            .decisions => .decisions,
             .auto => self.cached_protocol orelse .responses,
         };
     }
 
-    fn formatEndpointUrl(base_url: []const u8, protocol: ProtocolMode, buf: *[512]u8) []const u8 {
-        // PSEUDOCODE: Append 'responses' or 'chat/completions' to root API URL.
+    pub fn formatEndpointUrl(base_url: []const u8, protocol: ProtocolMode, buf: *[512]u8) []const u8 {
+        // PSEUDOCODE: Append 'responses', 'chat/completions', or 'alpha/decisions' to root API URL.
         const root_url = getRootApiUrl(base_url);
+        if (protocol == .decisions) {
+            if (std.mem.endsWith(u8, root_url, "/v1")) {
+                const prefix = std.mem.trimEnd(u8, root_url[0 .. root_url.len - 3], "/");
+                return std.fmt.bufPrint(buf, "{s}/alpha/decisions", .{prefix}) catch base_url;
+            }
+            if (std.mem.endsWith(u8, root_url, "/alpha")) {
+                return std.fmt.bufPrint(buf, "{s}/decisions", .{root_url}) catch base_url;
+            }
+            const sep = if (std.mem.endsWith(u8, root_url, "/")) "" else "/";
+            return std.fmt.bufPrint(buf, "{s}{s}decisions", .{ root_url, sep }) catch base_url;
+        }
         const endpoint_suffix = if (protocol == .responses) "responses" else "chat/completions";
         const sep = if (std.mem.endsWith(u8, root_url, "/")) "" else "/";
         return std.fmt.bufPrint(buf, "{s}{s}{s}", .{ root_url, sep, endpoint_suffix }) catch base_url;
@@ -277,7 +293,9 @@ pub const Client = struct {
         tools: []const proto.ToolDefinition,
     ) ![]const u8 {
         // PSEUDOCODE: Build protocol-appropriate JSON request body and run adapter transform.
-        const native_body = if (active_protocol == .responses)
+        const native_body = if (active_protocol == .decisions)
+            try buildDecisionsRequestBody(self.alloc, self.model, system_prompt, msgs)
+        else if (active_protocol == .responses)
             try buildResponsesRequestBody(self.alloc, self.model, self.max_tokens, self.disable_reasoning_effort, self.active_reasoning_effort, self.active_reasoning_max_tokens, system_prompt, msgs, tools, profile)
         else
             try buildRequestBodyWithProfile(self.alloc, profile, self.model, self.max_tokens, self.use_completion_tokens, self.disable_reasoning_effort, self.active_reasoning_effort, self.active_reasoning_max_tokens, self.disable_stream_options, system_prompt, msgs, tools);
@@ -303,9 +321,19 @@ pub const Client = struct {
         };
     }
 
-    fn checkProtocolFallback(self: *Client, active_protocol: *ProtocolMode, profile: provider.ProviderProfile, req_http_code: u32, raw_resp: []const u8, has_tools: bool) bool {
+    pub fn checkProtocolFallback(self: *Client, active_protocol: *ProtocolMode, profile: provider.ProviderProfile, req_http_code: u32, raw_resp: []const u8, has_tools: bool) bool {
         // PSEUDOCODE: Auto-negotiation cross-protocol fallback for .auto profiles.
         if (self.protocol_mode != .auto or profile.protocol != .auto) return false;
+
+        // Fallback to decisions endpoint if server indicates decision model incompatibility (Issue #1)
+        if (req_http_code == 400 and (std.mem.indexOf(u8, raw_resp, "is a decisions model") != null or
+            std.mem.indexOf(u8, raw_resp, "decisions endpoint") != null))
+        {
+            active_protocol.* = .decisions;
+            self.cached_protocol = .decisions;
+            return true;
+        }
+
         if (active_protocol.* == .chat_completions and req_http_code == 400) {
             if (std.mem.indexOf(u8, raw_resp, "responses") != null or
                 std.mem.indexOf(u8, raw_resp, "unsupported_model") != null or
@@ -362,6 +390,14 @@ pub const Client = struct {
             ctx.line_buf.clearRetainingCapacity();
         }
         try ctx.finalizeToolCalls();
+
+        // If in decisions protocol and no content block was parsed from streaming SSE, parse raw JSON decisions
+        if (active_protocol == .decisions and ctx.response.content.items.len == 0) {
+            if (ctx.raw_accum_init and ctx.raw_accum.items.len > 0) {
+                try parseDecisionsResponse(ctx, ctx.raw_accum.items, self.model);
+            }
+        }
+
         ctx.response.http_code = if (req_http_code == 0) 598 else req_http_code;
 
         if (req_http_code == 200 and self.protocol_mode == .auto) {
@@ -586,6 +622,63 @@ pub fn buildResponsesRequestBody(
 
     try appendResponsesTools(w, alloc, tools);
     try appendResponsesInput(w, alloc, msgs);
+    return buf.toOwnedSlice();
+}
+
+/// Build request body for OpenRouter Decision Models (POST /api/alpha/decisions).
+pub fn buildDecisionsRequestBody(
+    alloc: Allocator,
+    model: []const u8,
+    system_prompt: []const u8,
+    msgs: []const proto.Message,
+) ![]u8 {
+    // PSEUDOCODE:
+    // 1. Extract recent user query from msgs.
+    // 2. Escape strings for JSON encoding.
+    // 3. Serialize schema with model, state { instructions, query }, and questions { action, actionable }.
+    var buf = utils.BufWriter.init(alloc);
+    errdefer buf.deinit();
+    const w = &buf;
+
+    try w.print("{{\"model\":\"{s}\",\"state\":{{", .{model});
+
+    var first_prop = true;
+    if (system_prompt.len > 0) {
+        const escaped_sys = try json.escape(alloc, system_prompt);
+        defer alloc.free(escaped_sys);
+        try w.print("\"instructions\":\"{s}\"", .{escaped_sys});
+        first_prop = false;
+    }
+
+    var latest_user_text: []const u8 = "";
+    var i = msgs.len;
+    while (i > 0) {
+        i -= 1;
+        if (msgs[i].role == .user) {
+            for (msgs[i].content) |block| {
+                if (block == .text and block.text.len > 0) {
+                    latest_user_text = block.text;
+                    break;
+                }
+            }
+            if (latest_user_text.len > 0) break;
+        }
+    }
+
+    if (latest_user_text.len > 0) {
+        if (!first_prop) try w.writeByte(',');
+        const escaped_user = try json.escape(alloc, latest_user_text);
+        defer alloc.free(escaped_user);
+        try w.print("\"query\":\"{s}\"", .{escaped_user});
+        first_prop = false;
+    }
+
+    try w.writeAll(
+        \\},"questions":{
+        \\"action":{"type":"choice","instructions":"Select the primary action to handle this request","criteria":{"final_answer":"Deliver direct resolution or answer","continue":"Requires subsequent multi-turn execution","stalled":"Cannot proceed"}},
+        \\"actionable":{"type":"noul","instructions":"Is this request clear and actionable?","criteria":{"true":"Clear and actionable","false":"Ambiguous or requires clarification"}}
+        \\}}
+    );
     return buf.toOwnedSlice();
 }
 
@@ -910,7 +1003,7 @@ const FinalizationRoute = enum {
     idle_abort,
 };
 
-const StreamCtx = struct {
+pub const StreamCtx = struct {
     alloc: Allocator,
     response: proto.Response,
     adapter: ?*JsProviderAdapter = null,
@@ -1462,6 +1555,82 @@ const StreamCtx = struct {
         self.text_accum_cleanup(self.alloc);
     }
 };
+
+/// Parse OpenRouter decision model JSON response into readable agent text block.
+pub fn parseDecisionsResponse(ctx: *StreamCtx, raw_json: []const u8, model: []const u8) !void {
+    // PSEUDOCODE:
+    // 1. Trim input string, return early if empty.
+    // 2. Parse raw_json with std.json.parseFromSlice.
+    // 3. Extract choices, decisions, or root questions object.
+    // 4. Format key-value pairs into a clean structured text representation.
+    // 5. Append text block to response.content and mark end_turn.
+    const trimmed = std.mem.trim(u8, raw_json, " \t\r\n");
+    if (trimmed.len == 0) return;
+
+    var parsed = std.json.parseFromSlice(std.json.Value, ctx.alloc, trimmed, .{}) catch return;
+    defer parsed.deinit();
+
+    if (parsed.value != .object) return;
+
+    var out = utils.BufWriter.init(ctx.alloc);
+    errdefer out.deinit();
+
+    try out.print("[Decision Model Output: {s}]\n", .{model});
+
+    // Check for error object
+    if (parsed.value.object.get("error")) |err_val| {
+        if (err_val == .object) {
+            if (err_val.object.get("message")) |msg| {
+                if (msg == .string) {
+                    try out.print("Error: {s}\n", .{msg.string});
+                }
+            }
+        }
+    }
+
+    const dec_obj = blk: {
+        if (parsed.value.object.get("decisions")) |d| {
+            if (d == .object) break :blk d.object;
+        }
+        if (parsed.value.object.get("choices")) |c| {
+            if (c == .object) break :blk c.object;
+        }
+        break :blk parsed.value.object;
+    };
+
+    var it = dec_obj.iterator();
+    while (it.next()) |entry| {
+        if (std.mem.eql(u8, entry.key_ptr.*, "model") or
+            std.mem.eql(u8, entry.key_ptr.*, "id") or
+            std.mem.eql(u8, entry.key_ptr.*, "object") or
+            std.mem.eql(u8, entry.key_ptr.*, "error")) continue;
+
+        switch (entry.value_ptr.*) {
+            .string => |s| {
+                try out.print("- {s}: {s}\n", .{ entry.key_ptr.*, s });
+            },
+            .bool => |b| {
+                try out.print("- {s}: {s}\n", .{ entry.key_ptr.*, if (b) "true" else "false" });
+            },
+            .integer => |i| {
+                try out.print("- {s}: {d}\n", .{ entry.key_ptr.*, i });
+            },
+            .float => |f| {
+                try out.print("- {s}: {d:.2}\n", .{ entry.key_ptr.*, f });
+            },
+            else => {},
+        }
+    }
+
+    try out.writeAll("\n(Decision model executed in structured evaluation mode)");
+
+    const text_dup = try out.toOwnedSlice();
+    try ctx.response.content.append(ctx.alloc, .{ .text = text_dup });
+    ctx.response.stop_reason = .end_turn;
+    ctx.response.generation_stop = .natural_end;
+    ctx.terminal_event_received = true;
+    if (ctx.text_cb) |cb| cb(text_dup);
+}
 
 /// Sanitize raw tool name from streaming chunks:
 /// Strips trailing XML/DSML tags (`<...`), newlines, and non-identifier characters.

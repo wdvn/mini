@@ -148,6 +148,46 @@ test "Config default memact_pg_enabled is true" {
     try std.testing.expect(!disabled_val);
 }
 
+test "resolveBackendSettings prioritizes unified MINI_LLM_* over legacy OPENAI_COMPAT_*" {
+    // PSEUDOCODE:
+    // 1. Initialize an empty Environ.Map.
+    // 2. Put unified MINI_LLM_* variables and verify resolveBackendSettings resolves them.
+    // 3. Put conflicting legacy OPENAI_COMPAT_* variables and verify MINI_LLM_* takes precedence.
+    // 4. Clear MINI_LLM_* and verify fallback to OPENAI_COMPAT_*.
+    const alloc = std.testing.allocator;
+    var env_map = std.process.Environ.Map.init(alloc);
+    defer env_map.deinit();
+
+    try env_map.put("MINI_LLM_URL", "https://api.minillm.ai/v1");
+    try env_map.put("MINI_LLM_API_KEY", "mini-key-123");
+    try env_map.put("MINI_MODEL", "mini-m3.1");
+    try env_map.put("MINI_PROVIDER", "minimax");
+
+    // Also put legacy keys to ensure MINI_LLM_* overrides them
+    try env_map.put("OPENAI_COMPAT_URL", "https://api.legacy.ai/v1");
+    try env_map.put("OPENAI_COMPAT_API_KEY", "legacy-key");
+    try env_map.put("OPENAI_COMPAT_MODEL", "legacy-model");
+    try env_map.put("OPENAI_COMPAT_PROVIDER", "generic");
+
+    const settings = try resolveBackendSettings(&env_map);
+    try std.testing.expectEqualStrings("https://api.minillm.ai/v1", settings.openai_url.?);
+    try std.testing.expectEqualStrings("mini-key-123", settings.openai_key.?);
+    try std.testing.expectEqualStrings("mini-m3.1", settings.openai_model);
+    try std.testing.expectEqualStrings("minimax", settings.openai_provider_key);
+
+    // Now remove MINI_LLM_* to test backward compatibility fallback
+    _ = env_map.swapRemove("MINI_LLM_URL");
+    _ = env_map.swapRemove("MINI_LLM_API_KEY");
+    _ = env_map.swapRemove("MINI_MODEL");
+    _ = env_map.swapRemove("MINI_PROVIDER");
+
+    const fallback_settings = try resolveBackendSettings(&env_map);
+    try std.testing.expectEqualStrings("https://api.legacy.ai/v1", fallback_settings.openai_url.?);
+    try std.testing.expectEqualStrings("legacy-key", fallback_settings.openai_key.?);
+    try std.testing.expectEqualStrings("legacy-model", fallback_settings.openai_model);
+    try std.testing.expectEqualStrings("generic", fallback_settings.openai_provider_key);
+}
+
 test {
     _ = types;
     _ = workspace;

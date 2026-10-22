@@ -695,13 +695,14 @@ fn printBasicConfigHelp(io: std.Io) void {
         \\
         \\## /config — Configuration Variables Reference
         \\
-        \\### AI Backend
-        \\  OPENAI_COMPAT_URL       OpenAI-compatible API endpoint URL (highest priority backend)
-        \\  OPENAI_COMPAT_MODEL     Model name for OpenAI-compat endpoint (default: gpt-4o-mini)
-        \\  OPENAI_COMPAT_API_KEY   API key for OpenAI-compatible endpoint (optional)
-        \\  OPENAI_COMPAT_API_HEADER Header name for API key (default: Authorization)
-        \\  OPENAI_COMPAT_PROVIDER  Provider profile key: openai|deepseek|qwen|minimax|glm|kimi|xai|vllm|agnes|generic
-        \\  OPENAI_COMPAT_PROVIDER_JS Custom provider JS adapter path
+        \\### Adaptive Provider (Primary)
+        \\  MINI_LLM_URL            Adaptive LLM API endpoint URL (or OPENAI_COMPAT_URL)
+        \\  MINI_MODEL              Model name (default: gpt-4o-mini, or OPENAI_COMPAT_MODEL)
+        \\  MINI_LLM_API_KEY        API key for LLM endpoint (or OPENAI_COMPAT_API_KEY)
+        \\  MINI_PROVIDER           Provider profile key: openai|deepseek|qwen|minimax|glm|kimi|xai|vllm|agnes|generic
+        \\  MINI_PROTOCOL           Protocol mode: auto|chat_completions|responses|decisions
+        \\  MINI_PROVIDER_JS        Custom provider JS adapter path
+        \\  MINI_API_HEADER         Header name for API key (default: Authorization)
         \\  ANTHROPIC_API_KEY       Anthropic Claude API key
         \\  CLAUDE_MODEL            Claude model ID (default: claude-opus-4-5)
         \\  OLLAMA_HOST             Ollama base URL (default: http://localhost:11434)

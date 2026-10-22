@@ -1,5 +1,221 @@
 //! responses.zig — OpenAI Responses API wire protocol adapter.
+//!
+//! Handles request serialization and streaming SSE chunk parsing for
+//! endpoints conforming to POST /v1/responses.
 
 const std = @import("std");
+const Allocator = std.mem.Allocator;
+const proto = @import("../../core/protocol.zig");
+const json = @import("../../core/json.zig");
+const utils = @import("../../core/utils.zig");
+const provider = @import("../provider.zig");
+const mod = @import("mod.zig");
+const StreamCtx = mod.StreamCtx;
+const TerminalEventKind = mod.TerminalEventKind;
 
 pub const endpoint_path = "/responses";
+
+pub fn appendResponsesReasoning(
+    w: *utils.BufWriter,
+    disable_reasoning_effort: bool,
+    reasoning_effort: ?[]const u8,
+    reasoning_max_tokens: ?u32,
+    max_tokens: u32,
+    profile: provider.ProviderProfile,
+) !void {
+    if (disable_reasoning_effort or profile.reasoning_param == .unsupported) return;
+    if (reasoning_max_tokens) |rmt| {
+        const guarded_rmt = @min(rmt, max_tokens);
+        try w.print(",\"reasoning\":{{\"max_tokens\":{d}}}", .{guarded_rmt});
+    } else if (reasoning_effort) |effort| {
+        if (!std.mem.eql(u8, effort, "none")) {
+            try w.print(",\"reasoning\":{{\"effort\":\"{s}\"}}", .{effort});
+        }
+    } else {
+        try w.writeAll(",\"reasoning\":{\"effort\":\"medium\"}");
+    }
+}
+
+pub fn appendResponsesTools(w: *utils.BufWriter, alloc: Allocator, tools: []const proto.ToolDefinition) !void {
+    if (tools.len == 0) return;
+    try w.writeAll(",\"tools\":[");
+    for (tools, 0..) |td, ti| {
+        if (ti > 0) try w.writeByte(',');
+        const escaped_desc = try json.escape(alloc, td.description);
+        defer alloc.free(escaped_desc);
+        const schema = td.input_schema_json;
+        try w.print(
+            \\{{"type":"function","name":"{s}","description":"{s}","parameters":{s}}}
+        , .{ td.name, escaped_desc, schema });
+    }
+    try w.writeAll("]");
+}
+
+pub fn appendResponsesContentBlock(
+    w: *utils.BufWriter,
+    alloc: Allocator,
+    role: proto.Role,
+    block: proto.ContentBlock,
+    first_item: *bool,
+) !void {
+    switch (block) {
+        .text => |t| {
+            if (t.len == 0) return;
+            if (!first_item.*) try w.writeByte(',');
+            first_item.* = false;
+            const escaped = try json.escape(alloc, t);
+            defer alloc.free(escaped);
+            try w.print("{{\"role\":\"{s}\",\"content\":\"{s}\"}}", .{ role.toJson(), escaped });
+        },
+        .tool_use => |tu| {
+            if (!first_item.*) try w.writeByte(',');
+            first_item.* = false;
+            const args = if (proto.isValidJsonObject(tu.input_json)) tu.input_json else "{}";
+            const escaped_args = try json.escape(alloc, args);
+            defer alloc.free(escaped_args);
+            try w.print(
+                \\{{"type":"function_call","call_id":"{s}","name":"{s}","arguments":"{s}"}}
+            , .{ tu.id, tu.name, escaped_args });
+        },
+        .tool_result => |tr| {
+            if (!first_item.*) try w.writeByte(',');
+            first_item.* = false;
+            const escaped = try json.escape(alloc, tr.content);
+            defer alloc.free(escaped);
+            try w.print(
+                \\{{"type":"function_call_output","call_id":"{s}","output":"{s}"}}
+            , .{ tr.tool_use_id, escaped });
+        },
+        .image => |img| {
+            if (!first_item.*) try w.writeByte(',');
+            first_item.* = false;
+            try w.print(
+                \\{{"type":"input_image","image_url":"data:{s};base64,{s}"}}
+            , .{ img.media_type, img.data });
+        },
+        .thinking => {},
+    }
+}
+
+pub fn appendResponsesInput(w: *utils.BufWriter, alloc: Allocator, msgs: []const proto.Message) !void {
+    try w.writeAll(",\"input\":[");
+    var first_item = true;
+    for (msgs) |msg| {
+        for (msg.content) |block| {
+            try appendResponsesContentBlock(w, alloc, msg.role, block, &first_item);
+        }
+    }
+    try w.writeAll("]}");
+}
+
+pub fn buildRequestBody(
+    alloc: Allocator,
+    profile: provider.ProviderProfile,
+    model: []const u8,
+    max_tokens: u32,
+    disable_reasoning_effort: bool,
+    reasoning_effort: ?[]const u8,
+    reasoning_max_tokens: ?u32,
+    system_prompt: []const u8,
+    msgs: []const proto.Message,
+    tools: []const proto.ToolDefinition,
+) ![]u8 {
+    var buf = utils.BufWriter.init(alloc);
+    errdefer buf.deinit();
+    const w = &buf;
+
+    try w.print("{{\"model\":\"{s}\",\"stream\":true", .{model});
+    try appendResponsesReasoning(w, disable_reasoning_effort, reasoning_effort, reasoning_max_tokens, max_tokens, profile);
+
+    if (system_prompt.len > 0) {
+        const escaped_sys = try json.escape(alloc, system_prompt);
+        defer alloc.free(escaped_sys);
+        try w.print(",\"instructions\":\"{s}\"", .{escaped_sys});
+    }
+
+    try appendResponsesTools(w, alloc, tools);
+    try appendResponsesInput(w, alloc, msgs);
+    return buf.toOwnedSlice();
+}
+
+pub fn processLine(ctx: *StreamCtx, line: []const u8) !void {
+    const trimmed = std.mem.trim(u8, line, " \t\r\n");
+    if (trimmed.len == 0) {
+        ctx.event_type_len = 0;
+        return;
+    }
+
+    if (std.mem.startsWith(u8, trimmed, "event: ")) {
+        const ev = trimmed["event: ".len..];
+        const n = @min(ev.len, ctx.event_type.len);
+        @memcpy(ctx.event_type[0..n], ev[0..n]);
+        ctx.event_type_len = n;
+        return;
+    }
+
+    if (!std.mem.startsWith(u8, trimmed, "data: ")) return;
+    const data = trimmed["data: ".len..];
+
+    var ev: []const u8 = ctx.event_type[0..ctx.event_type_len];
+    if (json.findString(data, "type")) |t| {
+        if (std.mem.startsWith(u8, t, "response.")) ev = t;
+    }
+
+    if (std.mem.eql(u8, data, "[DONE]") or std.mem.eql(u8, ev, "response.done") or std.mem.eql(u8, ev, "response.completed")) {
+        ctx.terminal_event_received = true;
+        ctx.terminal_event_kind = .response_completion;
+        ctx.response.stop_reason = .end_turn;
+        ctx.response.generation_stop = .natural_end;
+        try ctx.finalizeToolCalls();
+        return;
+    }
+
+    if (std.mem.eql(u8, ev, "response.output_text.delta") or std.mem.eql(u8, ev, "response.text.delta")) {
+        if (json.findString(data, "delta")) |delta_text| {
+            if (delta_text.len > 0) {
+                const unescaped = json.unescape(ctx.alloc, delta_text) catch delta_text;
+                defer if (unescaped.ptr != delta_text.ptr) ctx.alloc.free(unescaped);
+                try ctx.emitNormalized(unescaped, false);
+            }
+        }
+        return;
+    }
+
+    if (std.mem.eql(u8, ev, "response.reasoning_text.delta") or std.mem.eql(u8, ev, "response.reasoning.delta")) {
+        if (json.findString(data, "delta")) |delta_text| {
+            if (delta_text.len > 0) {
+                const unescaped = json.unescape(ctx.alloc, delta_text) catch delta_text;
+                defer if (unescaped.ptr != delta_text.ptr) ctx.alloc.free(unescaped);
+                try ctx.emitNormalized(unescaped, true);
+            }
+        }
+        return;
+    }
+
+    if (std.mem.eql(u8, ev, "response.output_item.added")) {
+        if (json.findObject(data, "item")) |item_obj| {
+            const item_type = json.findString(item_obj, "type") orelse "";
+            if (std.mem.eql(u8, item_type, "function_call") or std.mem.eql(u8, item_type, "tool_call")) {
+                const call_id = (try json.findStringOwned(ctx.alloc, item_obj, "call_id")) orelse (try json.findStringOwned(ctx.alloc, item_obj, "id"));
+                defer if (call_id) |cid| ctx.alloc.free(cid);
+                const name = try json.findStringOwned(ctx.alloc, item_obj, "name");
+                defer if (name) |n| ctx.alloc.free(n);
+                const index = json.findInt(data, "output_index", u32);
+                try ctx.mergeToolCallDelta(index, call_id, name, null);
+            }
+        }
+        return;
+    }
+
+    if (std.mem.eql(u8, ev, "response.tool_call.delta") or std.mem.eql(u8, ev, "response.function_call_arguments.delta")) {
+        const index = json.findInt(data, "output_index", u32) orelse json.findInt(data, "index", u32);
+        const call_id = (try json.findStringOwned(ctx.alloc, data, "call_id")) orelse (try json.findStringOwned(ctx.alloc, data, "id"));
+        defer if (call_id) |cid| ctx.alloc.free(cid);
+        const name = try json.findStringOwned(ctx.alloc, data, "name");
+        defer if (name) |n| ctx.alloc.free(n);
+        const args = (try json.findStringOwned(ctx.alloc, data, "delta")) orelse (try json.findStringOwned(ctx.alloc, data, "arguments"));
+        defer if (args) |a| ctx.alloc.free(a);
+        try ctx.mergeToolCallDelta(index, call_id, name, args);
+        return;
+    }
+}

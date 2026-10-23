@@ -65,6 +65,9 @@ pub fn parseError(alloc: Allocator, status: u16, body: []const u8) !ErrorInfo {
             var formatted = std.ArrayList(u8).empty;
             errdefer formatted.deinit(alloc);
             try formatted.appendSlice(alloc, m);
+            if (std.mem.indexOf(u8, m, "is a decisions model") != null) {
+                try formatted.appendSlice(alloc, " (Hint: Use OPENAI_PROTOCOL=decisions or OPENAI_PROTOCOL=auto)");
+            }
             result.message = try formatted.toOwnedSlice(alloc);
             return result;
         }

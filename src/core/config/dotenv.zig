@@ -173,13 +173,17 @@ pub fn tryLoadFile(env_map: *std.process.Environ.Map, io: std.Io, path: []const 
 pub fn applyGeneralAndModelJsonConfig(cfg: *const JsonConfig, env_map: *std.process.Environ.Map) usize {
     var count: usize = 0;
     if (cfg.execution_mode) |val| count += setEnvDefault(env_map, "MINI_EXECUTION_MODE", val);
-    if (cfg.openai_protocol) |val| count += setEnvDefault(env_map, "OPENAI_PROTOCOL", val);
+    if (cfg.mini_protocol orelse cfg.openai_protocol) |val| count += setEnvDefault(env_map, "MINI_PROTOCOL", val);
+    if (cfg.mini_llm_url) |val| count += setEnvDefault(env_map, "MINI_LLM_URL", val);
     if (cfg.openai_compat_url) |val| count += setEnvDefault(env_map, "OPENAI_COMPAT_URL", val);
+    if (cfg.mini_llm_api_key) |val| count += setEnvDefault(env_map, "MINI_LLM_API_KEY", val);
     if (cfg.openai_compat_api_key) |val| count += setEnvDefault(env_map, "OPENAI_COMPAT_API_KEY", val);
     if (cfg.openai_compat_api_header) |val| count += setEnvDefault(env_map, "OPENAI_COMPAT_API_HEADER", val);
+    if (cfg.mini_model) |val| count += setEnvDefault(env_map, "MINI_MODEL", val);
     if (cfg.openai_compat_model) |val| count += setEnvDefault(env_map, "OPENAI_COMPAT_MODEL", val);
     if (cfg.openai_compat_use_completion_tokens) |val| count += setEnvBool(env_map, "MINI_USE_COMPLETION_TOKENS", val);
-    if (cfg.openai_compat_provider_js) |val| count += setEnvDefault(env_map, "OPENAI_COMPAT_PROVIDER_JS", val);
+    if (cfg.mini_provider_js orelse cfg.openai_compat_provider_js) |val| count += setEnvDefault(env_map, "MINI_PROVIDER_JS", val);
+    if (cfg.mini_provider) |val| count += setEnvDefault(env_map, "MINI_PROVIDER", val);
     if (cfg.openai_compat_provider orelse cfg.openai_provider) |val| count += setEnvDefault(env_map, "OPENAI_COMPAT_PROVIDER", val);
     if (cfg.anthropic_api_key) |val| count += setEnvDefault(env_map, "ANTHROPIC_API_KEY", val);
     if (cfg.claude_model) |val| count += setEnvDefault(env_map, "CLAUDE_MODEL", val);

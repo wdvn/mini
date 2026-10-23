@@ -35,9 +35,8 @@ const tools_mod = @import("../../tooling/registry.zig");
 const plan_dispatch = @import("../plan/dispatch.zig");
 const media_gen_tool = @import("../../tools/media_gen.zig");
 const json_mod = @import("../json.zig");
-const openai_mod = @import("../../backends/openai.zig");
-const claude_mod = @import("../../backends/claude.zig");
-const ollama_mod = @import("../../backends/ollama.zig");
+const adaptive_mod = @import("../../backends/adaptive.zig");
+const provider = @import("../../backends/provider.zig");
 const hooks_mod = @import("../hooks.zig");
 const main = @import("../../main.zig");
 const utils = @import("../utils.zig");
@@ -326,17 +325,19 @@ pub const AgentLoop = struct {
     /// Initializes backend based on configuration priority order and applies reasoning effort.
     fn initBackend(alloc: Allocator, config: *const config_mod.Config) Backend {
         // PSEUDOCODE:
-        // 1. Select backend: OpenAI-compat > Claude > Ollama fallback
+        // 1. Initialize AdaptiveClient based on URL or provider key
         // 2. Apply reasoning effort and thinking budget if enabled
-        var backend: Backend = blk: {
+        const client = blk: {
             if (config.openai_compat_url) |url| {
-                if (!utils.isSubagent()) main.stderrPrint("[agent] Backend: OpenAI-compat @ {s} ({s})\n", .{ url, config.openai_compat_model });
-                const proto_mode: openai_mod.ProtocolMode = switch (config.openai_protocol) {
+                if (!utils.isSubagent()) main.stderrPrint("[agent] Backend: Adaptive Provider @ {s} ({s})\n", .{ url, config.openai_compat_model });
+                const proto_mode: provider.WireProtocol = switch (config.openai_protocol) {
                     .auto => .auto,
                     .chat_completions => .chat_completions,
                     .responses => .responses,
+                    .messages => .messages,
+                    .decisions => .decisions,
                 };
-                var client = openai_mod.Client.initWithProvider(
+                var c = adaptive_mod.Client.initWithProvider(
                     alloc,
                     url,
                     config.openai_compat_key orelse "",
@@ -346,17 +347,34 @@ pub const AgentLoop = struct {
                     proto_mode,
                     config.openai_provider,
                 );
-                if (config.openai_provider_js) |src| { client.provider_js_list = &.{src}; }
-                break :blk .{ .openai = client };
+                if (config.openai_provider_js) |src| { c.provider_js_list = &.{src}; }
+                break :blk c;
             }
             if (config.anthropic_key) |key| {
-                if (!utils.isSubagent()) main.stderrPrint("[agent] Backend: Claude ({s})\n", .{config.claude_model});
-                break :blk .{ .claude = claude_mod.Client.init(alloc, key, config.claude_model, config.max_tokens) };
+                if (!utils.isSubagent()) main.stderrPrint("[agent] Backend: Adaptive Provider @ Anthropic Messages ({s})\n", .{config.claude_model});
+                break :blk adaptive_mod.Client.init(
+                    alloc,
+                    "https://api.anthropic.com/v1",
+                    key,
+                    "x-api-key",
+                    config.claude_model,
+                    config.max_tokens,
+                    .messages,
+                );
             }
-            if (!utils.isSubagent()) main.stderrPrint("[agent] Backend: Ollama @ {s} ({s})\n", .{ config.ollama_url, config.ollama_model });
-            break :blk .{ .ollama = ollama_mod.Client.init(alloc, config.ollama_url, config.ollama_model, config.max_tokens) };
+            if (!utils.isSubagent()) main.stderrPrint("[agent] Backend: Adaptive Provider @ {s} ({s})\n", .{ config.ollama_url, config.ollama_model });
+            break :blk adaptive_mod.Client.init(
+                alloc,
+                config.ollama_url,
+                "",
+                "Authorization",
+                config.ollama_model,
+                config.max_tokens,
+                .chat_completions,
+            );
         };
 
+        var backend: Backend = .{ .client = client };
         if (!config.reasoning_effort_disabled) {
             backend.setReasoningEffort(config.reasoning_effort);
             backend.setThinkingBudget(config.thinking_budget_tokens);
@@ -960,21 +978,44 @@ fn recordSkillLoaded(self: *AgentLoop, tool_name: []const u8, input_json: ?[]con
     }
 
     /// Switches backend at runtime.
-    /// name: "openai", "claude", "ollama"
     pub fn switchBackend(self: *AgentLoop, backend_name: []const u8, model_override: ?[]const u8) void {
         const cfg = self.config;
 
-        if (std.mem.eql(u8, backend_name, "openai") or std.mem.eql(u8, backend_name, "openai-compat")) {
-            const url = cfg.openai_compat_url orelse {
-                main.stderrPrint("[agent] OPENAI_COMPAT_URL is not configured\n", .{});
-                return;
+        if (std.mem.eql(u8, backend_name, "claude") or std.mem.eql(u8, backend_name, "messages") or std.mem.eql(u8, backend_name, "message")) {
+            const key = cfg.anthropic_key orelse cfg.openai_compat_key orelse "";
+            self.backend = .{
+                .client = adaptive_mod.Client.init(
+                    self.alloc,
+                    "https://api.anthropic.com/v1",
+                    key,
+                    "x-api-key",
+                    model_override orelse cfg.claude_model,
+                    cfg.max_tokens,
+                    .messages,
+                ),
             };
-            const proto_mode: openai_mod.ProtocolMode = switch (cfg.openai_protocol) {
+        } else if (std.mem.eql(u8, backend_name, "ollama")) {
+            self.backend = .{
+                .client = adaptive_mod.Client.init(
+                    self.alloc,
+                    cfg.ollama_url,
+                    "",
+                    "Authorization",
+                    model_override orelse cfg.ollama_model,
+                    cfg.max_tokens,
+                    .chat_completions,
+                ),
+            };
+        } else {
+            const url = cfg.openai_compat_url orelse "http://127.0.0.1:8000/v1";
+            const proto_mode: provider.WireProtocol = switch (cfg.openai_protocol) {
                 .auto => .auto,
                 .chat_completions => .chat_completions,
                 .responses => .responses,
+                .messages => .messages,
+                .decisions => .decisions,
             };
-            self.backend = .{ .openai = openai_mod.Client.initWithProvider(
+            var client = adaptive_mod.Client.initWithProvider(
                 self.alloc,
                 url,
                 cfg.openai_compat_key orelse "",
@@ -983,48 +1024,20 @@ fn recordSkillLoaded(self: *AgentLoop, tool_name: []const u8, input_json: ?[]con
                 cfg.max_tokens,
                 proto_mode,
                 cfg.openai_provider,
-            ) };
-            if (cfg.openai_provider_js) |src| { self.backend.openai.provider_js_list = &.{src}; }
-        } else if (std.mem.eql(u8, backend_name, "claude")) {
-            const key = cfg.anthropic_key orelse {
-                main.stderrPrint("[agent] ANTHROPIC_API_KEY is not configured\n", .{});
-                return;
-            };
-            self.backend = .{ .claude = claude_mod.Client.init(
-                self.alloc,
-                key,
-                model_override orelse cfg.claude_model,
-                cfg.max_tokens,
-            ) };
-        } else if (std.mem.eql(u8, backend_name, "ollama")) {
-            self.backend = .{ .ollama = ollama_mod.Client.init(
-                self.alloc,
-                cfg.ollama_url,
-                model_override orelse cfg.ollama_model,
-                cfg.max_tokens,
-            ) };
-        } else {
-            main.stderrPrint("[agent] Invalid backend: {s}. Choices: openai, claude, ollama\n", .{backend_name});
-            return;
+            );
+            if (cfg.openai_provider_js) |src| { client.provider_js_list = &.{src}; }
+            self.backend = .{ .client = client };
         }
 
         main.stderrPrint("[agent] Switched to {s} ({s})\n", .{ self.backend.name(), self.backend.model() });
     }
 
-    /// Set OpenAI protocol mode at runtime (auto | chat | responses).
-    /// Only applies when the active backend is OpenAI-compatible.
+    /// Set protocol mode at runtime (auto | chat_completions | responses | messages | decisions).
     pub fn setProtocol(self: *AgentLoop, mode_str: []const u8) void {
-        const mode: openai_mod.ProtocolMode = openai_mod.ProtocolMode.fromString(mode_str);
-        switch (self.backend) {
-            .openai => |*c| {
-                c.protocol_mode = mode;
-                c.cached_protocol = null; // clear cached negotiation so new mode takes effect immediately
-                main.stderrPrint("[agent] Protocol set to: {s}\n", .{@tagName(mode)});
-            },
-            else => {
-                main.stderrPrint("[agent] /config protocol only applies to openai-compat backend\n", .{});
-            },
-        }
+        const mode: provider.WireProtocol = provider.WireProtocol.fromString(mode_str) orelse .auto;
+        self.backend.client.protocol_mode = mode;
+        self.backend.client.cached_protocol = null; // clear cached negotiation so new mode takes effect immediately
+        main.stderrPrint("[agent] Protocol set to: {s}\n", .{@tagName(mode)});
     }
 
     /// Toggle dynamic thinking governor at runtime.

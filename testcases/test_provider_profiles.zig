@@ -15,7 +15,7 @@ const std = @import("std");
 const testing = std.testing;
 const mini = @import("mini");
 const provider = mini.backends.provider_mod;
-const openai = mini.backends.openai_mod;
+const chat_proto = mini.backends.protocols.chat_completions;
 const proto = mini.protocol_mod;
 const chat_stream = mini.ui_chat_stream;
 
@@ -181,7 +181,7 @@ test "provider: DeepSeek request body omits reasoning_effort and echoes reasonin
 
     const tools = [_]proto.ToolDefinition{};
 
-    const body = try openai.buildRequestBodyWithProfile(
+    const body = try chat_proto.buildRequestBody(
         alloc,
         profile,
         "deepseek-reasoner",
@@ -220,7 +220,7 @@ test "provider: OpenAI request body emits reasoning_effort and drops reasoning_c
 
     const tools = [_]proto.ToolDefinition{};
 
-    const body = try openai.buildRequestBodyWithProfile(
+    const body = try chat_proto.buildRequestBody(
         alloc,
         profile,
         "o3-mini",
@@ -253,7 +253,7 @@ test "provider: xAI request body formats nested reasoning object" {
     const msgs = [_]proto.Message{};
     const tools = [_]proto.ToolDefinition{};
 
-    const body = try openai.buildRequestBodyWithProfile(
+    const body = try chat_proto.buildRequestBody(
         alloc,
         profile,
         "grok-beta",
@@ -288,7 +288,7 @@ test "provider: Qwen request body emits reasoning_effort and uses max_tokens" {
 
     const tools = [_]proto.ToolDefinition{};
 
-    const body = try openai.buildRequestBodyWithProfile(
+    const body = try chat_proto.buildRequestBody(
         alloc,
         profile,
         "qwen-max",

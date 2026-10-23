@@ -158,7 +158,7 @@ run_thinking_only_nudge() {
   local out rc journal
   local regression_home="$TEMP_HOME/thinking-only-home"
   mkdir -p "$regression_home"
-  out=$(timeout 60 env HOME="$regression_home" MINI_HOME="$TEMP_HOME" \
+  out=$(timeout 60 env HOME="$regression_home" MINI_HOME="$regression_home/.mini" \
         OPENAI_COMPAT_URL="$MOCK_URL" \
         OPENAI_COMPAT_MODEL="mock-model" \
         OPENAI_COMPAT_API_KEY="sk-mock" \
@@ -191,7 +191,7 @@ run_issue24_usage_delta() {
   local out rc journal
   local usage_home="$TEMP_HOME/usage-home"
   mkdir -p "$usage_home"
-  out=$(timeout 60 env HOME="$usage_home" MINI_HOME="$TEMP_HOME" \
+  out=$(timeout 60 env HOME="$usage_home" MINI_HOME="$usage_home/.mini" \
         OPENAI_COMPAT_URL="$MOCK_URL" \
         OPENAI_COMPAT_MODEL="mock-model" \
         OPENAI_COMPAT_API_KEY="sk-mock" \
@@ -219,7 +219,7 @@ run_issue27_slow_alert() {
   local out rc journal
   local slow_home="$TEMP_HOME/slow-home"
   mkdir -p "$slow_home"
-  out=$(timeout 30 env HOME="$slow_home" MINI_HOME="$TEMP_HOME" \
+  out=$(timeout 30 env HOME="$slow_home" MINI_HOME="$slow_home/.mini" \
         OPENAI_COMPAT_URL="$MOCK_URL" \
         OPENAI_COMPAT_MODEL="mock-model" \
         OPENAI_COMPAT_API_KEY="sk-mock" \
@@ -228,6 +228,7 @@ run_issue27_slow_alert() {
         MINI_EXECUTION_MODE=auto \
         MINI_NO_HISTORY=1 \
         "$BIN" -e "slow generation test" 2>&1)
+
   rc=$?
   journal=$(find "$slow_home/.mini/sessions" -maxdepth 1 -type f -name 'journal_*.jsonl' 2>/dev/null | head -1)
   if [[ -n "$journal" ]] && grep -F -q '"event_type":"act_generation_slow"' "$journal" && \

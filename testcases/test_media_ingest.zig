@@ -14,9 +14,8 @@ const proto = mini.protocol_mod;
 const history_mod = mini.history_mod;
 const media_lib = mini.media_lib;
 const tokens_mod = mini.tokens_mod;
-const openai_backend = mini.backends.openai_mod;
-const claude_backend = mini.backends.claude_mod;
-const ollama_backend = mini.backends.ollama_mod;
+const protocols = mini.backends.protocols;
+const provider = mini.backends.provider_mod;
 
 test "media_ingest: sniffMimeFromMagic detects formats and blocks polyglots" {
     // 1. Valid PNG
@@ -115,7 +114,7 @@ test "media_ingest: token estimator handles ImageBlock directly without cache bl
     try testing.expectEqual(@as(u32, 0), estimator.cache.count());
 }
 
-test "media_ingest: claude backend serializes image blocks" {
+test "media_ingest: claude messages protocol serializes image blocks" {
     const alloc = testing.allocator;
 
     const img_block = proto.ContentBlock{
@@ -131,12 +130,8 @@ test "media_ingest: claude backend serializes image blocks" {
         .{ .role = .user, .content = &content, .tier = .recent },
     };
 
-    // Instantiate claude client and build request body
-    const client = claude_backend.Client.init(alloc, "test-key", "claude-3-5-sonnet-20241022", 1024);
-
-    // Exported request building test
     const tools = [_]proto.ToolDefinition{};
-    const req = try claude_backend.buildRequestBody(alloc, client.model, client.max_tokens, null, "Sys prompt", &msgs, &tools);
+    const req = try protocols.messages.buildRequestBody(alloc, "claude-3-5-sonnet-20241022", 1024, null, "Sys prompt", &msgs, &tools);
     defer alloc.free(req);
 
     try testing.expect(std.mem.indexOf(u8, req, "\"type\":\"image\"") != null);
@@ -144,7 +139,7 @@ test "media_ingest: claude backend serializes image blocks" {
     try testing.expect(std.mem.indexOf(u8, req, "\"data\":\"iVBORw0KGgoAAAAN") != null);
 }
 
-test "media_ingest: openai backend serializes image blocks in chat completions and responses api" {
+test "media_ingest: chat completions and responses api serialize image blocks" {
     const alloc = testing.allocator;
 
     const img_block = proto.ContentBlock{
@@ -160,43 +155,21 @@ test "media_ingest: openai backend serializes image blocks in chat completions a
         .{ .role = .user, .content = &content, .tier = .recent },
     };
     const tools = [_]proto.ToolDefinition{};
+    const prof = provider.getProfile("openai");
 
     // 1. Chat Completions
-    const cc_body = try openai_backend.buildRequestBody(alloc, "gpt-4o", 1024, false, false, null, false, "Sys", &msgs, &tools);
+    const cc_body = try protocols.chat_completions.buildRequestBody(alloc, prof, "gpt-4o", 1024, false, false, null, null, false, "Sys", &msgs, &tools);
     defer alloc.free(cc_body);
 
     try testing.expect(std.mem.indexOf(u8, cc_body, "\"type\":\"image_url\"") != null);
     try testing.expect(std.mem.indexOf(u8, cc_body, "data:image/png;base64,ZmFrZV9iNjRfaW1hZ2VfZGF0YQ==") != null);
 
     // 2. Responses API
-    const resp_body = try openai_backend.buildResponsesRequestBody(alloc, "gpt-5.6-terra", 1024, false, null, null, "Sys", &msgs, &tools, mini.backends.provider_mod.getProfile("openai"));
+    const resp_body = try protocols.responses.buildRequestBody(alloc, prof, "gpt-5.6-terra", 1024, false, null, null, "Sys", &msgs, &tools);
     defer alloc.free(resp_body);
 
     try testing.expect(std.mem.indexOf(u8, resp_body, "\"type\":\"input_image\"") != null);
     try testing.expect(std.mem.indexOf(u8, resp_body, "\"image_url\":\"data:image/png;base64,ZmFrZV9iNjRfaW1hZ2VfZGF0YQ==\"") != null);
-}
-
-test "media_ingest: ollama backend serializes image blocks into top-level images array" {
-    const alloc = testing.allocator;
-
-    const img_block = proto.ContentBlock{
-        .image = .{
-            .data = "b2xsYW1hX2Jhc2U2NF9kYXRh",
-            .media_type = "image/png",
-        },
-    };
-    const text_block = proto.ContentBlock{ .text = "Describe" };
-    const content = [_]proto.ContentBlock{ text_block, img_block };
-
-    const msgs = [_]proto.Message{
-        .{ .role = .user, .content = &content, .tier = .recent },
-    };
-    const tools = [_]proto.ToolDefinition{};
-
-    const body = try ollama_backend.buildRequestBody(alloc, "llava", "Sys", &msgs, &tools);
-    defer alloc.free(body);
-
-    try testing.expect(std.mem.indexOf(u8, body, "\"images\":[\"b2xsYW1hX2Jhc2U2NF9kYXRh\"]") != null);
 }
 
 test "media_ingest: history addUserWithImages stores and frees image blocks cleanly" {
@@ -238,16 +211,17 @@ test "media_ingest: pure image prompt without text does not emit empty text bloc
     try testing.expectEqual(@as(usize, 1), msg.content.len);
     try testing.expect(msg.content[0] == .image);
 
-    // 2. Claude serialization must not emit {"type":"text","text":""}
+    // 2. Claude Messages serialization must not emit {"type":"text","text":""}
     const tools = [_]proto.ToolDefinition{};
-    const claude_body = try claude_backend.buildRequestBody(alloc, "claude-3-5-sonnet", 1024, null, "Sys", history.messages(), &tools);
+    const claude_body = try protocols.messages.buildRequestBody(alloc, "claude-3-5-sonnet", 1024, null, "Sys", history.messages(), &tools);
     defer alloc.free(claude_body);
 
     try testing.expect(std.mem.indexOf(u8, claude_body, "\"type\":\"text\",\"text\":\"\"") == null);
     try testing.expect(std.mem.indexOf(u8, claude_body, "\"type\":\"image\"") != null);
 
-    // 3. OpenAI Chat Completions serialization must not emit {"type":"text","text":""}
-    const openai_body = try openai_backend.buildRequestBody(alloc, "gpt-4o", 1024, false, false, null, false, "Sys", history.messages(), &tools);
+    // 3. Chat Completions serialization must not emit {"type":"text","text":""}
+    const prof = provider.getProfile("openai");
+    const openai_body = try protocols.chat_completions.buildRequestBody(alloc, prof, "gpt-4o", 1024, false, false, null, null, false, "Sys", history.messages(), &tools);
     defer alloc.free(openai_body);
 
     try testing.expect(std.mem.indexOf(u8, openai_body, "\"type\":\"text\",\"text\":\"\"") == null);

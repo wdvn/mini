@@ -205,6 +205,118 @@ pub fn build(b: *std.Build) void {
     const test_capabilities_step = b.step("test-capabilities", "Run issue #27 model capabilities tests");
     test_capabilities_step.dependOn(&run_capabilities_tests.step);
 
+    // 3g. Decision protocol testcases (Issue #1)
+    const decision_proto_mod = b.createModule(.{
+        .root_source_file = b.path("testcases/test_decision_protocol.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    decision_proto_mod.addImport("mini", test_mod);
+    decision_proto_mod.addIncludePath(qjs_path);
+    decision_proto_mod.linkLibrary(qjs_lib);
+    decision_proto_mod.addOptions("build_info", build_info);
+    const decision_proto_tests = b.addTest(.{ .root_module = decision_proto_mod });
+    const run_decision_proto_tests = b.addRunArtifact(decision_proto_tests);
+    const test_decision_step = b.step("test-decision", "Run Issue #1 decision model protocol tests");
+    test_decision_step.dependOn(&run_decision_proto_tests.step);
+
+    // 3h. Wire protocol testcases (adaptive protocol architecture)
+    const wire_proto_mod = b.createModule(.{
+        .root_source_file = b.path("testcases/test_wire_protocol.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    wire_proto_mod.addImport("mini", test_mod);
+    wire_proto_mod.addIncludePath(qjs_path);
+    wire_proto_mod.linkLibrary(qjs_lib);
+    wire_proto_mod.addOptions("build_info", build_info);
+    const wire_proto_tests = b.addTest(.{ .root_module = wire_proto_mod });
+    const run_wire_proto_tests = b.addRunArtifact(wire_proto_tests);
+    const test_wire_proto_step = b.step("test-wire-proto", "Run WireProtocol canonical and alias parsing tests");
+    test_wire_proto_step.dependOn(&run_wire_proto_tests.step);
+
+    // 3i. Chat Completions protocol adapter testcases
+    const chat_proto_mod = b.createModule(.{
+        .root_source_file = b.path("testcases/test_protocol_chat_completions.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    chat_proto_mod.addImport("mini", test_mod);
+    chat_proto_mod.addIncludePath(qjs_path);
+    chat_proto_mod.linkLibrary(qjs_lib);
+    chat_proto_mod.addOptions("build_info", build_info);
+    const chat_proto_tests = b.addTest(.{ .root_module = chat_proto_mod });
+    const run_chat_proto_tests = b.addRunArtifact(chat_proto_tests);
+    const test_chat_proto_step = b.step("test-chat-proto", "Run Chat Completions wire protocol adapter tests");
+    test_chat_proto_step.dependOn(&run_chat_proto_tests.step);
+
+    // 3j. Responses protocol adapter testcases
+    const responses_proto_mod = b.createModule(.{
+        .root_source_file = b.path("testcases/test_protocol_responses.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    responses_proto_mod.addImport("mini", test_mod);
+    responses_proto_mod.addIncludePath(qjs_path);
+    responses_proto_mod.linkLibrary(qjs_lib);
+    responses_proto_mod.addOptions("build_info", build_info);
+    const responses_proto_tests = b.addTest(.{ .root_module = responses_proto_mod });
+    const run_responses_proto_tests = b.addRunArtifact(responses_proto_tests);
+    const test_responses_proto_step = b.step("test-responses-proto", "Run Responses API wire protocol adapter tests");
+    test_responses_proto_step.dependOn(&run_responses_proto_tests.step);
+
+    // 3k. Decisions protocol adapter testcases
+    const decisions_proto_mod = b.createModule(.{
+        .root_source_file = b.path("testcases/test_protocol_decisions.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    decisions_proto_mod.addImport("mini", test_mod);
+    decisions_proto_mod.addIncludePath(qjs_path);
+    decisions_proto_mod.linkLibrary(qjs_lib);
+    decisions_proto_mod.addOptions("build_info", build_info);
+    const decisions_proto_tests = b.addTest(.{ .root_module = decisions_proto_mod });
+    const run_decisions_proto_tests = b.addRunArtifact(decisions_proto_tests);
+    const test_decisions_proto_step = b.step("test-decisions-proto", "Run Decisions API wire protocol adapter tests");
+    test_decisions_proto_step.dependOn(&run_decisions_proto_tests.step);
+
+    // 3l. Messages protocol adapter testcases
+    const messages_proto_mod = b.createModule(.{
+        .root_source_file = b.path("testcases/test_protocol_messages.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    messages_proto_mod.addImport("mini", test_mod);
+    messages_proto_mod.addIncludePath(qjs_path);
+    messages_proto_mod.linkLibrary(qjs_lib);
+    messages_proto_mod.addOptions("build_info", build_info);
+    const messages_proto_tests = b.addTest(.{ .root_module = messages_proto_mod });
+    const run_messages_proto_tests = b.addRunArtifact(messages_proto_tests);
+    const test_messages_proto_step = b.step("test-messages-proto", "Run Messages API wire protocol adapter tests");
+    test_messages_proto_step.dependOn(&run_messages_proto_tests.step);
+
+    // 3m. Adaptive client testcases
+    const adaptive_mod = b.createModule(.{
+        .root_source_file = b.path("testcases/test_adaptive_client.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    adaptive_mod.addImport("mini", test_mod);
+    adaptive_mod.addIncludePath(qjs_path);
+    adaptive_mod.linkLibrary(qjs_lib);
+    adaptive_mod.addOptions("build_info", build_info);
+    const adaptive_tests = b.addTest(.{ .root_module = adaptive_mod });
+    const run_adaptive_tests = b.addRunArtifact(adaptive_tests);
+    const test_adaptive_step = b.step("test-adaptive", "Run AdaptiveClient integration tests");
+    test_adaptive_step.dependOn(&run_adaptive_tests.step);
+
     // 4. Linux parent-death regression for managed process groups
     const parent_death_exe = b.addExecutable(.{
         .name = "test-process-parent-death",
@@ -251,6 +363,13 @@ pub fn build(b: *std.Build) void {
     test_unit_step.dependOn(&run_connect_tests.step);
     test_unit_step.dependOn(&run_leak_tests.step);
     test_unit_step.dependOn(&run_capabilities_tests.step);
+    test_unit_step.dependOn(&run_decision_proto_tests.step);
+    test_unit_step.dependOn(&run_wire_proto_tests.step);
+    test_unit_step.dependOn(&run_chat_proto_tests.step);
+    test_unit_step.dependOn(&run_responses_proto_tests.step);
+    test_unit_step.dependOn(&run_decisions_proto_tests.step);
+    test_unit_step.dependOn(&run_messages_proto_tests.step);
+    test_unit_step.dependOn(&run_adaptive_tests.step);
     test_unit_step.dependOn(&run_parent_death.step);
 
     // 3. E2E tests with mock LLM server

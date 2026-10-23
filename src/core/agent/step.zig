@@ -230,13 +230,13 @@ pub fn modulateReasoningEffort(loop: *AgentLoop, act_id: usize) void {
     }
 
     // Lookup model capability (from cache or /models)
-    if (loop.backend == .openai and loop.config.openai_compat_url != null) {
+    if (loop.backend.client.url.len > 0) {
         if (capabilities.fetchOrLookupCapability(
             loop.alloc,
             loop.io,
-            loop.config.openai_compat_url.?,
-            loop.config.openai_compat_key orelse "",
-            loop.config.openai_compat_api_header,
+            loop.backend.client.url,
+            loop.backend.client.api_key,
+            loop.backend.client.api_header,
             loop.backend.model(),
         )) |cap| {
             effective_effort = cap.clipEffort(effective_effort);
@@ -253,7 +253,7 @@ pub fn modulateReasoningEffort(loop: *AgentLoop, act_id: usize) void {
         effective_reasoning_max = capabilities.ModelCapability.guardReasoningMaxTokens(
             rmt,
             loop.config.max_tokens,
-            loop.backend == .claude,
+            loop.backend.client.resolveActiveProtocol() == .messages,
         );
     }
 

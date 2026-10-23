@@ -8,10 +8,9 @@
 
 const std = @import("std");
 const mini = @import("mini");
-const quickjs = mini.quickjs_engine;
 const js_bindings = mini.js_bindings;
-const openai = mini.backends.openai_mod;
-const claude = mini.backends.claude_mod;
+const quickjs = mini.quickjs_engine;
+const adaptive = mini.backends.adaptive;
 const config_mod = mini.config_mod;
 const agent_mod = mini.agent_mod;
 const proto = mini.protocol_mod;
@@ -75,7 +74,7 @@ test "dynamic_thinking: mini.setThinking JS binding supports string levels and b
 
 test "dynamic_thinking: OpenAI wire serialization with reasoning_effort" {
     const alloc = std.testing.allocator;
-    var client = openai.Client.init(alloc, "http://localhost:8000/v1", "testkey", "Authorization", "o3-mini", 2048);
+    var client = adaptive.Client.init(alloc, "http://localhost:8000/v1", "testkey", "Authorization", "o3-mini", 2048, .auto);
 
     // Initial state: active_reasoning_effort is null
     try std.testing.expect(client.active_reasoning_effort == null);
@@ -95,7 +94,7 @@ test "dynamic_thinking: OpenAI wire serialization with reasoning_effort" {
 
 test "dynamic_thinking: Claude wire serialization with thinking_budget" {
     const alloc = std.testing.allocator;
-    var client = claude.Client.init(alloc, "sk-ant-test", "claude-3-7-sonnet", 4096);
+    var client = adaptive.Client.init(alloc, "https://api.anthropic.com/v1", "sk-ant-test", "x-api-key", "claude-3-7-sonnet", 4096, .messages);
 
     // Initial state: active_thinking_budget is null
     try std.testing.expect(client.active_thinking_budget == null);
@@ -109,20 +108,20 @@ test "dynamic_thinking: Claude wire serialization with thinking_budget" {
     try std.testing.expect(client.active_thinking_budget == null);
 }
 
-test "dynamic_thinking: Backend union methods propagate effort and budget" {
+test "dynamic_thinking: Backend methods propagate effort and budget" {
     const alloc = std.testing.allocator;
 
-    // 1. OpenAI backend
-    var openai_backend: agent_mod.Backend = .{
-        .openai = openai.Client.init(alloc, "http://localhost:8000/v1", "key", "Authorization", "o3-mini", 2048),
+    // 1. Adaptive backend with reasoning effort
+    var adaptive_backend: agent_mod.Backend = .{
+        .client = adaptive.Client.init(alloc, "http://localhost:8000/v1", "key", "Authorization", "o3-mini", 2048, .auto),
     };
-    openai_backend.setReasoningEffort("low");
-    try std.testing.expectEqualStrings("low", openai_backend.openai.active_reasoning_effort.?);
+    adaptive_backend.setReasoningEffort("low");
+    try std.testing.expectEqualStrings("low", adaptive_backend.client.active_reasoning_effort.?);
 
-    // 2. Claude backend
-    var claude_backend: agent_mod.Backend = .{
-        .claude = claude.Client.init(alloc, "sk-ant-key", "claude-3-7-sonnet", 4096),
+    // 2. Adaptive backend with thinking budget
+    var messages_backend: agent_mod.Backend = .{
+        .client = adaptive.Client.init(alloc, "https://api.anthropic.com/v1", "sk-ant-key", "x-api-key", "claude-3-7-sonnet", 4096, .messages),
     };
-    claude_backend.setThinkingBudget(3000);
-    try std.testing.expectEqual(@as(u32, 3000), claude_backend.claude.active_thinking_budget.?);
+    messages_backend.setThinkingBudget(3000);
+    try std.testing.expectEqual(@as(u32, 3000), messages_backend.client.active_thinking_budget.?);
 }

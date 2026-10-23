@@ -271,13 +271,7 @@ fn handleProviderSlash(agent: *agent_mod.AgentLoop, key_raw: []const u8) void {
         main.stdoutPrint("Usage: /provider <key>\n  Available: openai, deepseek, qwen, minimax, glm, kimi, xai, vllm, agnes, generic\n", .{});
         return;
     }
-    switch (agent.backend) {
-        .openai => |*c| c.provider_key = provider_key,
-        else => {
-            main.stdoutPrint("Provider switch only works with OpenAI-compatible backend.\n", .{});
-            return;
-        },
-    }
+    agent.backend.client.profile = main.backends.provider_mod.getProfile(provider_key);
     while (!g_renderer_mutex.tryLock()) {
         if (signals.isInterrupted()) return;
     }
@@ -471,68 +465,49 @@ const BackendInfo = struct {
 
 fn getBackendInfo(agent: *agent_mod.AgentLoop, proto_buf: []u8) BackendInfo {
     // PSEUDOCODE:
-    // 1. Match agent.backend.
+    // 1. Read adaptive client configuration and protocol state.
     // 2. Extract endpoint, protocol mode (including auto/negotiated/cached), and api key status.
-    switch (agent.backend) {
-        .openai => |c| {
-            var proto_str: []const u8 = @tagName(c.protocol_mode);
-            if (c.cached_protocol) |cached| {
-                if (c.protocol_mode == .auto) {
-                    proto_str = std.fmt.bufPrint(proto_buf, "auto (negotiated: {s})", .{@tagName(cached)}) catch "auto";
-                } else if (cached != c.protocol_mode) {
-                    proto_str = std.fmt.bufPrint(proto_buf, "{s} (active: {s})", .{ @tagName(c.protocol_mode), @tagName(cached) }) catch @tagName(c.protocol_mode);
-                }
-            }
-            return .{
-                .endpoint = c.base_url,
-                .proto_str = proto_str,
-                .api_key_status = if (c.api_key.len > 0) "configured" else "none",
-            };
-        },
-        .claude => |c| return .{
-            .endpoint = "https://api.anthropic.com/v1",
-            .proto_str = "N/A",
-            .api_key_status = if (c.api_key.len > 0) "configured" else "none",
-        },
-        .ollama => |c| return .{
-            .endpoint = c.base_url,
-            .proto_str = "N/A",
-            .api_key_status = "not required",
-        },
+    const c = agent.backend.client;
+    var proto_str: []const u8 = c.protocol_mode.toCanonicalName();
+    if (c.cached_protocol) |cached| {
+        if (c.protocol_mode == .auto) {
+            proto_str = std.fmt.bufPrint(proto_buf, "auto (negotiated: {s})", .{cached.toCanonicalName()}) catch "auto";
+        } else if (cached != c.protocol_mode) {
+            proto_str = std.fmt.bufPrint(proto_buf, "{s} (active: {s})", .{ c.protocol_mode.toCanonicalName(), cached.toCanonicalName() }) catch c.protocol_mode.toCanonicalName();
+        }
     }
+    return .{
+        .endpoint = c.url,
+        .proto_str = proto_str,
+        .api_key_status = if (c.api_key.len > 0) "configured" else "none",
+    };
 }
 
 fn getReasoningInfo(agent: *agent_mod.AgentLoop, buf: []u8) []const u8 {
     // PSEUDOCODE:
     // 1. If reasoning_effort_disabled, return "disabled".
-    // 2. Otherwise format based on backend (openai last_effort/dynamic, claude thinking budget).
+    // 2. Otherwise format based on active effort or thinking budget.
     if (agent.config.reasoning_effort_disabled) return "disabled";
-    switch (agent.backend) {
-        .openai => |c| {
-            if (c.disable_reasoning_effort) return "disabled (endpoint incompatible)";
-            if (agent.last_effort) |last| {
-                return if (agent.dynamic_thinking)
-                    std.fmt.bufPrint(buf, "auto (active: {s})", .{last}) catch "auto"
-                else
-                    last;
-            }
-            if (agent.dynamic_thinking) {
-                if (agent.config.reasoning_effort) |re| {
-                    return std.fmt.bufPrint(buf, "auto (configured: {s})", .{re}) catch "auto";
-                }
-                return "auto (dynamic)";
-            }
-            return agent.config.reasoning_effort orelse "none";
-        },
-        .claude => |c| {
-            const budget = c.active_thinking_budget orelse agent.config.thinking_budget_tokens;
-            if (budget) |b| {
-                return std.fmt.bufPrint(buf, "{d} tokens", .{b}) catch "enabled";
-            }
-            return "none";
-        },
-        .ollama => return "none",
+    const c = agent.backend.client;
+    if (c.disable_reasoning_effort) return "disabled (endpoint incompatible)";
+    if (agent.last_effort) |last| {
+        return if (agent.dynamic_thinking)
+            std.fmt.bufPrint(buf, "auto (active: {s})", .{last}) catch "auto"
+        else
+            last;
     }
+    if (agent.dynamic_thinking) {
+        if (agent.config.reasoning_effort) |re| {
+            return std.fmt.bufPrint(buf, "auto (configured: {s})", .{re}) catch "auto";
+        }
+        return "auto (dynamic)";
+    }
+    if (agent.config.reasoning_effort) |re| return re;
+    const budget = c.active_thinking_budget orelse agent.config.thinking_budget_tokens;
+    if (budget) |b| {
+        return std.fmt.bufPrint(buf, "{d} tokens", .{b}) catch "enabled";
+    }
+    return "none";
 }
 
 fn printConfig(agent: *agent_mod.AgentLoop) void {
@@ -695,13 +670,14 @@ fn printBasicConfigHelp(io: std.Io) void {
         \\
         \\## /config — Configuration Variables Reference
         \\
-        \\### AI Backend
-        \\  OPENAI_COMPAT_URL       OpenAI-compatible API endpoint URL (highest priority backend)
-        \\  OPENAI_COMPAT_MODEL     Model name for OpenAI-compat endpoint (default: gpt-4o-mini)
-        \\  OPENAI_COMPAT_API_KEY   API key for OpenAI-compatible endpoint (optional)
-        \\  OPENAI_COMPAT_API_HEADER Header name for API key (default: Authorization)
-        \\  OPENAI_COMPAT_PROVIDER  Provider profile key: openai|deepseek|qwen|minimax|glm|kimi|xai|vllm|agnes|generic
-        \\  OPENAI_COMPAT_PROVIDER_JS Custom provider JS adapter path
+        \\### Adaptive Provider (Primary)
+        \\  MINI_LLM_URL            Adaptive LLM API endpoint URL (or OPENAI_COMPAT_URL)
+        \\  MINI_MODEL              Model name (default: gpt-4o-mini, or OPENAI_COMPAT_MODEL)
+        \\  MINI_LLM_API_KEY        API key for LLM endpoint (or OPENAI_COMPAT_API_KEY)
+        \\  MINI_PROVIDER           Provider profile key: openai|deepseek|qwen|minimax|glm|kimi|xai|vllm|agnes|generic
+        \\  MINI_PROTOCOL           Protocol mode: auto|chat_completions|responses|decisions
+        \\  MINI_PROVIDER_JS        Custom provider JS adapter path
+        \\  MINI_API_HEADER         Header name for API key (default: Authorization)
         \\  ANTHROPIC_API_KEY       Anthropic Claude API key
         \\  CLAUDE_MODEL            Claude model ID (default: claude-opus-4-5)
         \\  OLLAMA_HOST             Ollama base URL (default: http://localhost:11434)

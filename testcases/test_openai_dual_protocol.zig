@@ -3,17 +3,17 @@
 const std = @import("std");
 const testing = std.testing;
 const mini = @import("mini");
-const openai = mini.backends.openai_mod;
+const adaptive = mini.backends.adaptive;
 const proto = mini.protocol_mod;
 const history_mod = mini.history_mod;
 
 test "dual-protocol: getRootApiUrl normalizes base URL" {
-    try testing.expectEqualStrings("https://api.openai.com/v1", openai.getRootApiUrl("https://api.openai.com/v1"));
-    try testing.expectEqualStrings("https://api.openai.com/v1", openai.getRootApiUrl("https://api.openai.com/v1/chat/completions"));
-    try testing.expectEqualStrings("https://api.openai.com/v1", openai.getRootApiUrl("https://api.openai.com/v1/chat/completions/"));
-    try testing.expectEqualStrings("https://api.openai.com/v1", openai.getRootApiUrl("https://api.openai.com/v1/responses"));
-    try testing.expectEqualStrings("https://api.openai.com/v1", openai.getRootApiUrl("https://api.openai.com/v1/responses/"));
-    try testing.expectEqualStrings("http://localhost:11434/v1", openai.getRootApiUrl("http://localhost:11434/v1/"));
+    try testing.expectEqualStrings("https://api.openai.com/v1", adaptive.getRootApiUrl("https://api.openai.com/v1"));
+    try testing.expectEqualStrings("https://api.openai.com/v1", adaptive.getRootApiUrl("https://api.openai.com/v1/chat/completions"));
+    try testing.expectEqualStrings("https://api.openai.com/v1", adaptive.getRootApiUrl("https://api.openai.com/v1/chat/completions/"));
+    try testing.expectEqualStrings("https://api.openai.com/v1", adaptive.getRootApiUrl("https://api.openai.com/v1/responses"));
+    try testing.expectEqualStrings("https://api.openai.com/v1", adaptive.getRootApiUrl("https://api.openai.com/v1/responses/"));
+    try testing.expectEqualStrings("http://localhost:11434/v1", adaptive.getRootApiUrl("http://localhost:11434/v1/"));
 }
 
 // Removed heuristic shouldUseResponsesApi: .auto mode defaults to prioritizing
@@ -22,7 +22,7 @@ test "dual-protocol: getRootApiUrl normalizes base URL" {
 // the successful protocol (Tier 3: Protocol Memory).
 
 test "dual-protocol: client initialization and protocol enum" {
-    const client = openai.Client.initWithProtocol(
+    const client = adaptive.Client.init(
         testing.allocator,
         "https://api.openai.com/v1",
         "sk-test",
@@ -31,7 +31,7 @@ test "dual-protocol: client initialization and protocol enum" {
         4096,
         .auto,
     );
-    try testing.expectEqual(openai.ProtocolMode.auto, client.protocol_mode);
+    try testing.expectEqual(adaptive.ProtocolMode.auto, client.protocol_mode);
     try testing.expect(client.cached_protocol == null);
 }
 

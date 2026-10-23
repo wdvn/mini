@@ -432,6 +432,11 @@ pub const Client = struct {
                 }
             };
 
+            if (ctx.line_buf.items.len > 0) {
+                dispatcher.dispatchLine(ctx.line_buf.items) catch {};
+                ctx.line_buf.clearRetainingCapacity();
+            }
+
             const raw_resp = if (ctx.raw_accum_init) ctx.raw_accum.items else "";
 
             if (self.checkProtocolFallback(&active_protocol, profile, req_http_code, raw_resp, tools.len > 0)) {

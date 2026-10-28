@@ -65,3 +65,36 @@ test "responses processLine handles event and data lines" {
     try std.testing.expectEqual(true, ctx.terminal_event_received);
     try std.testing.expectEqual(protocols.TerminalEventKind.response_completion, ctx.terminal_event_kind);
 }
+
+test "responses processLine parses function_call with deltas and avoids duplicate tool calls" {
+    const alloc = std.testing.allocator;
+    var ctx = protocols.StreamCtx.init(alloc);
+    defer ctx.deinit();
+
+    // 1. Output item added with output_index: 1 (reasoning was item 0)
+    try protocols.responses.processLine(&ctx, "data: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"id\":\"fc_tmp_123\",\"type\":\"function_call\",\"status\":\"in_progress\",\"call_id\":\"call-abc-456\",\"name\":\"bash\",\"arguments\":\"\"}}");
+
+    // 2. Argument delta with item_id and output_index: 1
+    try protocols.responses.processLine(&ctx, "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":1,\"item_id\":\"fc_tmp_123\",\"delta\":\"{\\\"command\\\":\\\"ls -la\\\"}\"}");
+
+    // 3. Arguments done
+    try protocols.responses.processLine(&ctx, "data: {\"type\":\"response.function_call_arguments.done\",\"output_index\":1,\"item_id\":\"fc_tmp_123\",\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"ls -la\\\"}\"}");
+
+    // 4. Output item done
+    try protocols.responses.processLine(&ctx, "data: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"id\":\"fc_tmp_123\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"call-abc-456\",\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"ls -la\\\"}\"}}");
+
+    // 5. Response completed (triggers finalizeToolCalls first time)
+    try protocols.responses.processLine(&ctx, "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}");
+
+    // 6. [DONE] marker (must NOT duplicate tool calls)
+    try protocols.responses.processLine(&ctx, "data: [DONE]");
+
+    try std.testing.expectEqual(true, ctx.terminal_event_received);
+    // Exactly 1 tool call, not duplicated
+    try std.testing.expectEqual(@as(usize, 1), ctx.response.content.items.len);
+    const block = ctx.response.content.items[0];
+    try std.testing.expect(block == .tool_use);
+    try std.testing.expectEqualStrings("call-abc-456", block.tool_use.id);
+    try std.testing.expectEqualStrings("bash", block.tool_use.name);
+    try std.testing.expectEqualStrings("{\"command\":\"ls -la\"}", block.tool_use.input_json);
+}

@@ -28,20 +28,26 @@ pub const TerminalEventKind = enum {
 
 pub const PartialToolCall = struct {
     id: std.ArrayListUnmanaged(u8) = .empty,
+    item_id: std.ArrayListUnmanaged(u8) = .empty,
     name: std.ArrayListUnmanaged(u8) = .empty,
     args: std.ArrayListUnmanaged(u8) = .empty,
+    output_index: ?u32 = null,
 
     pub fn init() PartialToolCall {
         return .{
             .id = .empty,
+            .item_id = .empty,
             .name = .empty,
             .args = .empty,
+            .output_index = null,
         };
     }
 
     pub fn deinit(self: *PartialToolCall, alloc: std.mem.Allocator) void {
         self.id.deinit(alloc);
         self.id = .empty;
+        self.item_id.deinit(alloc);
+        self.item_id = .empty;
         self.name.deinit(alloc);
         self.name = .empty;
         self.args.deinit(alloc);
@@ -70,6 +76,7 @@ pub const StreamCtx = struct {
     finish_reason_received: bool = false,
     terminal_event_received: bool = false,
     terminal_event_kind: TerminalEventKind = .none,
+    tool_calls_finalized: bool = false,
 
     pub fn init(alloc: std.mem.Allocator) StreamCtx {
         return .{
@@ -89,6 +96,7 @@ pub const StreamCtx = struct {
         }
         self.tool_calls.deinit(self.alloc);
         self.tool_calls = .empty;
+        self.tool_calls_finalized = false;
         if (self.think_accum_init) {
             self.think_accum.deinit(self.alloc);
             self.think_accum_init = false;
@@ -123,6 +131,17 @@ pub const StreamCtx = struct {
     }
 
     pub fn mergeToolCallDelta(self: *StreamCtx, index: ?u32, id: ?[]const u8, name: ?[]const u8, args: ?[]const u8) !void {
+        try self.mergeToolCallDeltaExtended(index, id, null, name, args);
+    }
+
+    pub fn mergeToolCallDeltaExtended(
+        self: *StreamCtx,
+        index: ?u32,
+        id: ?[]const u8,
+        item_id: ?[]const u8,
+        name: ?[]const u8,
+        args: ?[]const u8,
+    ) !void {
         var slot: ?usize = null;
         if (id) |tcid| {
             for (self.tool_calls.items, 0..) |tc, i| {
@@ -132,25 +151,48 @@ pub const StreamCtx = struct {
                 }
             }
         }
+        if (slot == null and item_id != null) {
+            const iid = item_id.?;
+            for (self.tool_calls.items, 0..) |tc, i| {
+                if (tc.item_id.items.len > 0 and std.mem.eql(u8, tc.item_id.items, iid)) {
+                    slot = i;
+                    break;
+                }
+            }
+        }
         if (slot == null and index != null) {
             const idx = index.?;
-            if (idx < self.tool_calls.items.len) slot = idx;
+            for (self.tool_calls.items, 0..) |tc, i| {
+                if (tc.output_index != null and tc.output_index.? == idx) {
+                    slot = i;
+                    break;
+                }
+            }
+            if (slot == null and idx < self.tool_calls.items.len and self.tool_calls.items[idx].output_index == null) {
+                slot = idx;
+            }
         }
-        if (slot == null and index == null and id == null and self.tool_calls.items.len > 0) {
+        if (slot == null and index == null and id == null and item_id == null and self.tool_calls.items.len > 0) {
             slot = self.tool_calls.items.len - 1;
         }
 
         if (slot == null) {
             var tc = PartialToolCall.init();
             errdefer tc.deinit(self.alloc);
+            tc.output_index = index;
             if (id) |tcid| try tc.id.appendSlice(self.alloc, tcid);
+            if (item_id) |iid| try tc.item_id.appendSlice(self.alloc, iid);
             if (name) |n| try tc.name.appendSlice(self.alloc, n);
             if (args) |a| try tc.args.appendSlice(self.alloc, a);
             try self.tool_calls.append(self.alloc, tc);
         } else {
             const tc = &self.tool_calls.items[slot.?];
+            if (index != null and tc.output_index == null) tc.output_index = index;
             if (id) |tcid| {
                 if (tc.id.items.len == 0) try tc.id.appendSlice(self.alloc, tcid);
+            }
+            if (item_id) |iid| {
+                if (tc.item_id.items.len == 0) try tc.item_id.appendSlice(self.alloc, iid);
             }
             if (name) |n| {
                 if (tc.name.items.len == 0) try tc.name.appendSlice(self.alloc, n);
@@ -161,7 +203,72 @@ pub const StreamCtx = struct {
         }
     }
 
+    pub fn setToolCallComplete(
+        self: *StreamCtx,
+        index: ?u32,
+        id: ?[]const u8,
+        item_id: ?[]const u8,
+        name: ?[]const u8,
+        arguments: ?[]const u8,
+    ) !void {
+        var slot: ?usize = null;
+        if (id) |tcid| {
+            for (self.tool_calls.items, 0..) |tc, i| {
+                if (tc.id.items.len > 0 and std.mem.eql(u8, tc.id.items, tcid)) {
+                    slot = i;
+                    break;
+                }
+            }
+        }
+        if (slot == null and item_id != null) {
+            const iid = item_id.?;
+            for (self.tool_calls.items, 0..) |tc, i| {
+                if (tc.item_id.items.len > 0 and std.mem.eql(u8, tc.item_id.items, iid)) {
+                    slot = i;
+                    break;
+                }
+            }
+        }
+        if (slot == null and index != null) {
+            const idx = index.?;
+            for (self.tool_calls.items, 0..) |tc, i| {
+                if (tc.output_index != null and tc.output_index.? == idx) {
+                    slot = i;
+                    break;
+                }
+            }
+        }
+        if (slot == null) {
+            var tc = PartialToolCall.init();
+            errdefer tc.deinit(self.alloc);
+            tc.output_index = index;
+            if (id) |tcid| try tc.id.appendSlice(self.alloc, tcid);
+            if (item_id) |iid| try tc.item_id.appendSlice(self.alloc, iid);
+            if (name) |n| try tc.name.appendSlice(self.alloc, n);
+            if (arguments) |a| try tc.args.appendSlice(self.alloc, a);
+            try self.tool_calls.append(self.alloc, tc);
+        } else {
+            const tc = &self.tool_calls.items[slot.?];
+            if (id) |tcid| {
+                if (tc.id.items.len == 0) try tc.id.appendSlice(self.alloc, tcid);
+            }
+            if (item_id) |iid| {
+                if (tc.item_id.items.len == 0) try tc.item_id.appendSlice(self.alloc, iid);
+            }
+            if (name) |n| {
+                if (tc.name.items.len == 0) try tc.name.appendSlice(self.alloc, n);
+            }
+            if (arguments) |a| {
+                if (tc.args.items.len == 0 and a.len > 0) {
+                    try tc.args.appendSlice(self.alloc, a);
+                }
+            }
+        }
+    }
+
     pub fn finalizeToolCalls(self: *StreamCtx) !void {
+        if (self.tool_calls_finalized) return;
+        self.tool_calls_finalized = true;
         try self.filter.finish(self);
         if (self.think_accum_init and self.think_accum.items.len > 0) {
             const think_text = try self.alloc.dupe(u8, self.think_accum.items);

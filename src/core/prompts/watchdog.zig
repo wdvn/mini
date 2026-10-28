@@ -38,7 +38,7 @@ pub const watchdog_diag_readonly = "Exploration saturation: multiple consecutive
 /// Advisory for exploration saturation.
 pub const watchdog_adv_explore =
     "💡 Exploration Note: The context likely already contains the needed evidence.\n" ++
-    "✅ Required next action: transition directly to code changes (`mini.patch`/`mini.write`) or synthesize your final answer. Further reads only help if they target a genuinely new angle.";
+    "✅ Required next action: transition directly to code changes (`file_edit`/`file_write`) or synthesize your final answer. Further reads only help if they target a genuinely new angle.";
 
 /// Diagnosis: healthy progression.
 pub const watchdog_diag_normal = "Normal progression: actions are advancing across the workspace.";
@@ -57,7 +57,7 @@ pub const watchdog_timeout_fmt =
     "[Watchdog Timeout]: the previous action timed out and was terminated (LLM decision: KILL). Reason: {s}.\n" ++
     "✅ Required next action (choose exactly ONE):\n" ++
     "  1. SPLIT — break the command into smaller steps with shorter timeouts.\n" ++
-    "  2. BACKGROUND — run it via `mini.shBackground` and poll with `mini.jobLogs`.\n" ++
+    "  2. BACKGROUND — run long-running commands in the background if supported.\n" ++
     "  3. PIVOT — use a lighter-weight approach to reach the same goal.\n" ++
     "Do NOT re-run the identical command synchronously.";
 

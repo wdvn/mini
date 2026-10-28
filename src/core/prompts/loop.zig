@@ -26,7 +26,7 @@ pub const loop_checkpoint_readonly_budget_fmt =
     "🛑 Root cause: {d} consecutive search/read actions completed without any mutation, while the task is still unfinished.\n" ++
     "🔎 What this means: the evidence needed is (almost certainly) already in this conversation. Repeating the same read/search only returns duplicate data and wastes a turn.\n" ++
     "✅ Required next action (choose exactly ONE):\n" ++
-    "  1. ACT — apply the change now with `mini.patch` or `mini.write`, using the evidence already gathered.\n" ++
+    "  1. ACT — apply the change now with file editing tools (`file_edit`/`file_write`), using the evidence already gathered.\n" ++
     "  2. PIVOT — only if a genuinely missing fact blocks you: query a DIFFERENT target (other file, other command, different parameters). Identical retries are forbidden.\n" ++
     "  3. CONCLUDE — if the evidence already answers the goal, stop and deliver the final answer.\n" ++
     advisory_note_strong;
@@ -38,7 +38,7 @@ pub const loop_checkpoint_dup_tool_fmt =
     "🛑 Root cause: tool `{s}` was invoked repeatedly with identical parameters; its observation is already in this conversation.\n" ++
     "🔎 What this means: re-running the same call cannot produce new information. Current Action: `{s}`.\n" ++
     "✅ Required next action (choose exactly ONE):\n" ++
-    "  1. ACT — use the data already returned to modify files (`mini.patch`/`mini.write`) or run the next logical command.\n" ++
+    "  1. ACT — use the data already returned to modify files (`file_edit`/`file_write`) or run the next logical command.\n" ++
     "  2. PIVOT — if the previous result was insufficient, change the query (different pattern, path, or tool) so the next call is meaningfully different.\n" ++
     "  3. CONCLUDE — if the goal is met, stop and deliver the final answer.\n" ++
     advisory_note_strong;
@@ -81,9 +81,8 @@ pub const codeact_checkpoint =
 /// Empty-response continuation advisory (injected as user message).
 pub const empty_response_advisory =
     "[System] Your previous response was empty (whitespace only), which makes no progress. Continue now with EXACTLY ONE of:\n" ++
-    "  - one fenced `js` block containing executable JavaScript that calls a `mini.*` tool, or\n" ++
-    "  - a substantive Final Answer text for the user.\n" ++
-    "Do not use `Action:`, `tool_call:`, JSON, XML, or Markdown text as a tool call.";
+    "  - a well-formed tool call to execute the required action, or\n" ++
+    "  - a substantive Final Answer text for the user.";
 
 // ---------------------------------------------------------------------------
 // Action loop checkpoint (orbit/cycle variant) header

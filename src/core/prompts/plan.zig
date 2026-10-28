@@ -46,7 +46,7 @@ pub const progress_tools_header = "Tools executed in the previous act:\n";
 
 /// Directive to continue with the next plan step.
 pub const progress_next_directive =
-    "✅ Next step directive: continue the ReAct cycle — emit one fenced `js` block containing executable JavaScript that calls `mini.*`; do not describe the tool call in Markdown text. Do not end the turn with text only.";
+    "✅ Next step directive: execute the active plan step now by emitting a well-formed tool call. Do not end the turn with explanatory text only.";
 
 // ---------------------------------------------------------------------------
 // Plan drift correction & step enforcement (plan_monitor)
@@ -73,7 +73,7 @@ pub const plan_step_enforcement_head = "[Plan Enforcement]\n🛑 Root cause: you
 
 /// Directive closing the step enforcement message.
 pub const plan_step_enforcement_directive =
-    "\n✅ Required next action: execute the required tool NOW in one fenced `js` block containing executable JavaScript that calls `mini.*`. Do not return explanatory text or Markdown tool-call text without tool execution.\n";
+    "\n✅ Required next action: execute the required tool NOW via a well-formed tool call. Do not return explanatory text without executing the tool.\n";
 
 /// Formatted "Required tool" line appended into the enforcement status.
 /// Format args: {s} = tool hint.

@@ -59,25 +59,20 @@ This document complements the sections above, focusing on **analysis, root cause
 - **Memory & History**: `src/core/history.zig`, `src/core/memact/`.
 - **Tools & Registry**: `src/tooling/registry.zig` (15 built-in tools + MCP dispatcher), `src/tools/session_diagnostics.zig`, `src/core/skills.zig`.
 
-## 4. ReAct Mode & Structured Planning Guidelines
+## 4. Tool Execution & Structured Planning Guidelines
 
 1. **Dual Execution Modes**:
-   - **ReAct Mode (Reactive Execution — Default)**: For simple queries, exploratory searches, single-step commands, or quick inspections. Directly follow the ReAct loop:
-     - `Thought`: Concise reasoning about the situation, analysis of previous observation, and immediate intent.
-     - `Action`: Executable JavaScript (`mini.*`) inside a single ```js block.
-     - `Observation`: Real data returned by QuickJS (`[CodeAct Execution Output]`). Never fabricate observations.
-     - `Final Answer`: When done, output the final answer directly without code blocks.
-     - *Zero planning overhead*: Do not emit multi-step plans for simple, single-action tasks.
-   - **Proactive Planning Mode**: For complex or multi-step tasks (>= 2 steps, architectural refactors, multi-file edits). Formulate a structured JSON DAG plan or numbered checklist on turn 1, then execute each step sequentially via the ReAct cycle with progress tracking.
+   - **Reactive Execution (Default)**: For simple queries, exploratory searches, single-step commands, or quick inspections. Call appropriate tools directly (`bash`, `file_read`, `file_edit`, `codeact`, etc.) without multi-step planning overhead.
+   - **Proactive Planning Mode**: For complex or multi-step tasks (>= 2 steps, architectural refactors, multi-file edits). Formulate a structured plan or numbered checklist on turn 1, then execute each step sequentially with progress tracking.
 2. **Grounding in Active Code**:
-   - Always verify facts against the active codebase using `mini.read`, `mini.grep`, or `mini.glob`.
+   - Always verify facts against the active codebase using inspection tools (`file_read`, `grep`, `glob`, `bash`).
    - Never guess file contents, function signatures, types, or configuration keys.
-3. **Adaptive Cognitive Modulation (`mini.setThinking`)**:
-   - Use `mini.setThinking("low")` for routine exploration and status inspections.
-   - Use `mini.setThinking("high")` when analyzing root causes, debugging, or planning architecture.
+3. **Adaptive Cognitive Modulation**:
+   - Use lower thinking budgets for routine exploration and status inspections.
+   - Use higher thinking budgets when analyzing root causes, debugging, or planning architecture.
 4. **Surgical Implementation & Empirical Verification**:
-   - Make minimal, precise changes (`mini.patch`).
-   - Run relevant unit tests and build commands via `mini.sh(...)` after changes to empirically verify correctness.
+   - Make minimal, precise changes (`file_edit`, `file_write`).
+   - Run relevant unit tests and build commands via `bash` after changes to empirically verify correctness.
 
 # RULES
 

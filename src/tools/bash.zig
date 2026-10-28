@@ -100,6 +100,11 @@ pub fn executeTool(alloc: Allocator, io: std.Io, input_json: []const u8) ![]u8 {
         return std.fmt.allocPrint(alloc, "Error: missing 'command' parameter", .{});
     defer alloc.free(command);
 
+    // Empty command check
+    if (std.mem.trim(u8, command, " \r\n\t").len == 0) {
+        return std.fmt.allocPrint(alloc, "Error: 'command' parameter cannot be empty. Please provide a valid shell command.", .{});
+    }
+
     // Safety check
     for (&BLOCKED_PATTERNS) |pattern| {
         if (std.mem.indexOf(u8, command, pattern) != null) {
@@ -196,6 +201,14 @@ test "bash tool: command JSON escape unescaped before execution" {
     const res = try executeTool(alloc, main.getIo(), input);
     defer alloc.free(res);
     try std.testing.expectEqualStrings("hello world", std.mem.trim(u8, res, " \n\r\t\""));
+}
+
+test "bash tool: empty command returns parameter error" {
+    const alloc = std.testing.allocator;
+    const input = "{\"command\":\"   \"}";
+    const res = try executeTool(alloc, main.getIo(), input);
+    defer alloc.free(res);
+    try std.testing.expect(std.mem.indexOf(u8, res, "Error: 'command' parameter cannot be empty") != null);
 }
 
 fn testInterruptorThread() void {

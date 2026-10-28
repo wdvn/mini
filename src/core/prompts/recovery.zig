@@ -11,7 +11,7 @@
 /// Format args: {s} = error name.
 pub const codeact_system_error_fmt =
     "[CodeAct System Error]: {s} — the CodeAct VM failed to execute the script.\n" ++
-    "✅ Required next action: inspect the error, fix the script (syntax, unsupported API, or bad arguments), and run a corrected version. If the VM cannot run the task, switch to another `mini.*` tool.";
+    "✅ Required next action: inspect the error, fix the script (syntax, unsupported API, or bad arguments), and run a corrected version. If the VM cannot run the task, switch to standard tool calling.";
 
 /// CodeAct system intervention message when action loop persists after replanning.
 pub const codeact_system_intervention =
@@ -39,7 +39,7 @@ pub const codeact_cached_result_fmt =
 
 /// Format args: {s} = trimmed thinking tail.
 pub const thinking_tail_hint_fmt =
-    "[System] The previous response's reasoning was truncated at the max_tokens limit. You stopped here:\n\n{s}\n\nResume from that point with MINIMAL reasoning (keep thinking to a few sentences, or call mini.setThinking(\"low\")), then emit the next tool call. Do not re-derive completed analysis.";
+    "[System] The previous response's reasoning was truncated at the max_tokens limit. You stopped here:\n\n{s}\n\nResume from that point with MINIMAL reasoning (keep thinking to a few sentences), then emit the next tool call. Do not re-derive completed analysis.";
 
 pub const recovery_advisory_thinking_only =
     "The model response contained internal reasoning/thinking only, without any actionable output or tool invocation. Please provide the necessary tool calls or final response to proceed.";
@@ -54,7 +54,7 @@ pub const recovery_advisory_stream_aborted =
     "The model response stream was interrupted or aborted due to idle timeout. Please resume from where execution stopped.";
 
 pub const recovery_advisory_malformed_tool_call =
-    "Your previous tool call was malformed (invalid JSON arguments or an empty tool name) and could not be executed. Re-emit exactly ONE well-formed tool call (one ```js block with valid `mini.*` calls and JSON-object arguments). Do not include the malformed block.";
+    "Your previous tool call was malformed (invalid JSON arguments or an empty tool name) and could not be executed. Re-emit exactly ONE well-formed tool call with valid JSON-object arguments. Do not include the malformed block.";
 
 pub const recovery_advisory_truncated_tool_call =
     "Your previous tool call was truncated (the arguments JSON was cut off before it completed) and could not be executed. Re-emit the SAME tool call with COMPLETE, well-formed JSON-object arguments. Do not include the truncated block.";
@@ -62,7 +62,7 @@ pub const recovery_advisory_truncated_tool_call =
 /// Continuation prompt on max_tokens stop.
 /// Format args: {d} = continue attempt count.
 pub const max_tokens_continuation_fmt =
-    "[System] The previous response was truncated due to reaching the max_tokens limit (attempt {d}). Please continue EXACTLY from where it stopped — do not repeat already written content, do not re-introduce. If a ```js ... ``` block or tool call was in progress, complete the remainder.";
+    "[System] The previous response was truncated due to reaching the max_tokens limit (attempt {d}). Please continue EXACTLY from where it stopped — do not repeat already written content, do not re-introduce. If a tool call was in progress, complete the remainder.";
 
 /// Continuation prompt on idle stream timeout stop.
 pub const idle_stream_continuation =

@@ -127,6 +127,9 @@ pub fn parseDecisionsResponse(ctx: *StreamCtx, raw_json: []const u8, model: []co
     }
 
     const dec_obj = blk: {
+        if (parsed.value.object.get("answers")) |a| {
+            if (a == .object) break :blk a.object;
+        }
         if (parsed.value.object.get("decisions")) |d| {
             if (d == .object) break :blk d.object;
         }
@@ -141,7 +144,9 @@ pub fn parseDecisionsResponse(ctx: *StreamCtx, raw_json: []const u8, model: []co
         if (std.mem.eql(u8, entry.key_ptr.*, "model") or
             std.mem.eql(u8, entry.key_ptr.*, "id") or
             std.mem.eql(u8, entry.key_ptr.*, "object") or
-            std.mem.eql(u8, entry.key_ptr.*, "error")) continue;
+            std.mem.eql(u8, entry.key_ptr.*, "error") or
+            std.mem.eql(u8, entry.key_ptr.*, "usage") or
+            std.mem.eql(u8, entry.key_ptr.*, "provider")) continue;
 
         switch (entry.value_ptr.*) {
             .string => |s| {
@@ -155,6 +160,23 @@ pub fn parseDecisionsResponse(ctx: *StreamCtx, raw_json: []const u8, model: []co
             },
             .float => |f| {
                 try out.print("- {s}: {d:.2}\n", .{ entry.key_ptr.*, f });
+            },
+            .object => |obj| {
+                if (obj.get("choice")) |ch| {
+                    if (ch == .string) {
+                        try out.print("- {s}: {s}", .{ entry.key_ptr.*, ch.string });
+                        if (obj.get("confidence")) |conf| {
+                            if (conf == .float) {
+                                try out.print(" (confidence: {d:.2})", .{conf.float});
+                            }
+                        }
+                        try out.print("\n", .{});
+                    }
+                } else if (obj.get("noul")) |nl| {
+                    if (nl == .float) {
+                        try out.print("- {s}: {d:.2}\n", .{ entry.key_ptr.*, nl.float });
+                    }
+                }
             },
             else => {},
         }

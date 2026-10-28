@@ -979,7 +979,7 @@ fn handleStreamAbortedStop(
     return .continue_loop;
 }
 
-fn checkContextExceededHttp400(raw: []const u8) !void {
+fn checkContextExceededHttp(raw: []const u8) !void {
     const is_param_max_tokens = std.mem.indexOf(u8, raw, "\"param\":\"max_tokens\"") != null or
         std.mem.indexOf(u8, raw, "\"param\": \"max_tokens\"") != null or
         std.mem.indexOf(u8, raw, "`max_tokens` must be less than") != null;
@@ -989,6 +989,8 @@ fn checkContextExceededHttp400(raw: []const u8) !void {
             std.mem.indexOf(u8, raw, "maximum context length") != null or
             std.mem.indexOf(u8, raw, "context length") != null or
             std.mem.indexOf(u8, raw, "prompt is too long") != null or
+            std.mem.indexOf(u8, raw, "exceeding max_len") != null or
+            std.mem.indexOf(u8, raw, "exceeds max_len") != null or
             (std.mem.indexOf(u8, raw, "context_window") != null and std.mem.indexOf(u8, raw, "exceeded") != null))
         {
             return error.LLMContextWindowExceeded;
@@ -1041,11 +1043,13 @@ fn handleUnknownStopReason(
     if (response.http_code == 429) return error.LLMRateLimitExceeded;
     if (response.http_code >= 500 and response.http_code < 600) return error.LLMProviderUnavailable;
 
-    if (response.http_code == 400) {
+    if (response.http_code == 400 or response.http_code == 422) {
         if (response.raw_debug_info) |raw| {
-            try checkContextExceededHttp400(raw);
-            if (checkRoleCompatibilityHttp400(loop, raw)) |step_res| {
-                return step_res;
+            try checkContextExceededHttp(raw);
+            if (response.http_code == 400) {
+                if (checkRoleCompatibilityHttp400(loop, raw)) |step_res| {
+                    return step_res;
+                }
             }
         }
     }
@@ -1260,10 +1264,12 @@ pub fn executeStep(
         if (response.http_code == 401 or response.http_code == 403) return error.LLMAuthenticationError;
         if (response.http_code == 429) return error.LLMRateLimitExceeded;
         if (response.http_code >= 500 and response.http_code < 600) return error.LLMProviderUnavailable;
-        if (response.http_code == 400) {
+        if (response.http_code == 400 or response.http_code == 422) {
             if (response.raw_debug_info) |raw| {
-                try checkContextExceededHttp400(raw);
-                if (checkRoleCompatibilityHttp400(self, raw)) |res| return res;
+                try checkContextExceededHttp(raw);
+                if (response.http_code == 400) {
+                    if (checkRoleCompatibilityHttp400(self, raw)) |res| return res;
+                }
             }
         }
     }

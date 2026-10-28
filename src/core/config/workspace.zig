@@ -213,8 +213,16 @@ pub fn injectWorkspaceContext(alloc: Allocator, env_map: *const std.process.Envi
 }
 
 pub fn appendAgentRuleFile(alloc: Allocator, io: std.Io, accum: *std.ArrayList(u8), path: []const u8, label: []const u8) bool {
+    // PSEUDOCODE:
+    // 1. Read agent rule file into memory
+    // 2. Check if content already exists in accum to prevent duplicate loading (.agent/AGENTS.md vs ~/.mini/AGENTS.md)
+    // 3. Append text to accum with trailing newline
     const text = readAgentFile(alloc, io, path) orelse return false;
     defer alloc.free(text);
+    if (accum.items.len > 0 and std.mem.indexOf(u8, accum.items, text) != null) {
+        if (!utils.isSubagent()) main.stderrPrint("[config] Skipped duplicate {s} ({d} bytes)\n", .{ label, text.len });
+        return true;
+    }
     accum.appendSlice(alloc, text) catch return false;
     accum.appendSlice(alloc, "\n\n") catch return false;
     if (!utils.isSubagent()) main.stderrPrint("[config] Loaded {s} ({d} bytes)\n", .{ label, text.len });

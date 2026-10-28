@@ -198,10 +198,14 @@ pub fn processLine(ctx: *StreamCtx, line: []const u8) !void {
             if (std.mem.eql(u8, item_type, "function_call") or std.mem.eql(u8, item_type, "tool_call")) {
                 const call_id = (try json.findStringOwned(ctx.alloc, item_obj, "call_id")) orelse (try json.findStringOwned(ctx.alloc, item_obj, "id"));
                 defer if (call_id) |cid| ctx.alloc.free(cid);
+                const item_id = try json.findStringOwned(ctx.alloc, item_obj, "id");
+                defer if (item_id) |iid| ctx.alloc.free(iid);
                 const name = try json.findStringOwned(ctx.alloc, item_obj, "name");
                 defer if (name) |n| ctx.alloc.free(n);
+                const args = try json.findStringOwned(ctx.alloc, item_obj, "arguments");
+                defer if (args) |a| ctx.alloc.free(a);
                 const index = json.findInt(data, "output_index", u32);
-                try ctx.mergeToolCallDelta(index, call_id, name, null);
+                try ctx.mergeToolCallDeltaExtended(index, call_id, item_id, name, args);
             }
         }
         return;
@@ -211,11 +215,44 @@ pub fn processLine(ctx: *StreamCtx, line: []const u8) !void {
         const index = json.findInt(data, "output_index", u32) orelse json.findInt(data, "index", u32);
         const call_id = (try json.findStringOwned(ctx.alloc, data, "call_id")) orelse (try json.findStringOwned(ctx.alloc, data, "id"));
         defer if (call_id) |cid| ctx.alloc.free(cid);
+        const item_id = try json.findStringOwned(ctx.alloc, data, "item_id");
+        defer if (item_id) |iid| ctx.alloc.free(iid);
         const name = try json.findStringOwned(ctx.alloc, data, "name");
         defer if (name) |n| ctx.alloc.free(n);
         const args = (try json.findStringOwned(ctx.alloc, data, "delta")) orelse (try json.findStringOwned(ctx.alloc, data, "arguments"));
         defer if (args) |a| ctx.alloc.free(a);
-        try ctx.mergeToolCallDelta(index, call_id, name, args);
+        try ctx.mergeToolCallDeltaExtended(index, call_id, item_id, name, args);
+        return;
+    }
+
+    if (std.mem.eql(u8, ev, "response.function_call_arguments.done")) {
+        const index = json.findInt(data, "output_index", u32) orelse json.findInt(data, "index", u32);
+        const item_id = try json.findStringOwned(ctx.alloc, data, "item_id");
+        defer if (item_id) |iid| ctx.alloc.free(iid);
+        const name = try json.findStringOwned(ctx.alloc, data, "name");
+        defer if (name) |n| ctx.alloc.free(n);
+        const args = try json.findStringOwned(ctx.alloc, data, "arguments");
+        defer if (args) |a| ctx.alloc.free(a);
+        try ctx.setToolCallComplete(index, null, item_id, name, args);
+        return;
+    }
+
+    if (std.mem.eql(u8, ev, "response.output_item.done")) {
+        if (json.findObject(data, "item")) |item_obj| {
+            const item_type = json.findString(item_obj, "type") orelse "";
+            if (std.mem.eql(u8, item_type, "function_call") or std.mem.eql(u8, item_type, "tool_call")) {
+                const call_id = (try json.findStringOwned(ctx.alloc, item_obj, "call_id")) orelse (try json.findStringOwned(ctx.alloc, item_obj, "id"));
+                defer if (call_id) |cid| ctx.alloc.free(cid);
+                const item_id = try json.findStringOwned(ctx.alloc, item_obj, "id");
+                defer if (item_id) |iid| ctx.alloc.free(iid);
+                const name = try json.findStringOwned(ctx.alloc, item_obj, "name");
+                defer if (name) |n| ctx.alloc.free(n);
+                const args = try json.findStringOwned(ctx.alloc, item_obj, "arguments");
+                defer if (args) |a| ctx.alloc.free(a);
+                const index = json.findInt(data, "output_index", u32);
+                try ctx.setToolCallComplete(index, call_id, item_id, name, args);
+            }
+        }
         return;
     }
 }

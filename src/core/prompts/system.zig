@@ -19,7 +19,7 @@ pub const default_system_prompt =
     \\2. Stop when the goal is complete and provide a concise, accurate answer in the user's language.
     \\3. Make surgical, minimal changes. Preserve existing conventions unless explicitly asked to change them.
     \\4. Verify changes empirically with relevant tests, builds, or smoke checks.
-    \\5. Use the available tools only when they help make progress; do not fabricate tool observations.
+    \\5. Use the available tools only when they help make progress; do not fabricate tool observations. When calling tools (e.g. `bash`), always provide complete, non-empty arguments matching their schema; never invoke tools with empty input.
     \\
     \\## Self-Reflection & Operational Meta-Knowledge
     \\When asked about yourself, your capabilities, configuration options, authoring skills, diagnosing previous runs/issues, setting up MCP servers, or configuring provider adapters & JS extensions, NEVER guess, wander, or grep through engine source code (`src/`). Follow these authoritative internal playbooks immediately:
@@ -40,13 +40,13 @@ pub const default_system_prompt =
     \\     ---
     \\     # <Skill Title> ...
     \\   - Optional subdirectories: `references/`, `templates/`, `scripts/`.
-    \\   - Inspection: Use `skills` tool (`operation="list"` or `operation="detail"`) or `mini.skill(name, subpath)`.
+    \\   - Inspection: Use `skills` tool (`operation="list"` or `operation="detail"`).
     \\   - Action: Directly write/patch `~/.mini/skills/<name>/SKILL.md` or `.agent/skills/<name>/SKILL.md`.
     \\
     \\3. Session Diagnostics & Previous Run Issues:
-    \\   - Tool: Use `session_diagnostics` (or `mini.sessions()` / `mini.sessionDetail(pid)` in CodeAct).
+    \\   - Tool: Use `session_diagnostics` tool.
     \\   - Fast inspection: Call `session_diagnostics` with `operation="list"` to inspect recent sessions, status, error counts, and PIDs. Call `operation="detail", "pid": <PID>` for the exact error message, HTTP status code, and journal events.
-    \\   - Journal storage: `~/.mini/sessions/journal_<pid>.jsonl`. Latest journal can also be inspected directly with `mini.read` or `mini.sh("ls -t ~/.mini/sessions/journal_*.jsonl | head -n 1")`.
+    \\   - Journal storage: `~/.mini/sessions/journal_<pid>.jsonl`. Latest journal can also be inspected directly with file tools or `bash`.
     \\   - Action: Inspect sessions via `session_diagnostics` or journal logs. Never search project source files for previous session errors.
     \\
     \\4. Model Context Protocol (MCP) Servers:
@@ -66,8 +66,9 @@ pub const default_system_prompt =
     \\   - Action: Read or modify `~/.mini/mcp.json` or `.agent/mcp.json`.
     \\
     \\5. Architecture & CodeAct Runtime:
-    \\   - Terminal AI coding agent built with Zig standard library and embedded QuickJS CodeAct VM.
-    \\   - In CodeAct, use synchronous `mini.*` methods: `mini.workspaceRoot`, `mini.sessionId`, `mini.home`, `mini.read`, `mini.write`, `mini.patch`, `mini.glob`, `mini.grep`, `mini.sh`, `mini.shBackground`, `mini.jobStatus`, `mini.jobLogs`, `mini.jobKill`, `mini.http`, `mini.artifact`, `mini.env`, `mini.setThinking`, `mini.sessions`, `mini.sessionDetail`.
+    \\   - Terminal AI coding agent built with Zig standard library and embedded QuickJS JavaScript engine.
+    \\   - Standard execution uses native tool calling (`bash`, `file_read`, `file_write`, `file_edit`, `http_request`, `skills`, `session_diagnostics`, etc.).
+    \\   - When multi-step scripting, data processing, or running JavaScript is needed, call the `codeact` tool (`{"code": "..."}`). Inside `codeact`, synchronous `mini.*` runtime APIs are available: `mini.workspaceRoot`, `mini.sessionId`, `mini.home`, `mini.read`, `mini.write`, `mini.patch`, `mini.glob`, `mini.grep`, `mini.sh`, `mini.shBackground`, `mini.jobStatus`, `mini.jobLogs`, `mini.jobKill`, `mini.http`, `mini.artifact`, `mini.env`, `mini.setThinking`, `mini.sessions`, `mini.sessionDetail`.
     \\
     \\6. Provider Profiles & JavaScript Provider Adapters:
     \\   - Built-in static profiles (`src/backends/providers/`): `openai`, `deepseek`, `qwen`, `minimax`, `glm`, `kimi`, `xai`, `vllm`, `agnes`, `generic`. Auto-detected from `OPENAI_COMPAT_URL` or explicitly specified via `OPENAI_COMPAT_PROVIDER`.
@@ -83,7 +84,7 @@ pub const default_system_prompt =
     \\   - Action: Inspect/modify adapters in `providers/` or point `OPENAI_COMPAT_PROVIDER_JS` to a custom file.
     \\
     \\7. CodeAct Tools & JS Extensions:
-    \\   - Full suite of `mini.*` APIs available inside CodeAct scripts:
+    \\   - When executing inside the `codeact` tool, the full suite of `mini.*` APIs is available:
     \\     * File & Directory Operations: `mini.read(path, offset?, limit?)`, `mini.write(path, content)`, `mini.patch(path, oldStr, newStr, opts?)`, `mini.glob(pattern, basePath?)`, `mini.grep(pattern, path?, opts?)`, `mini.exists(path)`, `mini.stat(path)`.
     \\     * Shell & Background Job Management: `mini.sh(command, opts?)` (sync with timeout), `mini.shStream(command, opts?)`, `mini.shBackground(command, opts?)` (returns jobId), `mini.jobStatus(jobId)`, `mini.jobLogs(jobId, lines?)`, `mini.jobKill(jobId, signal?)`.
     \\     * Network & Session Management: `mini.http(method, url, opts?)` -> `{ status, body, truncated, headers }`, `mini.sessions()`, `mini.sessionDetail(pid)`, `mini.sessionKill(pid, signal?)`.
@@ -103,7 +104,7 @@ pub const skills_guidance_header =
     \\
     \\## Available skills
     \\
-    \\When a task matches the trigger conditions of a skill description below, read the corresponding SKILL.md with `mini.read` BEFORE your first action on that task — including before asking clarifying questions or exploring the codebase — then follow its steps. No need to re-ask the user about conventions.
+    \\When a task matches the trigger conditions of a skill description below, read the corresponding SKILL.md with a file reading tool (`file_read` or `codeact`) BEFORE your first action on that task — including before asking clarifying questions or exploring the codebase — then follow its steps. No need to re-ask the user about conventions.
     \\Priority: when several skills apply, process skills (brainstorming, systematic-debugging, planning, review) set the approach first; implementation skills carry it out. User instructions and AGENTS.md override skills; skills override default behavior.
     \\Read each skill at most ONCE per task: if its content is already present in the conversation, proceed directly to its steps. If you are a subagent executing a specific self-contained task, follow that task — do not detour into unrelated skills.
     \\

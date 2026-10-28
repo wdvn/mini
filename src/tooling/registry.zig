@@ -242,9 +242,9 @@ pub const definitions = [_]proto.ToolDefinition{
     },
     .{
         .name = "bash",
-        .description = "Execute shell commands via /bin/sh. Returns stdout and stderr. CWD is the project root. Dangerous commands (rm -rf /, dd, shutdown...) are blocked.",
+        .description = "Execute shell commands via /bin/sh. Returns stdout and stderr. CWD is the project root. Dangerous commands (rm -rf /, dd, shutdown...) are blocked. You MUST provide a non-empty, actionable shell command in the 'command' argument (e.g. {\"command\": \"ls -la\"}). Never invoke with empty arguments or an empty command string.",
         .input_schema_json =
-        \\{"type":"object","properties":{"command":{"type":"string","description":"Shell command to execute"}},"required":["command"]}
+        \\{"type":"object","properties":{"command":{"type":"string","description":"The exact shell command to execute. Must be a non-empty string. Never pass an empty or blank string.","minLength":1}},"required":["command"]}
         ,
     },
     // NOTE: file_read removed from exposed tool list — force the model to use

@@ -81,7 +81,7 @@ pub const Config = struct {
     deferred_tool_loading: bool = true,
 
     // Reasoning & Thinking
-    /// Reasoning effort for OpenAI-compatible models: "minimal" | "low" | "medium" | "high" | "none" | null.
+    /// Reasoning effort for OpenAI-compatible models: "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "none" | null.
     reasoning_effort: ?[]const u8 = null,
     /// Soft off-switch, set to true to force omitting reasoning params.
     reasoning_effort_disabled: bool = false,

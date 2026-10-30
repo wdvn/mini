@@ -217,6 +217,7 @@ pub fn resolveReasoningAndMediaSettings(env_map: *const std.process.Environ.Map,
         if (env_map.get("MINI_REASONING_EFFORT")) |s| {
             if (std.mem.eql(u8, s, "minimal") or std.mem.eql(u8, s, "low") or
                 std.mem.eql(u8, s, "medium") or std.mem.eql(u8, s, "high") or
+                std.mem.eql(u8, s, "xhigh") or std.mem.eql(u8, s, "max") or
                 std.mem.eql(u8, s, "none")) break :blk s;
         }
         break :blk null;

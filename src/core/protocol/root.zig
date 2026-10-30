@@ -33,6 +33,7 @@ pub const ResponseValidity = response.ResponseValidity;
 pub const ResponseDiagnostics = response.ResponseDiagnostics;
 pub const ModelResponse = response.ModelResponse;
 pub const Response = response.Response;
+pub const stripThinkingTags = response.stripThinkingTags;
 
 // Decision
 pub const StepOutcome = decision.StepOutcome;

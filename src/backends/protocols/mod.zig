@@ -130,6 +130,17 @@ pub const StreamCtx = struct {
         }
     }
 
+    pub fn feedText(self: *StreamCtx, text: []const u8) !void {
+        // PSEUDOCODE:
+        // 1. If thinking tag filtering is active, feed chunk into filter.
+        // 2. Otherwise emit directly as normalized content.
+        if (self.filter.tags != .none) {
+            try self.filter.feed(text, self);
+        } else {
+            try self.emitNormalized(text, false);
+        }
+    }
+
     pub fn mergeToolCallDelta(self: *StreamCtx, index: ?u32, id: ?[]const u8, name: ?[]const u8, args: ?[]const u8) !void {
         try self.mergeToolCallDeltaExtended(index, id, null, name, args);
     }

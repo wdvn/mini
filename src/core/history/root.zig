@@ -171,6 +171,113 @@ test "ensureOpenAICompatible safely converts orphan tool_use to text" {
     try std.testing.expect(h.ensureOpenAICompatible() == false);
 }
 
+test "addAssistantResponse drops thinking blocks when drop_thinking is true" {
+    const alloc = std.testing.allocator;
+    var h = History.init(alloc);
+    defer h.deinit();
+
+    try std.testing.expect(h.drop_thinking == true);
+
+    var resp = proto.Response.init(alloc);
+    defer resp.deinit();
+
+    const think_slice = try alloc.dupe(u8, "internal reasoning trace");
+    try resp.content.append(alloc, .{ .thinking = .{ .thinking = think_slice, .signature = "" } });
+
+    const text_slice = try alloc.dupe(u8, "Public response text");
+    try resp.content.append(alloc, .{ .text = text_slice });
+
+    const added = try h.addAssistantResponse(&resp);
+    try std.testing.expect(added);
+    try std.testing.expectEqual(@as(usize, 1), h.msgs.items.len);
+
+    const msg = h.msgs.items[0];
+    try std.testing.expect(msg.role == .assistant);
+    // Only 1 content block should remain (text only, thinking was dropped)
+    try std.testing.expectEqual(@as(usize, 1), msg.content.len);
+    try std.testing.expect(msg.content[0] == .text);
+    try std.testing.expectEqualStrings("Public response text", msg.content[0].text);
+}
+
+test "addAssistantResponse strips inline thinking tags from text when drop_thinking is true" {
+    const alloc = std.testing.allocator;
+    var h = History.init(alloc);
+    defer h.deinit();
+
+    var resp = proto.Response.init(alloc);
+    defer resp.deinit();
+
+    const text_slice = try alloc.dupe(u8, "<think>embedded thought</think>Here is the clean text");
+    try resp.content.append(alloc, .{ .text = text_slice });
+
+    const added = try h.addAssistantResponse(&resp);
+    try std.testing.expect(added);
+    try std.testing.expectEqual(@as(usize, 1), h.msgs.items.len);
+
+    const msg = h.msgs.items[0];
+    try std.testing.expectEqual(@as(usize, 1), msg.content.len);
+    try std.testing.expect(msg.content[0] == .text);
+    try std.testing.expectEqualStrings("Here is the clean text", msg.content[0].text);
+}
+
+test "addAssistantResponse preserves thinking blocks when drop_thinking is false" {
+    const alloc = std.testing.allocator;
+    var h = History.init(alloc);
+    defer h.deinit();
+    h.drop_thinking = false;
+
+    var resp = proto.Response.init(alloc);
+    defer resp.deinit();
+
+    const think_slice = try alloc.dupe(u8, "preserved reasoning");
+    try resp.content.append(alloc, .{ .thinking = .{ .thinking = think_slice, .signature = "" } });
+
+    const text_slice = try alloc.dupe(u8, "Public answer");
+    try resp.content.append(alloc, .{ .text = text_slice });
+
+    const added = try h.addAssistantResponse(&resp);
+    try std.testing.expect(added);
+    try std.testing.expectEqual(@as(usize, 1), h.msgs.items.len);
+
+    const msg = h.msgs.items[0];
+    // Both thinking and text are preserved
+    try std.testing.expectEqual(@as(usize, 2), msg.content.len);
+    try std.testing.expect(msg.content[0] == .thinking);
+    try std.testing.expectEqualStrings("preserved reasoning", msg.content[0].thinking.thinking);
+    try std.testing.expect(msg.content[1] == .text);
+    try std.testing.expectEqualStrings("Public answer", msg.content[1].text);
+}
+
+test "addAssistantResponse retains tool_use and drops thinking" {
+    const alloc = std.testing.allocator;
+    var h = History.init(alloc);
+    defer h.deinit();
+
+    var resp = proto.Response.init(alloc);
+    defer resp.deinit();
+
+    const think_slice = try alloc.dupe(u8, "thinking before tool");
+    try resp.content.append(alloc, .{ .thinking = .{ .thinking = think_slice, .signature = "" } });
+
+    const id_slice = try alloc.dupe(u8, "call_123");
+    const name_slice = try alloc.dupe(u8, "bash");
+    const json_slice = try alloc.dupe(u8, "{\"cmd\":\"pwd\"}");
+    try resp.content.append(alloc, .{ .tool_use = .{
+        .id = id_slice,
+        .name = name_slice,
+        .input_json = json_slice,
+    } });
+
+    const added = try h.addAssistantResponse(&resp);
+    try std.testing.expect(added);
+    try std.testing.expectEqual(@as(usize, 1), h.msgs.items.len);
+
+    const msg = h.msgs.items[0];
+    try std.testing.expectEqual(@as(usize, 1), msg.content.len);
+    try std.testing.expect(msg.content[0] == .tool_use);
+    try std.testing.expectEqualStrings("bash", msg.content[0].tool_use.name);
+}
+
 test {
     _ = types;
     _ = backup;

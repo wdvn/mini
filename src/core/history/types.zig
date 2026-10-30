@@ -20,6 +20,8 @@ pub const History = struct {
     max_messages: usize,
     /// Act ID at last compaction (to block rollbacks beyond this checkpoint).
     last_compaction_act_id: usize,
+    /// Whether to drop thinking/reasoning blocks and tags from history. Default: true.
+    drop_thinking: bool = true,
 
     /// Initializes an empty History.
     pub fn init(alloc: Allocator) History {
@@ -28,6 +30,7 @@ pub const History = struct {
             .msgs = .empty,
             .max_messages = DEFAULT_MAX_MESSAGES,
             .last_compaction_act_id = 0,
+            .drop_thinking = true,
         };
     }
 

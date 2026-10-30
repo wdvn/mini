@@ -122,6 +122,7 @@ pub const StreamEvent = union(enum) {
 
 pub const open_think_tags = [_][]const u8{
     "<think>",
+    "<thought>",
     "<思考>",
     "<推理>",
     "<反思>",
@@ -130,6 +131,7 @@ pub const open_think_tags = [_][]const u8{
 
 pub const close_think_tags = [_][]const u8{
     "</think>",
+    "</thought>",
     "</思考>",
     "</推理>",
     "</反思>",
@@ -164,7 +166,7 @@ const ActiveThinkTags = struct {
 fn activeThinkTags(set: provider.ThinkingTagSet) ?ActiveThinkTags {
     return switch (set) {
         .english_and_chinese => .{ .open = &open_think_tags, .close = &close_think_tags },
-        .english_only => .{ .open = open_think_tags[0..1], .close = close_think_tags[0..1] },
+        .english_only => .{ .open = open_think_tags[0..2], .close = close_think_tags[0..2] },
         .none => null,
     };
 }

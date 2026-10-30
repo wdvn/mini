@@ -542,11 +542,14 @@ fn initWatchdog(alloc: Allocator, io: std.Io, coordinator: *act_queue.ActCoordin
         const watchdog = initWatchdog(alloc, io, coordinator, config);
         const cas_ptr: *cas_mod.CAS = &cas;
 
+        var history = history_mod.History.init(alloc);
+        history.drop_thinking = config.drop_thinking_in_history;
+
         return .{
             .alloc = alloc,
             .io = io,
             .backend = backend,
-            .history = history_mod.History.init(alloc),
+            .history = history,
             .config = config,
             .engine = engine,
             .js_retry_count = 0,

@@ -223,7 +223,176 @@ pub const Response = struct {
     }
 };
 
+fn matchThinkingTag(slice: []const u8, is_close: bool) ?usize {
+    // PSEUDOCODE:
+    // 1. Check for "<" or "</" prefix.
+    // 2. Match tag name against known thinking tags (think, thought, 思考, 推理, 反思, 推敲).
+    // 3. Skip optional whitespace and verify closing '>'.
+    // 4. Return total length of matched tag.
+    const prefix = if (is_close) "</" else "<";
+    if (!std.mem.startsWith(u8, slice, prefix)) return null;
+    const after_prefix = slice[prefix.len..];
+
+    const tag_names = [_][]const u8{
+        "think",
+        "thought",
+        "思考",
+        "推理",
+        "反思",
+        "推敲",
+    };
+
+    for (tag_names) |name| {
+        if (after_prefix.len < name.len) continue;
+        const matches = if (std.mem.eql(u8, name, "think") or std.mem.eql(u8, name, "thought"))
+            std.ascii.eqlIgnoreCase(after_prefix[0..name.len], name)
+        else
+            std.mem.startsWith(u8, after_prefix, name);
+
+        if (matches) {
+            var idx = name.len;
+            while (idx < after_prefix.len and (after_prefix[idx] == ' ' or after_prefix[idx] == '\t' or after_prefix[idx] == '\r' or after_prefix[idx] == '\n')) : (idx += 1) {}
+            if (idx < after_prefix.len and after_prefix[idx] == '>') {
+                return prefix.len + idx + 1;
+            }
+        }
+    }
+    return null;
+}
+
+/// Strips all thinking/reasoning XML tags (<think>...</think>, <thought>...</thought>,
+/// and Chinese thinking tags) and their internal contents from text.
+/// Preserves tags if they appear inside triple-backtick markdown code fences.
+pub fn stripThinkingTags(allocator: Allocator, text: []const u8) ![]u8 {
+    // PSEUDOCODE:
+    // 1. Fast path: if no '<' exists in text, dupe directly.
+    // 2. Iterate text keeping track of code fences (```) and in_thinking state.
+    // 3. Skip characters inside thinking tags and the tags themselves.
+    // 4. Return the filtered string, trimming leading blank lines if a leading thinking block was removed.
+    if (std.mem.indexOfScalar(u8, text, '<') == null) {
+        return allocator.dupe(u8, text);
+    }
+
+    var result: std.ArrayListUnmanaged(u8) = .empty;
+    defer result.deinit(allocator);
+
+    var i: usize = 0;
+    var fenced = false;
+    var in_thinking = false;
+    var stripped_any = false;
+
+    while (i < text.len) {
+        // Track markdown code blocks
+        if (i + 3 <= text.len and std.mem.eql(u8, text[i .. i + 3], "```")) {
+            fenced = !fenced;
+            if (!in_thinking) {
+                try result.appendSlice(allocator, "```");
+            }
+            i += 3;
+            continue;
+        }
+
+        if (!fenced) {
+            if (!in_thinking) {
+                if (matchThinkingTag(text[i..], false)) |tag_len| {
+                    in_thinking = true;
+                    stripped_any = true;
+                    i += tag_len;
+                    continue;
+                }
+            } else {
+                if (matchThinkingTag(text[i..], true)) |tag_len| {
+                    in_thinking = false;
+                    i += tag_len;
+                    continue;
+                }
+            }
+        }
+
+        if (!in_thinking) {
+            try result.append(allocator, text[i]);
+        }
+        i += 1;
+    }
+
+    if (!stripped_any) {
+        return result.toOwnedSlice(allocator);
+    }
+
+    // Clean up residual leading empty lines if thinking tags were stripped
+    var slice = result.items;
+    while (slice.len > 0 and (slice[0] == '\r' or slice[0] == '\n')) {
+        slice = slice[1..];
+    }
+    if (std.mem.trim(u8, slice, " \t\r\n").len == 0) {
+        return allocator.dupe(u8, "");
+    }
+
+    return allocator.dupe(u8, slice);
+}
+
 test "provider response diagnostics are bounded" {
     const raw = "secret-bearing-response" ** 1000;
     try std.testing.expectEqual(MAX_RESPONSE_SNIPPET_LEN, boundedResponseSnippet(raw).len);
 }
+
+test "stripThinkingTags removes think and thought blocks" {
+    const alloc = std.testing.allocator;
+
+    // Normal text untouched
+    {
+        const out = try stripThinkingTags(alloc, "Hello world");
+        defer alloc.free(out);
+        try std.testing.expectEqualStrings("Hello world", out);
+    }
+
+    // <think> stripped
+    {
+        const out = try stripThinkingTags(alloc, "<think>internal reasoning</think>Hello world");
+        defer alloc.free(out);
+        try std.testing.expectEqualStrings("Hello world", out);
+    }
+
+    // <thought> stripped
+    {
+        const out = try stripThinkingTags(alloc, "<thought>detailed plan</thought>The answer is 42");
+        defer alloc.free(out);
+        try std.testing.expectEqualStrings("The answer is 42", out);
+    }
+
+    // Chinese thinking tags stripped
+    {
+        const out = try stripThinkingTags(alloc, "<思考>深入分析</思考>你好世界");
+        defer alloc.free(out);
+        try std.testing.expectEqualStrings("你好世界", out);
+    }
+
+    // Unclosed thinking tag stripped to end
+    {
+        const out = try stripThinkingTags(alloc, "Prefix <think>interrupted thinking...");
+        defer alloc.free(out);
+        try std.testing.expectEqualStrings("Prefix ", out);
+    }
+
+    // Preserved inside code fences
+    {
+        const fenced =
+            \\Here is an example:
+            \\```xml
+            \\<think>keep this</think>
+            \\```
+            \\Done.
+        ;
+        const out = try stripThinkingTags(alloc, fenced);
+        defer alloc.free(out);
+        try std.testing.expectEqualStrings(fenced, out);
+    }
+
+    // Thinking only yields empty string
+    {
+        const out = try stripThinkingTags(alloc, "<think>only thoughts</think>");
+        defer alloc.free(out);
+        try std.testing.expectEqualStrings("", out);
+    }
+}
+

@@ -10,8 +10,8 @@ pub const Filter = struct {
     fenced: bool = false,
     ticks: usize = 0,
 
-    const opens = [_][]const u8{ "<think>", "<思考>", "<推理>", "<反思>", "<推敲>" };
-    const closes = [_][]const u8{ "</think>", "</思考>", "</推理>", "</反思>", "</推敲>" };
+    const opens = [_][]const u8{ "<think>", "<thought>", "<思考>", "<推理>", "<反思>", "<推敲>" };
+    const closes = [_][]const u8{ "</think>", "</thought>", "</思考>", "</推理>", "</反思>", "</推敲>" };
 
     pub fn feed(self: *Filter, bytes: []const u8, ctx: anytype) !void {
         if (self.tags == .none) return ctx.emitNormalized(bytes, false);
@@ -28,7 +28,7 @@ pub const Filter = struct {
                 i += 1;
 
                 const candidates = if (self.thinking) &closes else &opens;
-                const count: usize = if (self.tags == .english_only) 1 else opens.len;
+                const count: usize = if (self.tags == .english_only) 2 else opens.len;
                 var prefix = false;
                 var matched = false;
 
@@ -175,3 +175,16 @@ test "split across chunks" {
     try std.testing.expectEqualStrings("Báo cáo kết quả", ctx.output.items);
     try std.testing.expectEqualStrings("suy nghĩ", ctx.thinking_output.items);
 }
+
+test "thought tags separation" {
+    var f = Filter{ .tags = .english_only };
+    var ctx = MockCtx{};
+    defer ctx.deinit();
+
+    try f.feed("Starting <thought>detailed reasoning</thought> Finished", &ctx);
+    try f.finish(&ctx);
+
+    try std.testing.expectEqualStrings("Starting  Finished", ctx.output.items);
+    try std.testing.expectEqualStrings("detailed reasoning", ctx.thinking_output.items);
+}
+

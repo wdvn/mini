@@ -187,7 +187,7 @@ pub fn processLine(ctx: *StreamCtx, line: []const u8) !void {
                     if (text.len > 0) {
                         const unescaped = json.unescape(ctx.alloc, text) catch text;
                         defer if (unescaped.ptr != text.ptr) ctx.alloc.free(unescaped);
-                        try ctx.emitNormalized(unescaped, false);
+                        try ctx.feedText(unescaped);
                     }
                 }
             } else if (std.mem.eql(u8, delta_type, "thinking_delta") or std.mem.eql(u8, delta_type, "thinking")) {

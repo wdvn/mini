@@ -191,6 +191,7 @@ pub const ReasoningAndMediaSettings = struct {
     thinking_budget_tokens: ?u32,
     max_tokens_continue_cap: usize,
     dynamic_thinking_enabled: bool,
+    drop_thinking_in_history: bool,
     image_input_enabled: bool,
     image_input_max_per_turn: u8,
     image_input_max_bytes: usize,
@@ -255,6 +256,7 @@ pub fn resolveReasoningAndMediaSettings(env_map: *const std.process.Environ.Map,
         .thinking_budget_tokens = thinking_budget,
         .max_tokens_continue_cap = if (env_map.get("MINI_MAX_TOKENS_CONTINUE_CAP")) |s| std.fmt.parseInt(usize, s, 10) catch 3 else 3,
         .dynamic_thinking_enabled = if (env_map.get("MINI_DYNAMIC_THINKING")) |v| !std.mem.eql(u8, v, "0") and !std.mem.eql(u8, v, "false") else true,
+        .drop_thinking_in_history = if (env_map.get("MINI_DROP_THINKING_IN_HISTORY")) |v| !std.mem.eql(u8, v, "0") and !std.mem.eql(u8, v, "false") else true,
         .image_input_enabled = if (env_map.get("MINI_IMAGE_INPUT_ENABLED")) |v| !std.mem.eql(u8, v, "0") and !std.mem.eql(u8, v, "false") else true,
         .image_input_max_per_turn = if (env_map.get("MINI_IMAGE_INPUT_MAX_PER_TURN")) |s| std.fmt.parseInt(u8, s, 10) catch 5 else 5,
         .image_input_max_bytes = if (env_map.get("MINI_IMAGE_INPUT_MAX_BYTES")) |s| std.fmt.parseInt(usize, s, 10) catch 10 * 1024 * 1024 else 10 * 1024 * 1024,
@@ -426,6 +428,7 @@ pub fn applyReasoningMediaPlanningToConfig(
     cfg.thinking_temperature = 1.0;
     cfg.max_tokens_continue_cap = r.max_tokens_continue_cap;
     cfg.dynamic_thinking_enabled = r.dynamic_thinking_enabled;
+    cfg.drop_thinking_in_history = r.drop_thinking_in_history;
     cfg.image_input_enabled = r.image_input_enabled;
     cfg.image_input_max_per_turn = r.image_input_max_per_turn;
     cfg.image_input_max_bytes = r.image_input_max_bytes;

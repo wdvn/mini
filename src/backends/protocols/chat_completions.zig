@@ -299,7 +299,7 @@ pub fn processLine(ctx: *StreamCtx, line: []const u8) !void {
                     if (r.len > 0) try ctx.emitNormalized(r, true);
                 }
                 if (delta.content) |content| {
-                    if (content.len > 0) try ctx.emitNormalized(content, false);
+                    if (content.len > 0) try ctx.feedText(content);
                 }
                 if (delta.tool_calls) |tool_calls| {
                     for (tool_calls) |tc_obj| {

@@ -36,7 +36,15 @@ pub fn addUserWithImages(self: *History, text: []const u8, images: []const proto
 
 /// Appends assistant message (text response).
 pub fn addAssistantText(self: *History, text: []const u8) !void {
-    const text_copy = try self.alloc.dupe(u8, text);
+    // PSEUDOCODE:
+    // 1. If self.drop_thinking is true, strip thinking tags from text.
+    // 2. Otherwise dupe text directly into History.
+    // 3. Allocate a ContentBlock and append assistant message.
+    const text_copy = if (self.drop_thinking)
+        try proto.stripThinkingTags(self.alloc, text)
+    else
+        try self.alloc.dupe(u8, text);
+    errdefer self.alloc.free(text_copy);
     const blocks = try self.alloc.alloc(proto.ContentBlock, 1);
     blocks[0] = .{ .text = text_copy };
     try self.msgs.append(self.alloc, .{ .role = .assistant, .content = blocks, .tier = .recent });
@@ -45,31 +53,166 @@ pub fn addAssistantText(self: *History, text: []const u8) !void {
 /// Appends full AI response (may contain text + tool_use).
 /// Content blocks are deeply copied into History. Returns true if message was added.
 pub fn addAssistantResponse(self: *History, response: *const proto.Response) !bool {
+    // PSEUDOCODE:
+    // 1. Return false if response has no content items.
+    // 2. If self.drop_thinking is false, deep-clone all blocks as-is and append.
+    // 3. If self.drop_thinking is true:
+    //    - Drop all .thinking blocks.
+    //    - For .text blocks, strip thinking tags via proto.stripThinkingTags.
+    //    - If a stripped text block is empty and there are other blocks (e.g. tool_use), omit it.
+    //    - If all blocks were thinking-only (no text, no tool_use), keep an empty text block so the assistant turn is recorded.
+    //    - Append the filtered blocks to self.msgs.
     if (response.content.items.len == 0) return false;
-    const blocks = try self.alloc.alloc(proto.ContentBlock, response.content.items.len);
-    for (response.content.items, 0..) |block, i| {
-        blocks[i] = switch (block) {
-            .text => |t| .{ .text = try self.alloc.dupe(u8, t) },
-            .thinking => |th| .{ .thinking = .{
-                .thinking = try self.alloc.dupe(u8, th.thinking),
-                .signature = try self.alloc.dupe(u8, th.signature),
-            } },
-            .tool_use => |tu| .{ .tool_use = .{
-                .id = try self.alloc.dupe(u8, tu.id),
-                .name = try self.alloc.dupe(u8, tu.name),
-                .input_json = try self.alloc.dupe(u8, tu.input_json),
-            } },
-            .tool_result => |tr| .{ .tool_result = .{
-                .tool_use_id = try self.alloc.dupe(u8, tr.tool_use_id),
-                .content = try self.alloc.dupe(u8, tr.content),
-                .is_error = tr.is_error,
-            } },
-            .image => |img| .{ .image = .{
-                .data = try self.alloc.dupe(u8, img.data),
-                .media_type = try self.alloc.dupe(u8, img.media_type),
-            } },
-        };
+
+    if (!self.drop_thinking) {
+        const blocks = try self.alloc.alloc(proto.ContentBlock, response.content.items.len);
+        errdefer self.alloc.free(blocks);
+        var allocated_count: usize = 0;
+        errdefer {
+            for (blocks[0..allocated_count]) |b| {
+                switch (b) {
+                    .text => |t| self.alloc.free(t),
+                    .thinking => |th| {
+                        if (th.thinking.len > 0) self.alloc.free(th.thinking);
+                        if (th.signature.len > 0) self.alloc.free(th.signature);
+                    },
+                    .tool_use => |tu| {
+                        self.alloc.free(tu.id);
+                        self.alloc.free(tu.name);
+                        self.alloc.free(tu.input_json);
+                    },
+                    .tool_result => |tr| {
+                        self.alloc.free(tr.tool_use_id);
+                        self.alloc.free(tr.content);
+                    },
+                    .image => |img| {
+                        self.alloc.free(img.data);
+                        self.alloc.free(img.media_type);
+                    },
+                }
+            }
+        }
+        for (response.content.items, 0..) |block, i| {
+            blocks[i] = switch (block) {
+                .text => |t| .{ .text = try self.alloc.dupe(u8, t) },
+                .thinking => |th| .{ .thinking = .{
+                    .thinking = try self.alloc.dupe(u8, th.thinking),
+                    .signature = try self.alloc.dupe(u8, th.signature),
+                } },
+                .tool_use => |tu| .{ .tool_use = .{
+                    .id = try self.alloc.dupe(u8, tu.id),
+                    .name = try self.alloc.dupe(u8, tu.name),
+                    .input_json = try self.alloc.dupe(u8, tu.input_json),
+                } },
+                .tool_result => |tr| .{ .tool_result = .{
+                    .tool_use_id = try self.alloc.dupe(u8, tr.tool_use_id),
+                    .content = try self.alloc.dupe(u8, tr.content),
+                    .is_error = tr.is_error,
+                } },
+                .image => |img| .{ .image = .{
+                    .data = try self.alloc.dupe(u8, img.data),
+                    .media_type = try self.alloc.dupe(u8, img.media_type),
+                } },
+            };
+            allocated_count += 1;
+        }
+        try self.msgs.append(self.alloc, .{ .role = .assistant, .content = blocks, .tier = .recent });
+        return true;
     }
+
+    var list: std.ArrayListUnmanaged(proto.ContentBlock) = .empty;
+    defer list.deinit(self.alloc);
+    errdefer {
+        for (list.items) |b| {
+            switch (b) {
+                .text => |t| self.alloc.free(t),
+                .thinking => |th| {
+                    if (th.thinking.len > 0) self.alloc.free(th.thinking);
+                    if (th.signature.len > 0) self.alloc.free(th.signature);
+                },
+                .tool_use => |tu| {
+                    self.alloc.free(tu.id);
+                    self.alloc.free(tu.name);
+                    self.alloc.free(tu.input_json);
+                },
+                .tool_result => |tr| {
+                    self.alloc.free(tr.tool_use_id);
+                    self.alloc.free(tr.content);
+                },
+                .image => |img| {
+                    self.alloc.free(img.data);
+                    self.alloc.free(img.media_type);
+                },
+            }
+        }
+    }
+
+    var has_other_blocks = false;
+    for (response.content.items) |block| {
+        if (block == .tool_use or block == .tool_result or block == .image) {
+            has_other_blocks = true;
+            break;
+        }
+    }
+
+    for (response.content.items) |block| {
+        switch (block) {
+            .thinking => {}, // Drop thinking block from history
+            .text => |t| {
+                const stripped = try proto.stripThinkingTags(self.alloc, t);
+                errdefer self.alloc.free(stripped);
+                if (stripped.len == 0 and has_other_blocks) {
+                    // Omit empty text block if tool_use or other content is present
+                    self.alloc.free(stripped);
+                } else {
+                    try list.append(self.alloc, .{ .text = stripped });
+                }
+            },
+            .tool_use => |tu| {
+                const tu_id = try self.alloc.dupe(u8, tu.id);
+                errdefer self.alloc.free(tu_id);
+                const tu_name = try self.alloc.dupe(u8, tu.name);
+                errdefer self.alloc.free(tu_name);
+                const tu_input = try self.alloc.dupe(u8, tu.input_json);
+                errdefer self.alloc.free(tu_input);
+                try list.append(self.alloc, .{ .tool_use = .{
+                    .id = tu_id,
+                    .name = tu_name,
+                    .input_json = tu_input,
+                } });
+            },
+            .tool_result => |tr| {
+                const tr_id = try self.alloc.dupe(u8, tr.tool_use_id);
+                errdefer self.alloc.free(tr_id);
+                const tr_content = try self.alloc.dupe(u8, tr.content);
+                errdefer self.alloc.free(tr_content);
+                try list.append(self.alloc, .{ .tool_result = .{
+                    .tool_use_id = tr_id,
+                    .content = tr_content,
+                    .is_error = tr.is_error,
+                } });
+            },
+            .image => |img| {
+                const img_data = try self.alloc.dupe(u8, img.data);
+                errdefer self.alloc.free(img_data);
+                const img_type = try self.alloc.dupe(u8, img.media_type);
+                errdefer self.alloc.free(img_type);
+                try list.append(self.alloc, .{ .image = .{
+                    .data = img_data,
+                    .media_type = img_type,
+                } });
+            },
+        }
+    }
+
+    // If all blocks were thinking-only and got dropped, retain a single empty text block
+    if (list.items.len == 0) {
+        const empty_text = try self.alloc.dupe(u8, "");
+        errdefer self.alloc.free(empty_text);
+        try list.append(self.alloc, .{ .text = empty_text });
+    }
+
+    const blocks = try list.toOwnedSlice(self.alloc);
     try self.msgs.append(self.alloc, .{ .role = .assistant, .content = blocks, .tier = .recent });
     return true;
 }

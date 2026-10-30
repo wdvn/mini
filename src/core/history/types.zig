@@ -22,6 +22,8 @@ pub const History = struct {
     last_compaction_act_id: usize,
     /// Whether to drop thinking/reasoning blocks and tags from history. Default: true.
     drop_thinking: bool = true,
+    /// Whether to retain .thinking blocks in history for providers that require reasoning echo (e.g. DeepSeek). Default: false.
+    echo_reasoning: bool = false,
 
     /// Initializes an empty History.
     pub fn init(alloc: Allocator) History {
@@ -31,6 +33,7 @@ pub const History = struct {
             .max_messages = DEFAULT_MAX_MESSAGES,
             .last_compaction_act_id = 0,
             .drop_thinking = true,
+            .echo_reasoning = false,
         };
     }
 

@@ -149,7 +149,7 @@ pub fn addAssistantResponse(self: *History, response: *const proto.Response) !bo
 
     var has_other_blocks = false;
     for (response.content.items) |block| {
-        if (block == .tool_use or block == .tool_result or block == .image) {
+        if (block == .tool_use or block == .tool_result or block == .image or (block == .thinking and self.echo_reasoning)) {
             has_other_blocks = true;
             break;
         }
@@ -157,7 +157,13 @@ pub fn addAssistantResponse(self: *History, response: *const proto.Response) !bo
 
     for (response.content.items) |block| {
         switch (block) {
-            .thinking => {}, // Drop thinking block from history
+            .thinking => {
+                if (self.echo_reasoning) {
+                    const th_block = try types.History.cloneContentBlock(self.alloc, block);
+                    errdefer types.History.freeContentBlocks(self.alloc, &.{th_block});
+                    try list.append(self.alloc, th_block);
+                }
+            },
             .text => |t| {
                 const stripped = try proto.stripThinkingTags(self.alloc, t);
                 errdefer self.alloc.free(stripped);

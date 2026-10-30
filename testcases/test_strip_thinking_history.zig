@@ -226,3 +226,89 @@ test "config MINI_DROP_THINKING_IN_HISTORY env resolution" {
         try std.testing.expect(settings.drop_thinking_in_history == true);
     }
 }
+
+test "multi-turn wire request preserves and echoes reasoning_content for DeepSeek (echo_required mode)" {
+    const alloc = std.testing.allocator;
+    const prof = provider.getProfile("deepseek");
+
+    var h = history_mod.History.init(alloc);
+    defer h.deinit();
+    // Simulate AgentLoop initialization with DeepSeek provider
+    h.echo_reasoning = (prof.echo_policy == .echo_required);
+
+    // Turn 1: User prompt
+    try h.addUser("Solve math puzzle");
+
+    // Turn 1: Assistant emits thinking block + thought tags in text + tool_use
+    var resp1 = proto.Response.init(alloc);
+    defer resp1.deinit();
+    try resp1.content.append(alloc, .{
+        .thinking = .{
+            .thinking = try alloc.dupe(u8, "Step 1: prime factorization. Step 2: verify modulo."),
+            .signature = try alloc.dupe(u8, "ds_sig_123"),
+        },
+    });
+    try resp1.content.append(alloc, .{
+        .text = try alloc.dupe(u8, "<think>Let me calculate</think>Here is the tool invocation:"),
+    });
+    try resp1.content.append(alloc, .{
+        .tool_use = .{
+            .id = try alloc.dupe(u8, "call_calc_999"),
+            .name = try alloc.dupe(u8, "mini_bash"),
+            .input_json = try alloc.dupe(u8, "{\"command\":\"python3 -c 'print(42)'\"}"),
+        },
+    });
+    _ = try h.addAssistantResponse(&resp1);
+
+    // Verify assistant message in history:
+    // 1. Inline <think> tag was stripped from text block
+    const msgs = h.messages();
+    try std.testing.expectEqual(@as(usize, 2), msgs.len);
+    for (msgs[1].content) |b| {
+        if (b == .text) {
+            try std.testing.expect(std.mem.indexOf(u8, b.text, "<think>") == null);
+            try std.testing.expectEqualStrings("Here is the tool invocation:", b.text);
+        }
+    }
+
+    // 2. Thinking block WAS retained because echo_reasoning is true
+    var has_thinking = false;
+    for (msgs[1].content) |b| {
+        if (b == .thinking) has_thinking = true;
+    }
+    try std.testing.expect(has_thinking);
+
+    // Turn 2: User / Tool result
+    try h.addUser("Output: 42");
+
+    // Build Chat Completions request body for Turn 2
+    const tools = [_]proto.ToolDefinition{.{
+        .name = "mini_bash",
+        .description = "Execute shell command",
+        .input_schema_json = "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}}}",
+    }};
+
+    const body = try protocols.chat_completions.buildRequestBody(
+        alloc,
+        prof,
+        "deepseek-reasoner",
+        4096,
+        false,
+        false,
+        null,
+        null,
+        false,
+        "You are DeepSeek",
+        h.messages(),
+        &tools,
+    );
+    defer alloc.free(body);
+
+    // Verify DeepSeek wire payload MUST echo reasoning_content:
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"reasoning_content\":\"Step 1: prime factorization. Step 2: verify modulo.\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"content\":\"Here is the tool invocation:\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "call_calc_999") != null);
+    // Verify inline <think> tags were NOT leaked into content
+    try std.testing.expect(std.mem.indexOf(u8, body, "<think>") == null);
+}
+

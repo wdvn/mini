@@ -544,6 +544,7 @@ fn initWatchdog(alloc: Allocator, io: std.Io, coordinator: *act_queue.ActCoordin
 
         var history = history_mod.History.init(alloc);
         history.drop_thinking = config.drop_thinking_in_history;
+        history.echo_reasoning = (backend.client.profile.echo_policy == .echo_required);
 
         return .{
             .alloc = alloc,

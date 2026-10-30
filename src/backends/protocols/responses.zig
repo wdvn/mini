@@ -175,7 +175,7 @@ pub fn processLine(ctx: *StreamCtx, line: []const u8) !void {
             if (delta_text.len > 0) {
                 const unescaped = json.unescape(ctx.alloc, delta_text) catch delta_text;
                 defer if (unescaped.ptr != delta_text.ptr) ctx.alloc.free(unescaped);
-                try ctx.emitNormalized(unescaped, false);
+                try ctx.feedText(unescaped);
             }
         }
         return;

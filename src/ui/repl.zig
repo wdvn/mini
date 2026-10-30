@@ -272,6 +272,7 @@ fn handleProviderSlash(agent: *agent_mod.AgentLoop, key_raw: []const u8) void {
         return;
     }
     agent.backend.client.profile = main.backends.provider_mod.getProfile(provider_key);
+    agent.history.echo_reasoning = (agent.backend.client.profile.echo_policy == .echo_required);
     while (!g_renderer_mutex.tryLock()) {
         if (signals.isInterrupted()) return;
     }

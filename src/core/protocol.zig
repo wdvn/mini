@@ -37,6 +37,7 @@ pub const ResponseValidity = root.ResponseValidity;
 pub const ResponseDiagnostics = root.ResponseDiagnostics;
 pub const ModelResponse = root.ModelResponse;
 pub const Response = root.Response;
+pub const stripThinkingTags = root.stripThinkingTags;
 
 // Decision
 pub const StepOutcome = root.StepOutcome;

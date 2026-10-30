@@ -206,6 +206,7 @@ pub fn applyThinkingAndMemActJsonConfig(cfg: *const JsonConfig, env_map: *std.pr
     if (cfg.thinking_temperature) |val| count += setEnvFloat(env_map, "MINI_THINKING_TEMPERATURE", val);
     if (cfg.max_tokens_continue_cap) |val| count += setEnvInt(usize, env_map, "MINI_MAX_TOKENS_CONTINUE_CAP", val);
     if (cfg.dynamic_thinking_enabled) |val| count += setEnvBool(env_map, "MINI_DYNAMIC_THINKING", val);
+    if (cfg.drop_thinking_in_history) |val| count += setEnvBool(env_map, "MINI_DROP_THINKING_IN_HISTORY", val);
     if (cfg.memact_enabled) |val| count += setEnvBool(env_map, "MINI_MEMACT_ENABLED", val);
     if (cfg.context_window) |val| count += setEnvInt(u32, env_map, "MINI_CONTEXT_WINDOW", val);
     if (cfg.ctx_safety_margin) |val| count += setEnvFloat(env_map, "MINI_CTX_SAFETY_MARGIN", val);

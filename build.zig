@@ -317,6 +317,22 @@ pub fn build(b: *std.Build) void {
     const test_adaptive_step = b.step("test-adaptive", "Run AdaptiveClient integration tests");
     test_adaptive_step.dependOn(&run_adaptive_tests.step);
 
+    // 3n. Reasoning/thinking stripping from multi-turn history testcases (Issue #5)
+    const strip_thinking_mod = b.createModule(.{
+        .root_source_file = b.path("testcases/test_strip_thinking_history.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    strip_thinking_mod.addImport("mini", test_mod);
+    strip_thinking_mod.addIncludePath(qjs_path);
+    strip_thinking_mod.linkLibrary(qjs_lib);
+    strip_thinking_mod.addOptions("build_info", build_info);
+    const strip_thinking_tests = b.addTest(.{ .root_module = strip_thinking_mod });
+    const run_strip_thinking_tests = b.addRunArtifact(strip_thinking_tests);
+    const test_strip_thinking_step = b.step("test-strip-thinking", "Run strip thinking from history tests");
+    test_strip_thinking_step.dependOn(&run_strip_thinking_tests.step);
+
     // 4. Linux parent-death regression for managed process groups
     const parent_death_exe = b.addExecutable(.{
         .name = "test-process-parent-death",
@@ -370,6 +386,7 @@ pub fn build(b: *std.Build) void {
     test_unit_step.dependOn(&run_decisions_proto_tests.step);
     test_unit_step.dependOn(&run_messages_proto_tests.step);
     test_unit_step.dependOn(&run_adaptive_tests.step);
+    test_unit_step.dependOn(&run_strip_thinking_tests.step);
     test_unit_step.dependOn(&run_parent_death.step);
 
     // 3. E2E tests with mock LLM server

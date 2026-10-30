@@ -97,6 +97,8 @@ pub const Config = struct {
     max_tokens_continue_cap: usize = 3,
     /// Enable dynamic thinking governor (adaptive per-turn effort & mini.setThinking).
     dynamic_thinking_enabled: bool = true,
+    /// Strip reasoning/thinking tokens from multi-turn context history (default: true).
+    drop_thinking_in_history: bool = true,
 
     // MemAct Config
     memact_enabled: bool,
@@ -296,6 +298,7 @@ pub const JsonConfig = struct {
     thinking_temperature: ?f32 = null,
     max_tokens_continue_cap: ?usize = null,
     dynamic_thinking_enabled: ?bool = null,
+    drop_thinking_in_history: ?bool = null,
     // MemAct Config
     memact_enabled: ?bool = null,
     context_window: ?u32 = null,

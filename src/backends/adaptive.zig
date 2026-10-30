@@ -387,7 +387,6 @@ pub const Client = struct {
             ctx.think_cb = think_cb;
             ctx.filter = .{ .tags = profile.thinking_tags };
             defer ctx.deinit();
-            errdefer ctx.response.deinit();
 
             var endpoint_buf: [512]u8 = undefined;
             const full_url = formatEndpointUrl(self.url, active_protocol, &endpoint_buf);

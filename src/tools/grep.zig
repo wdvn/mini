@@ -28,6 +28,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const json = @import("../core/json.zig");
 const utils = @import("../core/utils.zig");
+const signals = @import("../core/signals.zig");
 
 const MAX_MATCHES = 200;
 const MAX_FILE_SIZE = 1024 * 1024;
@@ -101,6 +102,7 @@ pub fn searchContent(alloc: Allocator, io: std.Io, pattern: []const u8, search_p
         defer walker.deinit();
 
         while (try walker.next(io)) |entry| {
+            if (signals.isInterrupted()) break;
             if (entry.kind != .file) continue;
             if (g.printed >= MAX_MATCHES) break;
 
@@ -294,6 +296,7 @@ fn searchFile(
     var line_num: usize = 1;
     var lines = std.mem.splitScalar(u8, content, '\n');
     while (lines.next()) |line| : (line_num += 1) {
+        if (signals.isInterrupted()) return;
         const matched = if (case_insensitive)
             containsCI(line, pattern)
         else

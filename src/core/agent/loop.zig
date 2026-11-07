@@ -808,6 +808,7 @@ fn initWatchdog(alloc: Allocator, io: std.Io, coordinator: *act_queue.ActCoordin
                 .tool_calls = if (tool_calls_list.items.len > 0) tool_calls_list.items else null,
                 .usage = response.usage,
                 .raw_debug_info = response.raw_debug_info,
+                .request_body = response.request_body,
             },
             .execution = exec_info,
             .snapshots = snapshots_list.items,

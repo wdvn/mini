@@ -31,6 +31,7 @@ pub const ActLlmResponseInfo = struct {
     tool_calls: ?[]const proto.ToolUse = null,
     usage: proto.Usage = .{},
     raw_debug_info: ?[]const u8 = null,
+    request_body: ?[]const u8 = null,
 };
 
 pub const ActSnapshotInfo = struct {

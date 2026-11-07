@@ -140,6 +140,8 @@ pub const Response = struct {
     http_code: u32 = 200,
     /// Raw debug info from backend (when stop_reason == .unknown)
     raw_debug_info: ?[]const u8,
+    /// Full request body sent to the backend (for debugging/replay)
+    request_body: ?[]const u8 = null,
     /// Actual token usage from backend. Zero if not reported.
     usage: Usage = .{},
 
@@ -152,6 +154,8 @@ pub const Response = struct {
             .generation_stop = null,
             .http_code = 200,
             .raw_debug_info = null,
+            .request_body = null,
+            .usage = .{},
         };
     }
 
@@ -220,6 +224,7 @@ pub const Response = struct {
         }
         self.content.deinit(self.allocator);
         if (self.raw_debug_info) |raw| self.allocator.free(raw);
+        if (self.request_body) |raw| self.allocator.free(raw);
     }
 };
 

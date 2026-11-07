@@ -443,6 +443,8 @@ pub const Client = struct {
             }
 
             ctx.response.http_code = req_http_code;
+            // Store request body for debugging/replay
+            ctx.response.request_body = try self.alloc.dupe(u8, body);
             if (idle_aborted) {
                 ctx.response.stop_reason = .stream_aborted;
                 ctx.response.generation_stop = .stream_aborted;

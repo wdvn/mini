@@ -99,7 +99,7 @@ For in-depth architectural and developer documentation, consult the dedicated ma
 ## Core Capabilities
 
 - **CodeAct JavaScript Engine**: Evaluates programs inside QuickJS with **Per-Act VM Isolation** (independent `JSContext` per act to eliminate global scope pollution) and a CPU burst watchdog.
-- **Dual-Protocol Auto-Negotiation**: Automatically arbitrates between the Chat Completions API (`/v1/chat/completions`) and Responses API (`/v1/responses`) for reasoning models, caching the negotiated protocol per session.
+- **Dual-Protocol Auto-Negotiation**: Automatically arbitrates between the Chat Completions API (`/v1/chat/completions`), Responses API (`/v1/responses`), and Anthropic Messages API (`/v1/messages`) for reasoning models, caching the negotiated protocol per session.
 - **Reactive Context Compaction**: Triggers automatically on HTTP 400 (context limit overflow) to compress intermediate turns at index 1 while strictly preserving the initial user prompt at index 0.
 - **Durable Task Checkpoints (RFC-030)**: Crash-safe task resumption (`--resume [id]`, `--continue`) via append-only history logs at act boundaries.
 - **Multi-Tier Skills Standard (RFC-031)**: Structured skill packages with `SKILL.md`, `references/`, `templates/`, `scripts/`, rich YAML frontmatter, and path-traversal sandboxing.

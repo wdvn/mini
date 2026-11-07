@@ -14,8 +14,8 @@ export default {
     name: "DeepSeek",
     protocol: "responses",
     echo_policy: "drop",
-    thinking_tags: "chinese_and_english",
-    reasoning_param: "reasoning.effort",
+    thinking_tags: "english_and_chinese",
+    reasoning_param: "nested_reasoning_object",
 
     /**
      * Helper: safely get nested property without optional chaining (QuickJS compat).

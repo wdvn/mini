@@ -136,8 +136,8 @@ All discovered rules are concatenated and enclosed in `<RULE[AGENTS.md]>` tags d
 | `OPENAI_COMPAT_API_KEY` | String | — | API key for OpenAI-compatible endpoint (alias: `OPENAI_API_KEY`). |
 | `OPENAI_COMPAT_MODEL` | String | `gpt-4o-mini` | Model identifier to request from the OpenAI-compatible endpoint. |
 | `OPENAI_COMPAT_API_HEADER` | String | `Authorization` | HTTP header name containing the API key. |
-| `OPENAI_PROTOCOL` | Enum | `auto` | Protocol mode: `auto` (auto-negotiates `/chat/completions` vs `/responses`), `chat_completions`, or `responses`. |
-| `OPENAI_COMPAT_PROVIDER` | String | `generic` | Provider profile identifier (`deepseek`, `kimi`, `minimax`, `qwen`, `glm`, `vllm`, `xai`, `agnes`). |
+| `OPENAI_PROTOCOL` | Enum | `auto` | Protocol mode: `auto` (auto-negotiates `/chat/completions` vs `/responses` vs `/messages`), `chat_completions`, `responses`, or `messages`. |
+| `OPENAI_COMPAT_PROVIDER` | String | `generic` | Provider profile identifier (`deepseek`, `kimi`, `minimax`, `qwen`, `glm`, `vllm`, `xai`, `generic`). |
 | `OPENAI_COMPAT_PROVIDER_JS` | String | — | Path to a custom JavaScript provider adapter script. |
 | `MINI_USE_COMPLETION_TOKENS` | Boolean | `0` | Set `1` to send `max_completion_tokens` instead of `max_tokens` in request payloads. |
 | `ANTHROPIC_API_KEY` | String | — | Anthropic API key. Activates Claude backend if OpenAI URL is not set. |
@@ -162,7 +162,7 @@ All discovered rules are concatenated and enclosed in `<RULE[AGENTS.md]>` tags d
 
 | Variable | Type | Default | Description |
 |---|---|---|---|
-| `MINI_REASONING_EFFORT` | String | `null` | Reasoning effort for supported models: `"minimal"`, `"low"`, `"medium"`, `"high"`, or `"none"`. |
+| `MINI_REASONING_EFFORT` | String | `null` | Reasoning effort for supported models: `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`, or `"none"`. |
 | `MINI_REASONING_EFFORT_DISABLED` | Boolean | `0` | Set `1` to strip reasoning effort parameters from all API requests. |
 | `MINI_REASONING_MAX_TOKENS` | Integer | `null` | Explicit token budget ceiling for reasoning/thinking blocks. |
 | `MINI_DYNAMIC_THINKING` | Boolean | `1` | Enables adaptive thinking governor, adjusting reasoning effort per turn based on complexity. |

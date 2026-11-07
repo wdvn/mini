@@ -53,14 +53,13 @@ Different inference providers implement slight variations of the OpenAI specific
 
 | Profile | Target Provider | Characteristics & Normalization |
 |---|---|---|
-| `deepseek` | DeepSeek official / OpenRouter | Retains thinking content in assistant message history; strips `<think>` tokens from final responses. |
+| `deepseek` | DeepSeek official / OpenRouter | DeepSeek Responses API (`/responses`); `reasoning: {effort: "none"|"low"|"high"|"max"}`; strips Chinese thinking tags (`<思考>`, `<推理>`). |
 | `kimi` | Moonshot AI | Formats reasoning parameters; supports large context sliding. |
 | `minimax` | MiniMax Hailuo | Custom tool calling serialization adjustments. |
 | `qwen` | Alibaba Cloud DashScope | Manages function calling schema quirks for Qwen 2.5 series. |
 | `glm` | Zhipu AI | Strips Chinese thinking tags (`<思考>`, `<推理>`). |
 | `vllm` | Self-hosted vLLM | Optimizes streaming chunks without reasoning payload overhead. |
 | `xai` | xAI Grok | Adapts thinking effort formatting. |
-| `agnes` | Agnes API Hub | Custom endpoint URL structure normalization. |
 | `generic` | Standard OpenAI / LM Studio | Standard Chat Completions and Responses API implementation. |
 
 ### 2.3. JavaScript Provider Adapters

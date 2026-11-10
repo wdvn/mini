@@ -98,3 +98,50 @@ test "responses processLine parses function_call with deltas and avoids duplicat
     try std.testing.expectEqualStrings("bash", block.tool_use.name);
     try std.testing.expectEqualStrings("{\"command\":\"ls -la\"}", block.tool_use.input_json);
 }
+
+test "responses buildRequestBody nests image blocks inside a message item" {
+    // Regression: an `input_image` emitted as a top-level input item is rejected
+    // by the Responses API with HTTP 400 invalid_union ("expected string,
+    // received array"), because a bare input item must be a message, reasoning
+    // or function_call/output union member. Images are only valid as content
+    // parts of a message item.
+    const alloc = std.testing.allocator;
+    const prof = provider.getProfile("openai");
+
+    const msgs = [_]proto.Message{.{
+        .role = .user,
+        .content = &.{
+            .{ .tool_result = .{
+                .tool_use_id = "call-1",
+                .content = "Attached image: /tmp/a.png (image/png, 8 bytes)",
+                .is_error = false,
+            } },
+            .{ .image = .{ .data = "iVBORw0KGgo=", .media_type = "image/png" } },
+        },
+    }};
+
+    const body = try protocols.responses.buildRequestBody(
+        alloc,
+        prof,
+        "gpt-5.6-terra",
+        4096,
+        false,
+        "high",
+        null,
+        "",
+        &msgs,
+        &.{},
+    );
+    defer alloc.free(body);
+
+    // The image must be wrapped in a message item with a content array.
+    try std.testing.expect(std.mem.indexOf(
+        u8,
+        body,
+        "\"input\":[{\"type\":\"function_call_output\",\"call_id\":\"call-1\",\"output\":\"Attached image: /tmp/a.png (image/png, 8 bytes)\"}," ++
+            "{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64,iVBORw0KGgo=\"}]}]",
+    ) != null);
+
+    // No bare top-level input_image item may be emitted.
+    try std.testing.expect(std.mem.indexOf(u8, body, "},{\"type\":\"input_image\"") == null);
+}

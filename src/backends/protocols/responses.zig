@@ -86,15 +86,46 @@ pub fn appendResponsesContentBlock(
                 \\{{"type":"function_call_output","call_id":"{s}","output":"{s}"}}
             , .{ tr.tool_use_id, escaped });
         },
-        .image => |img| {
-            if (!first_item.*) try w.writeByte(',');
-            first_item.* = false;
-            try w.print(
-                \\{{"type":"input_image","image_url":"data:{s};base64,{s}"}}
-            , .{ img.media_type, img.data });
-        },
+        // Handled by appendResponsesImageMessage: an `input_image` is only valid
+        // as a content part of a message item, never as a top-level input item.
+        .image => {},
         .thinking => {},
     }
+}
+
+/// Emits all image blocks of a message as one `message` item whose content is
+/// an array of `input_image` parts.
+///
+/// The Responses API rejects a bare top-level `input_image` item with HTTP 400
+/// (invalid_union: "expected string, received array"), because a top-level input
+/// item must be a message, reasoning, or function_call/output. Images must be
+/// nested inside a message's `content` array.
+pub fn appendResponsesImageMessage(
+    w: *utils.BufWriter,
+    role: proto.Role,
+    content: []const proto.ContentBlock,
+    first_item: *bool,
+) !void {
+    var image_count: usize = 0;
+    for (content) |block| {
+        if (block == .image) image_count += 1;
+    }
+    if (image_count == 0) return;
+
+    if (!first_item.*) try w.writeByte(',');
+    first_item.* = false;
+    try w.print("{{\"type\":\"message\",\"role\":\"{s}\",\"content\":[", .{role.toJson()});
+    var first_part = true;
+    for (content) |block| {
+        if (block != .image) continue;
+        const img = block.image;
+        if (!first_part) try w.writeByte(',');
+        first_part = false;
+        try w.print(
+            \\{{"type":"input_image","image_url":"data:{s};base64,{s}"}}
+        , .{ img.media_type, img.data });
+    }
+    try w.writeAll("]}");
 }
 
 pub fn appendResponsesInput(w: *utils.BufWriter, alloc: Allocator, msgs: []const proto.Message) !void {
@@ -104,6 +135,7 @@ pub fn appendResponsesInput(w: *utils.BufWriter, alloc: Allocator, msgs: []const
         for (msg.content) |block| {
             try appendResponsesContentBlock(w, alloc, msg.role, block, &first_item);
         }
+        try appendResponsesImageMessage(w, msg.role, msg.content, &first_item);
     }
     try w.writeAll("]}");
 }

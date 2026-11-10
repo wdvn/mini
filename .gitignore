@@ -28,3 +28,4 @@ testcases/reports/*
 media
 releases/
 .tools/
+/.agent/config.json

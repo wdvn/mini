@@ -158,6 +158,21 @@ pub fn build(b: *std.Build) void {
     const test_deferred_step = b.step("test-deferred", "Run deferred tool loading tests only");
     test_deferred_step.dependOn(&run_deferred_tests.step);
 
+    // 3c2. Hook dispatcher tool_id testcases
+    const hook_tool_id_mod = b.createModule(.{
+        .root_source_file = b.path("testcases/test_hook_tool_id.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    hook_tool_id_mod.addImport("mini", test_mod);
+    hook_tool_id_mod.addIncludePath(qjs_path);
+    hook_tool_id_mod.linkLibrary(qjs_lib);
+    const hook_tool_id_tests = b.addTest(.{ .root_module = hook_tool_id_mod });
+    const run_hook_tool_id_tests = b.addRunArtifact(hook_tool_id_tests);
+    const test_hook_tool_id_step = b.step("test-hook-tool-id", "Run hook dispatcher tool_id tests only");
+    test_hook_tool_id_step.dependOn(&run_hook_tool_id_tests.step);
+
     // 3d. Connect/interrupt regression (Ctrl+C must not stall on blackholed TCP)
     const connect_mod = b.createModule(.{
         .root_source_file = b.path("testcases/test_connect_interrupt.zig"),
@@ -388,6 +403,7 @@ pub fn build(b: *std.Build) void {
     test_unit_step.dependOn(&run_adaptive_tests.step);
     test_unit_step.dependOn(&run_strip_thinking_tests.step);
     test_unit_step.dependOn(&run_parent_death.step);
+    test_unit_step.dependOn(&run_hook_tool_id_tests.step);
 
     // 3. E2E tests with mock LLM server
     const run_e2e = b.addSystemCommand(&.{

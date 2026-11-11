@@ -22,6 +22,7 @@ test {
     _ = @import("test_mcp_pipe_race.zig");
     _ = @import("test_openai_dual_protocol.zig");
     _ = @import("test_act_logger.zig");
+    _ = @import("test_hook_tool_id.zig");
     _ = @import("test_backend_error_inplace.zig");
     _ = @import("test_backend_edge_cases.zig");
     _ = @import("test_clean_exit_leak.zig");

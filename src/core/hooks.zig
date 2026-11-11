@@ -96,6 +96,86 @@ pub fn appendExecutionOutput(chunk: []const u8) void {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Tool call ids
+//
+// ACP clients (Zed, ocypode, ...) pair `tool_call` with `tool_call_update` via
+// `toolCallId`, so every tool invocation needs its own id. Hook call sites do
+// not generate ids themselves, therefore the dispatcher assigns one on
+// `pre-tool-use` and replays that same id on `post-tool-use` (LIFO per tool
+// name, so nested tool calls still pair correctly).
+// ---------------------------------------------------------------------------
+
+/// Per-process tool call counter, used to mint a unique tool_id.
+var g_tool_id_seq: u64 = 0;
+
+const max_pending_tool_calls = 64;
+const tool_name_cap = 64;
+const tool_id_cap = 24;
+
+const PendingToolCall = struct {
+    name: [tool_name_cap]u8 = undefined,
+    name_len: usize = 0,
+    id: [tool_id_cap]u8 = undefined,
+    id_len: usize = 0,
+};
+
+/// Tool calls that already fired `pre-tool-use` but not yet `post-tool-use`.
+/// Caller must hold g_hooks_mutex.
+var g_pending_tool_calls: [max_pending_tool_calls]PendingToolCall = undefined;
+var g_pending_tool_calls_len: usize = 0;
+
+/// Assign payload.tool_id for a tool event. Caller must hold g_hooks_mutex.
+/// Does nothing when the caller already set tool_id.
+fn resolveToolId(payload: *HookPayload, buf: *[tool_id_cap]u8) void {
+    if (payload.tool_id != null) return;
+
+    const is_pre = std.mem.eql(u8, payload.event, "pre-tool-use");
+    const is_post = std.mem.eql(u8, payload.event, "post-tool-use");
+    if (!is_pre and !is_post) return;
+
+    const name = payload.tool_name orelse "";
+
+    if (is_post) {
+        // Take the id of the newest unmatched `pre-tool-use` for the same tool name.
+        var i = g_pending_tool_calls_len;
+        while (i > 0) {
+            i -= 1;
+            const pending = &g_pending_tool_calls[i];
+            if (pending.name_len != name.len) continue;
+            if (!std.mem.eql(u8, pending.name[0..pending.name_len], name)) continue;
+
+            const id_len = pending.id_len;
+            @memcpy(buf[0..id_len], pending.id[0..id_len]);
+
+            // Drop the matched entry, shifting the rest down to keep LIFO order.
+            var j = i;
+            while (j + 1 < g_pending_tool_calls_len) : (j += 1) {
+                g_pending_tool_calls[j] = g_pending_tool_calls[j + 1];
+            }
+            g_pending_tool_calls_len -= 1;
+
+            payload.tool_id = buf[0..id_len];
+            return;
+        }
+    }
+
+    // New tool call, or a `post-tool-use` with no matching `pre-tool-use`
+    // (e.g. the tool was blocked by policy) => mint a fresh id.
+    g_tool_id_seq += 1;
+    const id = std.fmt.bufPrint(buf, "call_{d}", .{g_tool_id_seq}) catch return;
+    payload.tool_id = id;
+
+    if (is_pre and name.len > 0 and name.len <= tool_name_cap and g_pending_tool_calls_len < max_pending_tool_calls) {
+        const pending = &g_pending_tool_calls[g_pending_tool_calls_len];
+        @memcpy(pending.name[0..name.len], name);
+        pending.name_len = name.len;
+        @memcpy(pending.id[0..id.len], id);
+        pending.id_len = id.len;
+        g_pending_tool_calls_len += 1;
+    }
+}
+
 /// Struct holding payload data emitted by hook events.
 pub const HookPayload = struct {
     event: []const u8,
@@ -142,6 +222,7 @@ fn notifyListeners(payload: HookPayload) void {
 fn buildHookJsonPayload(alloc: Allocator, payload: HookPayload, pid: std.c.pid_t, timestamp: i64, json_w: *utils.BufWriter) bool {
     json_w.print("{{\"event\":\"{s}\",\"pid\":{d},\"timestamp\":{d}", .{ payload.event, pid, timestamp }) catch return false;
 
+    if (payload.tool_id) |v| appendJsonString(alloc, json_w, "tool_id", v);
     if (payload.tool_name) |v| appendJsonString(alloc, json_w, "tool_name", v);
     if (payload.input_json) |v| appendJsonString(alloc, json_w, "input_json", v);
     if (payload.tool_result) |v| appendJsonString(alloc, json_w, "tool_result", v);
@@ -174,6 +255,7 @@ fn buildHookShellCommand(alloc: Allocator, payload: HookPayload, cmd: []const u8
         payload.event, pid, timestamp,
     }) catch return false;
 
+    appendEnvString(alloc, sh_w, "MINI_TOOL_ID", payload.tool_id);
     appendEnvString(alloc, sh_w, "MINI_TOOL_NAME", payload.tool_name);
     appendEnvString(alloc, sh_w, "MINI_TOOL_INPUT", payload.input_json);
     appendEnvString(alloc, sh_w, "MINI_TOOL_RESULT", payload.tool_result);
@@ -247,7 +329,14 @@ fn executeHookProcess(io: std.Io, sh_cmd: []const u8, json_bytes: []const u8, ev
 }
 
 /// Dispatch hook event. Executes without interrupting main command if hook fails.
-pub fn dispatch(alloc: Allocator, io: std.Io, payload: HookPayload) void {
+pub fn dispatch(alloc: Allocator, io: std.Io, payload_arg: HookPayload) void {
+    var payload = payload_arg;
+    var tool_id_buf: [tool_id_cap]u8 = undefined;
+
+    while (!g_hooks_mutex.tryLock()) {}
+    resolveToolId(&payload, &tool_id_buf);
+    g_hooks_mutex.unlock();
+
     notifyListeners(payload);
 
     const cmd = g_hook_cmd orelse return;

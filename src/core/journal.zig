@@ -9,6 +9,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const utils = @import("utils.zig");
 const json_mod = @import("json.zig");
+const ledger_db = @import("ledger_db.zig");
 
 // Zig 0.16: std.posix.getenv removed — extern libc getenv (build links libc),
 // matching pattern in agent.zig / artifacts.zig.
@@ -49,6 +50,8 @@ pub const ActEventType = enum {
     post_compact_reinject,
     /// Act generation latency exceeded slow turn threshold.
     act_generation_slow,
+    /// A tool call completed; delta carries tool_name/tool_use_id/obs_id/summary.
+    tool_completed,
 };
 
 pub const FileSnapshot = struct {
@@ -100,6 +103,16 @@ pub const StateDelta = struct {
     usage: ?DeltaUsage = null,
     /// Active prompt context size in tokens.
     context_tokens: ?usize = null,
+    /// Turn index (groups acts into a user prompt). Set on every event in a turn.
+    turn_id: ?usize = null,
+    /// Tool name (for tool_completed events).
+    tool_name: ?[]const u8 = null,
+    /// Tool use id (correlates with the ContentBlock tool_use id).
+    tool_use_id: ?[]const u8 = null,
+    /// Observation id (obs_<turn>_<act>_<seq>); set on tool_completed.
+    obs_id: ?[]const u8 = null,
+    /// Concise tool output summary (≤30 lines, indexed by FTS5).
+    summary: ?[]const u8 = null,
 };
 
 pub const ActEvent = struct {
@@ -120,6 +133,10 @@ pub const ActJournal = struct {
     /// MINI_PARENT_JOURNAL env at init. Null if not set / empty / identical to file_path.
     /// Events are mirrored 1-level (direct write, non-recursive appendEvent).
     parent_path: ?[]u8 = null,
+    /// SQLite ledger backend (RFC 003). Non-null when MINI_LEDGER_BACKEND=sqlite.
+    ledger: ?ledger_db.Ledger = null,
+    /// Monotonic counter for obs_<turn>_<act>_<seq> within the current act.
+    tool_seq: usize = 0,
 
     pub fn init(alloc: Allocator, io: std.Io, file_path: []const u8) !ActJournal {
         const path_dup = try alloc.dupe(u8, file_path);
@@ -157,10 +174,24 @@ pub const ActJournal = struct {
             }
         }
 
+        // Open SQLite ledger backend (RFC 003) unless disabled. Default: sqlite.
+        var ledger: ?ledger_db.Ledger = null;
+        const backend = utils.getEnvSlice("MINI_LEDGER_BACKEND") orelse "sqlite";
+        if (std.mem.eql(u8, backend, "sqlite")) {
+            if (std.fs.path.dirname(path_dup)) |dir| {
+                ledger = ledger_db.Ledger.open(alloc, io, dir, std.c.getpid()) catch null;
+                if (ledger) |*l| l.initSchema() catch {
+                    l.close();
+                    ledger = null;
+                };
+            }
+        }
+
         return .{
             .alloc = alloc,
             .file_path = path_dup,
             .parent_path = parent_path,
+            .ledger = ledger,
         };
     }
 
@@ -234,6 +265,10 @@ pub const ActJournal = struct {
     }
 
     pub fn deinit(self: *ActJournal) void {
+        if (self.ledger) |*l| {
+            l.close();
+            self.ledger = null;
+        }
         self.alloc.free(self.file_path);
         if (self.parent_path) |pp| self.alloc.free(pp);
     }
@@ -348,8 +383,45 @@ pub const ActJournal = struct {
         if (self.parent_path) |pp| {
             writeLineTo(self.alloc, io, pp, out_buf.items) catch {};
         }
+
+        // Mirror into SQLite ledger (RFC 003) — best-effort, never block the turn.
+        if (self.ledger) |*l| {
+            mirrorToSqlite(l, event) catch {};
+        }
     }
 };
+
+/// Best-effort mirror of a journal event into the SQLite ledger.
+/// Maps event types to table inserts; ignores unknown/irrelevant types.
+fn mirrorToSqlite(l: *ledger_db.Ledger, event: ActEvent) !void {
+    const d = event.delta orelse return;
+    switch (event.event_type) {
+        .act_started => {
+            // Ensure the act row exists; turn_id from delta if present.
+            const turn_id: i64 = if (d.turn_id) |t| @intCast(t) else 0;
+            l.insertAct(@intCast(event.act_id), turn_id, null, null) catch {};
+        },
+        .act_completed => {
+            const turn_id: i64 = if (d.turn_id) |t| @intCast(t) else 0;
+            l.insertAct(@intCast(event.act_id), turn_id, d.stop_reason, if (d.context_tokens) |c| @intCast(c) else null) catch {};
+        },
+        .tool_completed => {
+            const turn_id: i64 = if (d.turn_id) |t| @intCast(t) else 0;
+            l.insertAct(@intCast(event.act_id), turn_id, null, null) catch {};
+            const obs_id = d.obs_id orelse return;
+            l.insertToolCall(.{
+                .obs_id = obs_id,
+                .act_id = @intCast(event.act_id),
+                .turn_id = turn_id,
+                .tool_name = d.tool_name orelse "unknown",
+                .tool_use_id = d.tool_use_id,
+                .args = null,
+                .summary = d.summary orelse "",
+            }) catch {};
+        },
+        else => {},
+    }
+}
 
 test "ActEventType stringify contains memact_compacted" {
     // Default enum stringify in Zig uses snake_case field names —

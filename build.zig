@@ -110,6 +110,7 @@ pub fn build(b: *std.Build) void {
     });
     test_mod.addIncludePath(qjs_path);
     test_mod.linkLibrary(qjs_lib);
+    test_mod.linkSystemLibrary("sqlite3", .{ .use_pkg_config = .yes });
     test_mod.addOptions("build_info", build_info);
 
     // "mini" module for testcases/ import (rooted at src/main.zig)
@@ -122,6 +123,7 @@ pub fn build(b: *std.Build) void {
     testcase_mod.addImport("mini", test_mod);
     testcase_mod.addIncludePath(qjs_path);
     testcase_mod.linkLibrary(qjs_lib);
+    testcase_mod.linkSystemLibrary("sqlite3", .{ .use_pkg_config = .yes });
 
     // 1. Unit tests (src/main.zig)
     const unit_tests = b.addTest(.{ .root_module = test_mod });
@@ -141,6 +143,7 @@ pub fn build(b: *std.Build) void {
     ws_ctx_mod.addImport("mini", test_mod);
     ws_ctx_mod.addIncludePath(qjs_path);
     ws_ctx_mod.linkLibrary(qjs_lib);
+    ws_ctx_mod.linkSystemLibrary("sqlite3", .{ .use_pkg_config = .yes });
     const ws_ctx_tests = b.addTest(.{ .root_module = ws_ctx_mod });
     const run_ws_ctx_tests = b.addRunArtifact(ws_ctx_tests);
 
@@ -154,6 +157,7 @@ pub fn build(b: *std.Build) void {
     deferred_mod.addImport("mini", test_mod);
     deferred_mod.addIncludePath(qjs_path);
     deferred_mod.linkLibrary(qjs_lib);
+    deferred_mod.linkSystemLibrary("sqlite3", .{ .use_pkg_config = .yes });
     const deferred_tests = b.addTest(.{ .root_module = deferred_mod });
     const run_deferred_tests = b.addRunArtifact(deferred_tests);
     const test_deferred_step = b.step("test-deferred", "Run deferred tool loading tests only");
@@ -169,6 +173,7 @@ pub fn build(b: *std.Build) void {
     skills_lazy_mod.addImport("mini", test_mod);
     skills_lazy_mod.addIncludePath(qjs_path);
     skills_lazy_mod.linkLibrary(qjs_lib);
+    skills_lazy_mod.linkSystemLibrary("sqlite3", .{ .use_pkg_config = .yes });
     const skills_lazy_tests = b.addTest(.{ .root_module = skills_lazy_mod });
     const run_skills_lazy_tests = b.addRunArtifact(skills_lazy_tests);
     const test_skills_lazy_step = b.step("test-skills-lazy", "Run lazy skill index tests only");
@@ -184,6 +189,7 @@ pub fn build(b: *std.Build) void {
     obs_mask_mod.addImport("mini", test_mod);
     obs_mask_mod.addIncludePath(qjs_path);
     obs_mask_mod.linkLibrary(qjs_lib);
+    obs_mask_mod.linkSystemLibrary("sqlite3", .{ .use_pkg_config = .yes });
     const obs_mask_tests = b.addTest(.{ .root_module = obs_mask_mod });
     const run_obs_mask_tests = b.addRunArtifact(obs_mask_tests);
     const test_obs_mask_step = b.step("test-obs-mask", "Run observation masking tests only");
@@ -212,6 +218,7 @@ pub fn build(b: *std.Build) void {
     hook_tool_id_mod.addImport("mini", test_mod);
     hook_tool_id_mod.addIncludePath(qjs_path);
     hook_tool_id_mod.linkLibrary(qjs_lib);
+    hook_tool_id_mod.linkSystemLibrary("sqlite3", .{ .use_pkg_config = .yes });
     const hook_tool_id_tests = b.addTest(.{ .root_module = hook_tool_id_mod });
     const run_hook_tool_id_tests = b.addRunArtifact(hook_tool_id_tests);
     const test_hook_tool_id_step = b.step("test-hook-tool-id", "Run hook dispatcher tool_id tests only");
@@ -227,6 +234,7 @@ pub fn build(b: *std.Build) void {
     connect_mod.addImport("mini", test_mod);
     connect_mod.addIncludePath(qjs_path);
     connect_mod.linkLibrary(qjs_lib);
+    connect_mod.linkSystemLibrary("sqlite3", .{ .use_pkg_config = .yes });
     const connect_tests = b.addTest(.{ .root_module = connect_mod });
     const run_connect_tests = b.addRunArtifact(connect_tests);
     const test_connect_step = b.step("test-connect", "Run connect/interrupt regression tests only");
@@ -242,6 +250,7 @@ pub fn build(b: *std.Build) void {
     leak_mod.addImport("mini", test_mod);
     leak_mod.addIncludePath(qjs_path);
     leak_mod.linkLibrary(qjs_lib);
+    leak_mod.linkSystemLibrary("sqlite3", .{ .use_pkg_config = .yes });
     leak_mod.addOptions("build_info", build_info);
     const leak_tests = b.addTest(.{ .root_module = leak_mod });
     const run_leak_tests = b.addRunArtifact(leak_tests);
@@ -258,6 +267,7 @@ pub fn build(b: *std.Build) void {
     capabilities_mod.addImport("mini", test_mod);
     capabilities_mod.addIncludePath(qjs_path);
     capabilities_mod.linkLibrary(qjs_lib);
+    capabilities_mod.linkSystemLibrary("sqlite3", .{ .use_pkg_config = .yes });
     capabilities_mod.addOptions("build_info", build_info);
     const capabilities_tests = b.addTest(.{ .root_module = capabilities_mod });
     const run_capabilities_tests = b.addRunArtifact(capabilities_tests);
@@ -274,6 +284,7 @@ pub fn build(b: *std.Build) void {
     decision_proto_mod.addImport("mini", test_mod);
     decision_proto_mod.addIncludePath(qjs_path);
     decision_proto_mod.linkLibrary(qjs_lib);
+    decision_proto_mod.linkSystemLibrary("sqlite3", .{ .use_pkg_config = .yes });
     decision_proto_mod.addOptions("build_info", build_info);
     const decision_proto_tests = b.addTest(.{ .root_module = decision_proto_mod });
     const run_decision_proto_tests = b.addRunArtifact(decision_proto_tests);
@@ -290,6 +301,7 @@ pub fn build(b: *std.Build) void {
     wire_proto_mod.addImport("mini", test_mod);
     wire_proto_mod.addIncludePath(qjs_path);
     wire_proto_mod.linkLibrary(qjs_lib);
+    wire_proto_mod.linkSystemLibrary("sqlite3", .{ .use_pkg_config = .yes });
     wire_proto_mod.addOptions("build_info", build_info);
     const wire_proto_tests = b.addTest(.{ .root_module = wire_proto_mod });
     const run_wire_proto_tests = b.addRunArtifact(wire_proto_tests);
@@ -306,6 +318,7 @@ pub fn build(b: *std.Build) void {
     chat_proto_mod.addImport("mini", test_mod);
     chat_proto_mod.addIncludePath(qjs_path);
     chat_proto_mod.linkLibrary(qjs_lib);
+    chat_proto_mod.linkSystemLibrary("sqlite3", .{ .use_pkg_config = .yes });
     chat_proto_mod.addOptions("build_info", build_info);
     const chat_proto_tests = b.addTest(.{ .root_module = chat_proto_mod });
     const run_chat_proto_tests = b.addRunArtifact(chat_proto_tests);
@@ -322,6 +335,7 @@ pub fn build(b: *std.Build) void {
     responses_proto_mod.addImport("mini", test_mod);
     responses_proto_mod.addIncludePath(qjs_path);
     responses_proto_mod.linkLibrary(qjs_lib);
+    responses_proto_mod.linkSystemLibrary("sqlite3", .{ .use_pkg_config = .yes });
     responses_proto_mod.addOptions("build_info", build_info);
     const responses_proto_tests = b.addTest(.{ .root_module = responses_proto_mod });
     const run_responses_proto_tests = b.addRunArtifact(responses_proto_tests);
@@ -338,6 +352,7 @@ pub fn build(b: *std.Build) void {
     decisions_proto_mod.addImport("mini", test_mod);
     decisions_proto_mod.addIncludePath(qjs_path);
     decisions_proto_mod.linkLibrary(qjs_lib);
+    decisions_proto_mod.linkSystemLibrary("sqlite3", .{ .use_pkg_config = .yes });
     decisions_proto_mod.addOptions("build_info", build_info);
     const decisions_proto_tests = b.addTest(.{ .root_module = decisions_proto_mod });
     const run_decisions_proto_tests = b.addRunArtifact(decisions_proto_tests);
@@ -354,6 +369,7 @@ pub fn build(b: *std.Build) void {
     messages_proto_mod.addImport("mini", test_mod);
     messages_proto_mod.addIncludePath(qjs_path);
     messages_proto_mod.linkLibrary(qjs_lib);
+    messages_proto_mod.linkSystemLibrary("sqlite3", .{ .use_pkg_config = .yes });
     messages_proto_mod.addOptions("build_info", build_info);
     const messages_proto_tests = b.addTest(.{ .root_module = messages_proto_mod });
     const run_messages_proto_tests = b.addRunArtifact(messages_proto_tests);
@@ -370,6 +386,7 @@ pub fn build(b: *std.Build) void {
     adaptive_mod.addImport("mini", test_mod);
     adaptive_mod.addIncludePath(qjs_path);
     adaptive_mod.linkLibrary(qjs_lib);
+    adaptive_mod.linkSystemLibrary("sqlite3", .{ .use_pkg_config = .yes });
     adaptive_mod.addOptions("build_info", build_info);
     const adaptive_tests = b.addTest(.{ .root_module = adaptive_mod });
     const run_adaptive_tests = b.addRunArtifact(adaptive_tests);
@@ -386,6 +403,7 @@ pub fn build(b: *std.Build) void {
     strip_thinking_mod.addImport("mini", test_mod);
     strip_thinking_mod.addIncludePath(qjs_path);
     strip_thinking_mod.linkLibrary(qjs_lib);
+    strip_thinking_mod.linkSystemLibrary("sqlite3", .{ .use_pkg_config = .yes });
     strip_thinking_mod.addOptions("build_info", build_info);
     const strip_thinking_tests = b.addTest(.{ .root_module = strip_thinking_mod });
     const run_strip_thinking_tests = b.addRunArtifact(strip_thinking_tests);
@@ -422,6 +440,7 @@ pub fn build(b: *std.Build) void {
     race_mod.addImport("mini", test_mod);
     race_mod.addIncludePath(qjs_path);
     race_mod.linkLibrary(qjs_lib);
+    race_mod.linkSystemLibrary("sqlite3", .{ .use_pkg_config = .yes });
     const race_exe = b.addExecutable(.{ .name = "test-subagent-wait-race", .root_module = race_mod });
     const run_race = b.addRunArtifact(race_exe);
     run_race.stdio = .inherit;

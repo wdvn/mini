@@ -96,6 +96,32 @@ pub const Ledger = struct {
         if (rc != c.SQLITE_OK) return error.SqliteExecFailed;
     }
 
+    /// Insert (or replace) the sessions row (idempotent per session_id).
+    pub fn upsertSession(self: *Ledger, session_id: []const u8, pid: i64, mode: []const u8) !void {
+        const sql = "INSERT OR IGNORE INTO sessions (session_id, pid, mode, started_at) VALUES (?1,?2,?3,?4);";
+        var stmt: ?*c.sqlite3_stmt = null;
+        if (c.sqlite3_prepare_v2(self.db, sql.ptr, -1, &stmt, null) != c.SQLITE_OK) return error.SqlitePrepareFailed;
+        defer _ = c.sqlite3_finalize(stmt);
+        _ = c.sqlite3_bind_text(stmt, 1, session_id.ptr, @intCast(session_id.len), c.SQLITE_TRANSIENT);
+        _ = c.sqlite3_bind_int64(stmt, 2, pid);
+        _ = c.sqlite3_bind_text(stmt, 3, mode.ptr, @intCast(mode.len), c.SQLITE_TRANSIENT);
+        _ = c.sqlite3_bind_int64(stmt, 4, utils.milliTimestamp());
+        if (c.sqlite3_step(stmt) != c.SQLITE_DONE) return error.SqliteStepFailed;
+    }
+
+    /// Insert (or replace) a turn row (idempotent per (session_id, turn_id)).
+    pub fn insertTurn(self: *Ledger, turn_id: i64, session_id: []const u8, user_prompt: ?[]const u8) !void {
+        const sql = "INSERT OR REPLACE INTO turns (turn_id, session_id, user_prompt, started_at) VALUES (?1,?2,?3,?4);";
+        var stmt: ?*c.sqlite3_stmt = null;
+        if (c.sqlite3_prepare_v2(self.db, sql.ptr, -1, &stmt, null) != c.SQLITE_OK) return error.SqlitePrepareFailed;
+        defer _ = c.sqlite3_finalize(stmt);
+        _ = c.sqlite3_bind_int64(stmt, 1, turn_id);
+        _ = c.sqlite3_bind_text(stmt, 2, session_id.ptr, @intCast(session_id.len), c.SQLITE_TRANSIENT);
+        if (user_prompt) |s| { _ = c.sqlite3_bind_text(stmt, 3, s.ptr, @intCast(s.len), c.SQLITE_TRANSIENT); } else { _ = c.sqlite3_bind_null(stmt, 3); }
+        _ = c.sqlite3_bind_int64(stmt, 4, utils.milliTimestamp());
+        if (c.sqlite3_step(stmt) != c.SQLITE_DONE) return error.SqliteStepFailed;
+    }
+
     /// Insert (or replace) an act row. created_at defaults to now if 0.
     pub fn insertAct(self: *Ledger, act_id: i64, turn_id: i64, stop_reason: ?[]const u8, ctx_tokens: ?i64) !void {
         const sql = "INSERT OR REPLACE INTO acts (act_id, turn_id, stop_reason, context_tokens, created_at) VALUES (?1, ?2, ?3, ?4, ?5);";

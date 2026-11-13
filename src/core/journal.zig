@@ -137,6 +137,8 @@ pub const ActJournal = struct {
     ledger: ?ledger_db.Ledger = null,
     /// Monotonic counter for obs_<turn>_<act>_<seq> within the current act.
     tool_seq: usize = 0,
+    /// Current turn index (set once per turn); mirrored into SQLite acts/tool_calls.
+    current_turn_id: usize = 0,
 
     pub fn init(alloc: Allocator, io: std.Io, file_path: []const u8) !ActJournal {
         const path_dup = try alloc.dupe(u8, file_path);
@@ -273,6 +275,18 @@ pub const ActJournal = struct {
         if (self.parent_path) |pp| self.alloc.free(pp);
     }
 
+    /// Begin a new turn: set turn id and reset the tool sequence counter.
+    pub fn setTurn(self: *ActJournal, turn_id: usize) void {
+        self.current_turn_id = turn_id;
+        self.tool_seq = 0;
+    }
+
+    /// Allocate the next observation id for the current act: obs_<turn>_<act>_<seq>.
+    pub fn nextObsId(self: *ActJournal, act_id: usize) ![]u8 {
+        self.tool_seq += 1;
+        return std.fmt.allocPrint(self.alloc, "obs_{d:0>3}_{d:0>3}_{d:0>2}", .{ self.current_turn_id, act_id, self.tool_seq });
+    }
+
     /// Record event to JSONL file and fsync.
     pub fn recordEvent(self: *ActJournal, io: std.Io, act_id: usize, event_type: ActEventType, desc: []const u8) !void {
         try self.appendEvent(io, .{
@@ -280,6 +294,17 @@ pub const ActJournal = struct {
             .event_type = event_type,
             .timestamp = utils.milliTimestamp(),
             .description = desc,
+        });
+    }
+
+    /// Record an event carrying a StateDelta (used for tool_completed etc.).
+    pub fn recordEventWithDelta(self: *ActJournal, io: std.Io, act_id: usize, event_type: ActEventType, desc: []const u8, delta: StateDelta) !void {
+        try self.appendEvent(io, .{
+            .act_id = act_id,
+            .event_type = event_type,
+            .timestamp = utils.milliTimestamp(),
+            .description = desc,
+            .delta = delta,
         });
     }
 
@@ -386,27 +411,28 @@ pub const ActJournal = struct {
 
         // Mirror into SQLite ledger (RFC 003) — best-effort, never block the turn.
         if (self.ledger) |*l| {
-            mirrorToSqlite(l, event) catch {};
+            mirrorToSqlite(l, event, self.current_turn_id) catch {};
         }
     }
 };
 
 /// Best-effort mirror of a journal event into the SQLite ledger.
 /// Maps event types to table inserts; ignores unknown/irrelevant types.
-fn mirrorToSqlite(l: *ledger_db.Ledger, event: ActEvent) !void {
+fn mirrorToSqlite(l: *ledger_db.Ledger, event: ActEvent, current_turn_id: usize) !void {
     const d = event.delta orelse return;
+    // Prefer explicit delta.turn_id; fall back to the journal's current turn.
+    const turn_id: i64 = if (d.turn_id) |t| @intCast(t) else @intCast(current_turn_id);
     switch (event.event_type) {
         .act_started => {
-            // Ensure the act row exists; turn_id from delta if present.
-            const turn_id: i64 = if (d.turn_id) |t| @intCast(t) else 0;
+            // Ensure sessions + turns rows exist (idempotent), then the act.
+            l.upsertSession("default", 0, "repl") catch {};
+            l.insertTurn(turn_id, "default", null) catch {};
             l.insertAct(@intCast(event.act_id), turn_id, null, null) catch {};
         },
         .act_completed => {
-            const turn_id: i64 = if (d.turn_id) |t| @intCast(t) else 0;
             l.insertAct(@intCast(event.act_id), turn_id, d.stop_reason, if (d.context_tokens) |c| @intCast(c) else null) catch {};
         },
         .tool_completed => {
-            const turn_id: i64 = if (d.turn_id) |t| @intCast(t) else 0;
             l.insertAct(@intCast(event.act_id), turn_id, null, null) catch {};
             const obs_id = d.obs_id orelse return;
             l.insertToolCall(.{

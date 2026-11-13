@@ -210,6 +210,8 @@ pub const AgentLoop = struct {
     last_backend_raw_error: ?[]u8 = null,
     /// Number of acts executed in the last turn.
     last_turn_acts: usize = 0,
+    /// Monotonic turn counter (1-based) for the SQLite ledger (RFC 003).
+    turn_counter: usize = 0,
     /// Completion tokens received in the last turn.
     last_turn_completion_tokens: usize = 0,
     /// Whether the previous act encountered an error (tool failure or JS error).

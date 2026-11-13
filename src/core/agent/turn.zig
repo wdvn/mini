@@ -648,7 +648,11 @@ fn executeSingleActAttempt(
     rate_limit_retries: *usize,
 ) !proto.ActTransition {
     self.current_act_attempt = nextActAttempt(self.current_act_attempt);
-    if (self.journal) |*j| j.recordEvent(self.io, act_id, .act_started, "Act started") catch {};
+    if (self.journal) |*j| j.recordEventWithDelta(self.io, act_id, .act_started, "Act started", .{
+        .act_id = act_id,
+        .file_snapshots = &.{},
+        .turn_id = j.current_turn_id,
+    }) catch {};
 
     const transition = self.executeStep(act_id, tool_defs, text_cb, think_cb) catch |e| {
         const resolution = try handleActError(
@@ -771,6 +775,11 @@ pub fn executeTurnWorker(
     defer hooks_mod.dispatch(turn_alloc, self.io, .{ .event = "post-response", .user_prompt = user_text });
 
     const tool_defs = try prepareTurnState(self, turn_alloc, user_text, images);
+
+    // Begin a new turn in the journal (turn id = monotonic per session).
+    // Must run AFTER prepareTurnState, which lazily initializes the journal.
+    self.turn_counter += 1;
+    if (self.journal) |*j| j.setTurn(self.turn_counter);
 
     // In deferred mode the tool list is re-resolved at the start of
     // every act, so tools promoted by earlier acts (tool_search hits, actual

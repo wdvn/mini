@@ -367,6 +367,32 @@ pub fn postProcessToolResult(
     } else truncated;
 
     try results.append(self.alloc, .{ .tool_use_id = tu.id, .content = final_content, .is_error = is_err });
+
+    // Emit tool_completed to the journal (mirrors into SQLite ledger, RFC 003).
+    if (self.journal) |*j| {
+        const obs_id = j.nextObsId(act_id) catch null;
+        defer if (obs_id) |o| self.alloc.free(o);
+        // Summary: first line + line count (kept short; full output stays in history).
+        var line_count: usize = 1;
+        for (result) |ch| if (ch == '\n') { line_count += 1; };
+        const first_line_end = std.mem.indexOfScalar(u8, result, '\n') orelse result.len;
+        const summary = std.fmt.allocPrint(self.alloc, "{s} ({d} lines, {d} bytes){s}", .{
+            result[0..first_line_end],
+            line_count,
+            result.len,
+            if (is_err) " [error]" else "",
+        }) catch null;
+        defer if (summary) |s| self.alloc.free(s);
+        j.recordEventWithDelta(self.io, act_id, .tool_completed, "Tool completed", .{
+            .act_id = act_id,
+            .file_snapshots = &.{},
+            .tool_name = tu.name,
+            .tool_use_id = tu.id,
+            .obs_id = obs_id,
+            .summary = summary,
+        }) catch {};
+    }
+
     if (!is_err and loop_monitor.isReadOnlyTool(tu.name)) {
         self.storeToolCache(tu.name, loop_monitor.fuzzyArgsHash(tu.input_json), truncated) catch {};
     }

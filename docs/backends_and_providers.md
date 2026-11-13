@@ -76,7 +76,7 @@ The Claude client (`src/backends/claude.zig`) communicates with Anthropic's Mess
 
 ### 3.1. Extended Thinking Support
 
-When `MINI_THINKING_BUDGET_TOKENS` is configured:
+When `MINI_THINKING_BUDGET` (`thinking_budget_tokens` in `config.json`, minimum `1024`) is configured:
 - The client injects the `thinking` object with the specified token budget into the request.
 - Automatically locks the request `temperature` to `1.0` (mandated by Anthropic when thinking is active).
 - Processes `thinking_delta` stream events, routing them directly to the `TurnRenderer` thinking display in the terminal.

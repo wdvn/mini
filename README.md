@@ -334,19 +334,19 @@ Key groups accepted by the loader (`src/core/config/types.zig` → `JsonConfig`)
 | Group | Keys |
 |---|---|
 | **Unified provider** (preferred) | `mini_llm_url`, `mini_llm_api_key`, `mini_model`, `mini_provider`, `mini_protocol`, `mini_provider_js` |
-| **OpenAI-compatible** | `openai_compat_url`, `openai_compat_api_key`, `openai_compat_api_header`, `openai_compat_model`, `openai_compat_provider`, `openai_compat_provider_js`, `openai_compat_use_completion_tokens`, `openai_protocol` |
+| **OpenAI-compatible** | `openai_compat_url`, `openai_compat_api_key`, `openai_compat_api_header`, `openai_compat_model`, `openai_compat_provider`, `openai_provider`, `openai_compat_provider_js`, `openai_compat_use_completion_tokens`, `openai_protocol` |
 | **Anthropic / Ollama** | `anthropic_api_key`, `claude_model`, `ollama_host`, `ollama_model` |
 | **Agent & tools** | `execution_mode`, `max_tokens`, `tool_allowlist`, `tool_blocklist`, `deferred_tool_loading` |
 | **Reasoning** | `reasoning_effort`, `reasoning_effort_disabled`, `reasoning_max_tokens`, `thinking_budget_tokens`, `thinking_temperature`, `dynamic_thinking_enabled`, `drop_thinking_in_history`, `slow_turn_threshold_secs`, `max_tokens_continue_cap` |
-| **MemAct & PGraph** | `memact_enabled`, `context_window`, `ctx_safety_margin`, `ctx_compact_threshold`, `memact_top_k`, `memact_memory_budget`, `memact_extract`, `memact_expansion`, `memory_dir`, `memact_pg_enabled`, `memact_pg_h`, `memact_pg_w`, `memact_pg_auto_populate` |
+| **MemAct & PGraph** | `memact_enabled`, `context_window`, `ctx_safety_margin`, `ctx_compact_threshold`, `memact_top_k`, `memact_memory_budget`, `memact_extract`, `memact_expansion`, `memory_dir`, `memact_pg_enabled`, `memact_pg_advisory`, `memact_pg_h`, `memact_pg_w`, `memact_pg_auto_populate` |
 | **Loop & budget** | `budget_max_tokens`, `action_loop_consecutive_cap`, `action_loop_window_cap`, `action_loop_readonly_warn_cap`, `action_loop_readonly_trip_cap`, `action_loop_macro_cycle_cap`, `action_loop_orbit_cap`, `action_loop_display` |
-| **Planning & watchdog** | `enable_structured_planning`, `plan_drift_detection`, `plan_max_steps`, `plans_dir`, `plan_verification_gate`, `plan_approval_gate`, `plan_subagent_dispatch`, `plan_review_gate`, `act_timeout_secs`, `watchdog_tracking_interval_s`, `watchdog_recap_interval`, `watchdog_interval_ms` |
+| **Planning & watchdog** | `enable_structured_planning`, `plan_drift_detection`, `plan_max_steps`, `plans_dir`, `prompt_enforcement_enabled`, `plan_verification_gate`, `plan_approval_gate`, `post_compact_reinject`, `plan_subagent_dispatch`, `plan_review_gate`, `act_timeout_secs`, `watchdog_tracking_interval_s`, `watchdog_recap_interval`, `watchdog_interval_ms` |
 | **MCP / hooks / history / session** | `mcp_config`, `hook_command`, `hooks_config_path`, `history_enabled`, `session_id`, `session_file` |
-| **Media** | `image_input_enabled`, `image_input_max_per_turn`, `image_input_max_bytes`, `image_gen_enabled`, `image_gen_model`, `image_gen_size`, `video_gen_enabled`, `video_gen_model`, `media_output_dir`, `video_poll_timeout_secs` |
+| **Media** | `image_input_enabled`, `image_input_max_per_turn`, `image_input_max_bytes`, `image_gen_enabled`, `image_gen_provider`, `image_gen_model`, `image_gen_size`, `video_gen_enabled`, `video_gen_provider`, `video_gen_model`, `media_output_dir`, `video_poll_timeout_secs` |
 
 Notes:
 - `~/.mini/config.json` is initialized by `./scripts/setup_home_mini.sh` (template written to `~/.mini/config.json.example`).
-- Every JSON key maps 1:1 to an environment variable in `src/core/config/dotenv.zig`; shell variables always win over JSON values.
+- Every JSON key maps 1:1 to an environment variable in `src/core/config/dotenv.zig` (full table: [Configuration Guide](docs/configuration.md#2-environment-variables-reference)). Implicitly loaded JSON (`.agent/config.json`, `~/.mini/config.json`) only fills gaps, so shell variables win; an explicit `--config <path>` file is the exception and overrides the shell.
 - Provider-specific defaults can be split into `~/.mini/providers/<name>.json` (`name`, `url`, `api_key`, `model`, `protocol`, `reasoning_field`, `echo_policy`, `thinking_tags`).
 
 ### Project Settings (`.agent/config.json`)

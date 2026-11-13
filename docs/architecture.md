@@ -176,7 +176,7 @@ The configuration subsystem enforces a clean two-tier separation between user-wi
 - **Global Tier (`~/.mini/`)**: Holds user-wide credentials and default runtime options (`~/.mini/config.json`), universal behavioral guidelines (`~/.mini/AGENTS.md`), global skills (`~/.mini/skills/`), and persistent stores (`memory/`, `tasks/`, `cas/`, `sessions/`).
 - **Project Workspace Tier (`<workspace_root>/` & `.agent/`)**:
   - Automatically identifies repository root via `MINI_WORKSPACE_ROOT`, `MINI_AGENT_FOLDER`, or markers (`build.zig`, `package.json`, `Cargo.toml`, `go.mod`).
-  - Reads project environment (`./.env`, `.agent/.env`) and project options (`.agent/config.json`), overriding global values.
+  - Reads project options (`.agent/config.json`), overriding global values. Workspace dotenv files (`./.env`, `.agent/.env`) are not read.
   - Implements **additive rule inheritance**: Aggregates `<workspace_root>/AGENTS.md` + `.agent/AGENTS.md` + `~/.mini/AGENTS.md` into `<RULE[AGENTS.md]>` in the system prompt.
   - Prioritizes project skills (`.agent/skills/`), overriding global skills with matching names.
   - Partitions long-term memory and knowledge graphs by workspace root hash (`~/.mini/memory/<project_hash>/`).

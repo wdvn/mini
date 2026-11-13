@@ -286,12 +286,12 @@ Within interactive REPL mode, commands start with `/`:
 | Scope | Location | Role & Contents | Precedence & Overrides |
 |---|---|---|---|
 | **Global Level** | `~/.mini/`<br>(or `$MINI_HOME`) | Machine-wide user credentials & settings (`config.json`), universal rules (`AGENTS.md`), global skills (`skills/`), custom slash commands (`commands/`), and persistent stores (`memory/`, `tasks/`, `cas/`, `sessions/`). | Serves as user defaults across all projects. |
-| **Project Workspace** | `<workspace_root>/`<br>`.agent/` | Project environment (`./.env`, `.agent/.env`), repository settings (`.agent/config.json`), project instructions (`AGENTS.md`, `.agent/AGENTS.md`), project skills (`.agent/skills/`), and custom commands (`.agent/commands/`). | **Overrides Global**: Project settings & skills override global counterparts. Rules (`AGENTS.md`) are **concatenated / inherited**. |
+| **Project Workspace** | `<workspace_root>/`<br>`.agent/` | Repository settings (`.agent/config.json`), project instructions (`AGENTS.md`, `.agent/AGENTS.md`), project skills (`.agent/skills/`), and custom commands (`.agent/commands/`). | **Overrides Global**: Project settings & skills override global counterparts. Rules (`AGENTS.md`) are **concatenated / inherited**. |
 
 ### Key Inheritance & Resolution Rules
 
 - **Settings Overrides**: Keys in `.agent/config.json` override keys in `~/.mini/config.json`.
-- **Environment Overrides**: `<workspace_root>/.env` and `.agent/.env` take precedence over default global settings in `~/.mini/config.json`. Active shell environment variables take absolute priority over all `.env` and `config.json` files.
+- **Environment Overrides**: Active shell environment variables take absolute priority over all `config.json` files and dotenv files. Workspace dotenv files (`./.env`, `.agent/.env`) are **not** read; use `.agent/config.json` for project settings.
 - **Rule Inheritance (`AGENTS.md`)**: Rules are **additive**. The agent aggregates `<workspace_root>/AGENTS.md` + `.agent/AGENTS.md` + `~/.mini/AGENTS.md` directly into the system prompt.
 - **Skills Precedence**: A project skill in `.agent/skills/<name>/` completely overrides a global skill of the same name in `~/.mini/skills/<name>/`.
 - **Storage Isolation**: Long-term memory and procedural graphs (`~/.mini/memory/<project_hash>/`) are partitioned by the SHA-256 hash of the workspace directory.
@@ -300,7 +300,7 @@ Within interactive REPL mode, commands start with `/`:
 
 ## Configuration Cheatsheet
 
-Configuration values resolve hierarchically: **CLI Flags** > **`--config <path>`** > **Shell Environment** > **`$MINI_ENV_FILE`** > **`<workspace_root>/.env`** > **`.agent/.env`** > **`.agent/config.json`** > **`~/.mini/config.json`** > **Defaults**.
+Configuration values resolve hierarchically: **CLI Flags** > **`--config <path>`** > **Shell Environment** > **`$MINI_ENV_FILE`** > **`.agent/config.json`** > **`~/.mini/config.json`** > **Defaults**.
 
 ### Global Configuration (`~/.mini/config.json`)
 
@@ -349,19 +349,18 @@ Notes:
 - Every JSON key maps 1:1 to an environment variable in `src/core/config/dotenv.zig`; shell variables always win over JSON values.
 - Provider-specific defaults can be split into `~/.mini/providers/<name>.json` (`name`, `url`, `api_key`, `model`, `protocol`, `reasoning_field`, `echo_policy`, `thinking_tags`).
 
-### Project Environment Overrides (`./.env` or `.agent/.env`)
+### Project Settings (`.agent/config.json`)
 
-```ini
-# Project-specific AI model override
-OPENAI_COMPAT_MODEL=gpt-4o-mini
+Project-level settings live in `.agent/config.json` (workspace dotenv files are no longer read):
 
-# Agent Behavior
-MINI_EXECUTION_MODE=auto
-MINI_MAX_TOKENS=8192
-MINI_DYNAMIC_THINKING=1
-
-# Tool Policy
-MINI_TOOL_ALLOWLIST=bash,file_read,file_write,file_edit,glob,grep
+```json
+{
+  "openai_compat_model": "gpt-4o-mini",
+  "execution_mode": "auto",
+  "max_tokens": 8192,
+  "dynamic_thinking_enabled": true,
+  "tool_allowlist": "bash,file_read,file_write,file_edit,glob,grep"
+}
 ```
 
 Exhaustive configuration reference & JSON schema: [Configuration Guide](docs/configuration.md).

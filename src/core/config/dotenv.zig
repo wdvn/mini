@@ -11,15 +11,17 @@ const JsonProviderConfig = types_mod.JsonProviderConfig;
 
 /// Loads environment variables from .env files in priority order:
 ///   1. $MINI_ENV_FILE — explicit path
-///   2. ./.env         — current directory
-///   3. .agent/.env    — agent directory
-///   4. ~/.mini/.env   — user-level (legacy fallback; preferred: ~/.mini/config.json)
+///   2. ~/.mini/.env   — user-level (legacy fallback; preferred: ~/.mini/config.json)
+///
+/// Workspace-level dotenv files (`<workspace_root>/.env`, `<workspace_root>/.agent/.env`)
+/// are intentionally NOT read: project settings belong in `.agent/config.json`, which keeps
+/// a single, documented source of truth per scope.
 pub fn loadDotEnvFiles(env_map: *std.process.Environ.Map, io: std.Io, home: ?[]const u8) void {
     // PSEUDOCODE:
-    // 1. Gather candidate .env paths: MINI_ENV_FILE, .env, MINI_AGENT_FOLDER/.env, MINI_HOME/.env
+    // 1. Gather candidate .env paths: MINI_ENV_FILE, MINI_HOME/.env (or ~/.mini/.env)
     // 2. Call tryLoadFile on each existing candidate
-    var paths: [4][512]u8 = undefined;
-    var path_lens: [4]usize = .{ 0, 0, 0, 0 };
+    var paths: [2][512]u8 = undefined;
+    var path_lens: [2]usize = .{ 0, 0 };
     var n: usize = 0;
 
     if (env_map.get("MINI_ENV_FILE")) |explicit| {
@@ -27,19 +29,6 @@ pub fn loadDotEnvFiles(env_map: *std.process.Environ.Map, io: std.Io, home: ?[]c
             @memcpy(paths[n][0..explicit.len], explicit);
             path_lens[n] = explicit.len;
             n += 1;
-        }
-    }
-
-    const dot_env = ".env";
-    @memcpy(paths[n][0..dot_env.len], dot_env);
-    path_lens[n] = dot_env.len;
-    n += 1;
-
-    if (env_map.get("MINI_AGENT_FOLDER")) |agent_dir| {
-        if (agent_dir.len > 0) {
-            const p = std.fmt.bufPrint(&paths[n], "{s}/.env", .{agent_dir}) catch "";
-            path_lens[n] = p.len;
-            if (p.len > 0) n += 1;
         }
     }
 

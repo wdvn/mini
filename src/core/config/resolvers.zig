@@ -41,7 +41,7 @@ pub fn resolveBackendSettings(env_map: *const std.process.Environ.Map) !BackendS
             \\  MINI_PROVIDER=generic (optional, auto-detected from URL)
             \\  ANTHROPIC_API_KEY=sk-ant-...
             \\
-            \\Or create a .env file in the current directory.
+            \\Or add them to ~/.mini/config.json (or .agent/config.json for this project).
             \\
         , .{});
         return error.MissingBackend;

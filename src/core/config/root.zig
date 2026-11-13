@@ -294,3 +294,52 @@ test "explicit config file leaves unrelated env vars untouched" {
     try std.testing.expectEqualStrings("1234", env_map.get("MINI_MAX_TOKENS").?);
     try std.testing.expectEqualStrings("shell-model", env_map.get("OPENAI_COMPAT_MODEL").?);
 }
+
+test "loadDotEnvFiles ignores workspace-level .env files" {
+    // PSEUDOCODE:
+    // 1. Create a workspace with .env and .agent/.env, and an isolated MINI_HOME/.env.
+    // 2. Point MINI_AGENT_FOLDER at the workspace and run the loader.
+    // 3. Only the MINI_HOME dotenv may be applied; both workspace files must be ignored.
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    const tmp_dir = "/tmp/test_mini_dotenv_scope";
+    const cwd = std.Io.Dir.cwd();
+    cwd.createDirPath(io, tmp_dir) catch {};
+    defer cwd.deleteTree(io, tmp_dir) catch {};
+
+    // Isolated global dir, so the developer's real ~/.mini/.env cannot interfere.
+    const home_dir = "/tmp/test_mini_dotenv_scope/home";
+    try cwd.createDirPath(io, home_dir);
+    const ws_dir = "/tmp/test_mini_dotenv_scope/ws";
+    try cwd.createDirPath(io, ws_dir);
+    const ws_agent_dir = "/tmp/test_mini_dotenv_scope/ws/.agent";
+    try cwd.createDirPath(io, ws_agent_dir);
+
+    {
+        const f = try cwd.createFile(io, "/tmp/test_mini_dotenv_scope/home/.env", .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io, "DOTENV_SCOPE_GLOBAL=from-home\n");
+    }
+    {
+        const f = try cwd.createFile(io, "/tmp/test_mini_dotenv_scope/ws/.env", .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io, "DOTENV_SCOPE_WORKSPACE=from-workspace\n");
+    }
+    {
+        const f = try cwd.createFile(io, "/tmp/test_mini_dotenv_scope/ws/.agent/.env", .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io, "DOTENV_SCOPE_AGENT=from-agent\n");
+    }
+
+    var env_map = std.process.Environ.Map.init(alloc);
+    defer env_map.deinit();
+    try env_map.put("MINI_HOME", home_dir);
+    try env_map.put("MINI_AGENT_FOLDER", ws_agent_dir);
+
+    loadDotEnvFiles(&env_map, io, null);
+
+    try std.testing.expectEqualStrings("from-home", env_map.get("DOTENV_SCOPE_GLOBAL").?);
+    try std.testing.expectEqual(@as(?[]const u8, null), env_map.get("DOTENV_SCOPE_WORKSPACE"));
+    try std.testing.expectEqual(@as(?[]const u8, null), env_map.get("DOTENV_SCOPE_AGENT"));
+}

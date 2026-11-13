@@ -2,7 +2,7 @@
 
 ## 1. Two-Tier Configuration Architecture: Global vs. Project
 
-`mini-agent` uses a two-tier configuration hierarchy that cleanly separates machine-wide user defaults from repository-specific settings. All global settings (including API keys, model selections, and agent parameters) are unified into `~/.mini/config.json`, while project-specific settings and instructions reside in `.agent/` and project dotenv files.
+`mini-agent` uses a two-tier configuration hierarchy that cleanly separates machine-wide user defaults from repository-specific settings. All global settings (including API keys, model selections, and agent parameters) are unified into `~/.mini/config.json`, while project-specific settings and instructions reside in `.agent/` (`.agent/config.json`). Workspace dotenv files (`./.env`, `.agent/.env`) are not read.
 
 ```
 ┌────────────────────────────────────────────────────────────────────────┐
@@ -17,7 +17,6 @@
                                     ▼
 ┌────────────────────────────────────────────────────────────────────────┐
 │ Project Workspace Level (<workspace_root>/ & .agent/)                  │
-│  - Project environment overrides (./.env, .agent/.env)                 │
 │  - Project runtime settings (.agent/config.json)                       │
 │  - Project guidelines & conventions (AGENTS.md, .agent/AGENTS.md)      │
 │  - Project-specific skills (.agent/skills/ -> overrides global)        │
@@ -38,7 +37,7 @@
 | Component | Global Level (`~/.mini/`) | Project Workspace Level (`.agent/` & `<root>/`) | Precedence & Inheritance Behavior |
 |---|---|---|---|
 | **Configuration File** | `~/.mini/config.json` | `.agent/config.json` | **Override**: Settings in `.agent/config.json` override keys in `~/.mini/config.json`. |
-| **Environment (`.env`)** | *(Merged into `~/.mini/config.json`)* | `<workspace_root>/.env`<br>`.agent/.env` | **Override**: Project `.env` values override Global `config.json`. Shell variables take absolute precedence over both. |
+| **Environment (`.env`)** | `$MINI_ENV_FILE`, then `~/.mini/.env` (legacy) | *(not read)* | **Global only**: Workspace dotenv files are no longer loaded. Use `.agent/config.json` for project settings; shell variables take absolute precedence. |
 | **Instructions (`AGENTS.md`)** | `~/.mini/AGENTS.md` | `<workspace_root>/AGENTS.md`<br>`.agent/AGENTS.md` | **Additive / Concatenated**: All files are read and appended together into `<RULE[AGENTS.md]>` in the system prompt. |
 | **Skills Library** | `~/.mini/skills/<name>/` | `.agent/skills/<name>/` | **Override**: Skills in `.agent/skills/` with matching names completely override global skills of the same name. |
 | **Slash Commands** | `~/.mini/commands/<name>.md` | `.agent/commands/<name>.md` | **Registered**: Project commands become `/<name>` in REPL; global commands serve as defaults. |
@@ -55,16 +54,15 @@ When resolving configuration settings, `mini-agent` evaluates sources in the fol
 1. **CLI Arguments**: Command-line flags (e.g. `--model`, `--mode`, `--session`) take absolute precedence.
 2. **Explicit JSON Config File**: File passed via `--config <path>` (or `MINI_CONFIG_FILE`). Because it is requested from the command line, its keys **override** shell environment variables.
 3. **Shell Environment Variables**: Variables explicitly exported in the current shell process (`export OPENAI_COMPAT_URL=...`).
-4. **Explicit Dotenv File**: File specified via `MINI_ENV_FILE` or `--env-file`.
-5. **Project Workspace Dotenv**: Local `./.env` in the current working directory.
-6. **Project Agent Dotenv**: `.agent/.env` in the workspace.
-7. **Project JSON Configuration**: `.agent/config.json` in the active workspace.
-8. **Global User Configuration**: `~/.mini/config.json` (unifies all global defaults and credentials).
-9. **Provider Profiles**: Active provider JSON defaults from `~/.mini/providers/<name>.json` or builtin definitions.
-10. **Hardcoded Defaults**: Safe fallbacks defined in `src/core/config/types.zig`.
+4. **Explicit Dotenv File**: File specified via `MINI_ENV_FILE`.
+5. **Project JSON Configuration**: `.agent/config.json` in the active workspace.
+6. **Global User Configuration**: `~/.mini/config.json` (unifies all global defaults and credentials).
+7. **Global Legacy Dotenv**: `~/.mini/.env` (only when `MINI_HOME` / `HOME` is set; superseded by `config.json`).
+8. **Provider Profiles**: Active provider JSON defaults from `~/.mini/providers/<name>.json` or builtin definitions.
+9. **Hardcoded Defaults**: Safe fallbacks defined in `src/core/config/types.zig`.
 
 > [!NOTE]
-> Implicitly discovered sources (`.env`, `.agent/config.json`, `~/.mini/config.json`) only fill gaps: environment variables already present in the active shell are **never overwritten** by them. The sole exception is the explicitly requested `--config <path>` file, which outranks the shell environment because it is a command-line request. Configuration files that cannot be opened, are empty, or contain invalid JSON are reported as warnings on stderr instead of being skipped silently.
+> Implicitly discovered sources (`.agent/config.json`, `~/.mini/config.json`, `~/.mini/.env`) only fill gaps: environment variables already present in the active shell are **never overwritten** by them. The sole exception is the explicitly requested `--config <path>` file, which outranks the shell environment because it is a command-line request. Configuration files that cannot be opened, are empty, or contain invalid JSON are reported as warnings on stderr instead of being skipped silently.
 
 ---
 

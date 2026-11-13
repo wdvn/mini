@@ -283,3 +283,71 @@ pub fn addSystemErrorObservation(self: *History, err_msg: []const u8) !void {
     // Must be .user so LLM can read as an observation
     try self.msgs.append(self.alloc, .{ .role = .user, .content = blocks, .tier = .recent });
 }
+
+/// Proactive observation aging (issue #4).
+/// Masks old `tool_result` blocks whose content exceeds `threshold_lines` and
+/// that fall outside the last `retention_turns` messages, replacing their body
+/// with a concise summary. Non-tool messages and short outputs are left untouched.
+///
+/// PSEUDOCODE:
+/// 1. If history shorter than retention window, no-op.
+/// 2. Compute the start index of the retained tail (last `retention_turns` messages).
+/// 3. For each message before that index, walk its content blocks.
+/// 4. For each `.tool_result` whose content line count > threshold, rebuild the
+///    content array with the body replaced by a summary marker.
+pub fn maskOlderObservations(
+    self: *History,
+    retention_turns: usize,
+    threshold_lines: usize,
+) !void {
+    if (self.msgs.items.len <= retention_turns) return;
+    const cutoff = self.msgs.items.len - retention_turns;
+
+    for (self.msgs.items[0..cutoff]) |*msg| {
+        // Quick skip: no tool_result blocks with content to mask.
+        var needs_rebuild = false;
+        for (msg.content) |block| {
+            if (block == .tool_result and block.tool_result.content.len > 0) {
+                needs_rebuild = true;
+                break;
+            }
+        }
+        if (!needs_rebuild) continue;
+
+        // Rebuild the content array, masking long tool_result bodies.
+        const new_blocks = try self.alloc.alloc(proto.ContentBlock, msg.content.len);
+        errdefer self.alloc.free(new_blocks);
+        for (msg.content, 0..) |block, i| {
+            if (block != .tool_result or block.tool_result.content.len == 0) {
+                new_blocks[i] = block;
+                continue;
+            }
+            var lines: usize = 1;
+            for (block.tool_result.content) |c| {
+                if (c == '\n') lines += 1;
+            }
+            if (lines <= threshold_lines) {
+                new_blocks[i] = block;
+                continue;
+            }
+            // Mask: free old body, replace with summary marker.
+            var summary_buf: [128]u8 = undefined;
+            const summary = std.fmt.bufPrint(
+                &summary_buf,
+                "[Output truncated: {d} lines omitted, {d} bytes — re-run or read source for full output]",
+                .{ lines, block.tool_result.content.len },
+            ) catch "[Output truncated: output too large]";
+            const masked = try self.alloc.dupe(u8, summary);
+            self.alloc.free(block.tool_result.content);
+            new_blocks[i] = .{ .tool_result = .{
+                .tool_use_id = block.tool_result.tool_use_id,
+                .content = masked,
+                .is_error = block.tool_result.is_error,
+            } };
+        }
+        // Swap in the rebuilt array; release only the container (non-masked blocks
+        // are shared by value; their owned slices are freed by History.deinit).
+        self.alloc.free(msg.content);
+        msg.content = new_blocks;
+    }
+}

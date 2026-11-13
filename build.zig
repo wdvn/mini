@@ -173,6 +173,21 @@ pub fn build(b: *std.Build) void {
     const test_skills_lazy_step = b.step("test-skills-lazy", "Run lazy skill index tests only");
     test_skills_lazy_step.dependOn(&run_skills_lazy_tests.step);
 
+    // 3c1c. Observation masking testcases (issue #4)
+    const obs_mask_mod = b.createModule(.{
+        .root_source_file = b.path("testcases/test_observation_masking.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    obs_mask_mod.addImport("mini", test_mod);
+    obs_mask_mod.addIncludePath(qjs_path);
+    obs_mask_mod.linkLibrary(qjs_lib);
+    const obs_mask_tests = b.addTest(.{ .root_module = obs_mask_mod });
+    const run_obs_mask_tests = b.addRunArtifact(obs_mask_tests);
+    const test_obs_mask_step = b.step("test-obs-mask", "Run observation masking tests only");
+    test_obs_mask_step.dependOn(&run_obs_mask_tests.step);
+
     // 3c2. Hook dispatcher tool_id testcases
     const hook_tool_id_mod = b.createModule(.{
         .root_source_file = b.path("testcases/test_hook_tool_id.zig"),
@@ -407,6 +422,7 @@ pub fn build(b: *std.Build) void {
     test_unit_step.dependOn(&run_ws_ctx_tests.step);
     test_unit_step.dependOn(&run_deferred_tests.step);
     test_unit_step.dependOn(&run_skills_lazy_tests.step);
+    test_unit_step.dependOn(&run_obs_mask_tests.step);
     test_unit_step.dependOn(&run_connect_tests.step);
     test_unit_step.dependOn(&run_leak_tests.step);
     test_unit_step.dependOn(&run_capabilities_tests.step);

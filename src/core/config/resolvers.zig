@@ -192,6 +192,9 @@ pub const ReasoningAndMediaSettings = struct {
     max_tokens_continue_cap: usize,
     dynamic_thinking_enabled: bool,
     drop_thinking_in_history: bool,
+    enable_proactive_observation_pruning: bool,
+    observation_prune_threshold_lines: usize,
+    observation_retention_turns: usize,
     image_input_enabled: bool,
     image_input_max_per_turn: u8,
     image_input_max_bytes: usize,
@@ -258,6 +261,9 @@ pub fn resolveReasoningAndMediaSettings(env_map: *const std.process.Environ.Map,
         .max_tokens_continue_cap = if (env_map.get("MINI_MAX_TOKENS_CONTINUE_CAP")) |s| std.fmt.parseInt(usize, s, 10) catch 3 else 3,
         .dynamic_thinking_enabled = if (env_map.get("MINI_DYNAMIC_THINKING")) |v| !std.mem.eql(u8, v, "0") and !std.mem.eql(u8, v, "false") else true,
         .drop_thinking_in_history = if (env_map.get("MINI_DROP_THINKING_IN_HISTORY")) |v| !std.mem.eql(u8, v, "0") and !std.mem.eql(u8, v, "false") else true,
+        .enable_proactive_observation_pruning = if (env_map.get("MINI_ENABLE_OBSERVATION_PRUNING")) |v| !std.mem.eql(u8, v, "0") and !std.mem.eql(u8, v, "false") else true,
+        .observation_prune_threshold_lines = if (env_map.get("MINI_OBSERVATION_PRUNE_THRESHOLD_LINES")) |s| std.fmt.parseInt(usize, s, 10) catch 30 else 30,
+        .observation_retention_turns = if (env_map.get("MINI_OBSERVATION_RETENTION_TURNS")) |s| std.fmt.parseInt(usize, s, 10) catch 1 else 1,
         .image_input_enabled = if (env_map.get("MINI_IMAGE_INPUT_ENABLED")) |v| !std.mem.eql(u8, v, "0") and !std.mem.eql(u8, v, "false") else true,
         .image_input_max_per_turn = if (env_map.get("MINI_IMAGE_INPUT_MAX_PER_TURN")) |s| std.fmt.parseInt(u8, s, 10) catch 5 else 5,
         .image_input_max_bytes = if (env_map.get("MINI_IMAGE_INPUT_MAX_BYTES")) |s| std.fmt.parseInt(usize, s, 10) catch 10 * 1024 * 1024 else 10 * 1024 * 1024,
@@ -430,6 +436,9 @@ pub fn applyReasoningMediaPlanningToConfig(
     cfg.max_tokens_continue_cap = r.max_tokens_continue_cap;
     cfg.dynamic_thinking_enabled = r.dynamic_thinking_enabled;
     cfg.drop_thinking_in_history = r.drop_thinking_in_history;
+    cfg.enable_proactive_observation_pruning = r.enable_proactive_observation_pruning;
+    cfg.observation_prune_threshold_lines = r.observation_prune_threshold_lines;
+    cfg.observation_retention_turns = r.observation_retention_turns;
     cfg.image_input_enabled = r.image_input_enabled;
     cfg.image_input_max_per_turn = r.image_input_max_per_turn;
     cfg.image_input_max_bytes = r.image_input_max_bytes;

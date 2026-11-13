@@ -133,6 +133,7 @@ pub const History = struct {
     pub const addSystemErrorObservation = append.addSystemErrorObservation;
     pub const popLast = append.popLast;
     pub const truncate = append.truncate;
+    pub const maskOlderObservations = append.maskOlderObservations;
     pub const compact = compact_mod.compact;
     pub const needsCompaction = compact_mod.needsCompaction;
     pub const compactWithSummary = compact_mod.compactWithSummary;

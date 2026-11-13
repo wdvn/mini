@@ -1119,6 +1119,15 @@ fn prepareStepInputMessages(
     input_msgs_count: *usize,
 ) !GuidanceProgressContext {
     _ = self.backend.sanitizeHistory(&self.history);
+    // Issue #4: proactive observation aging — mask old tool_result bodies before
+    // the payload is built, so history-driven context bloat is bounded without
+    // waiting for a reactive context-limit error.
+    if (self.config.enable_proactive_observation_pruning) {
+        self.history.maskOlderObservations(
+            self.config.observation_retention_turns,
+            self.config.observation_prune_threshold_lines,
+        ) catch {};
+    }
     input_msgs_count.* = self.history.len();
     const input_msgs = self.history.messages()[0..input_msgs_count.*];
     try temp_msgs.appendSlice(self.alloc, input_msgs);

@@ -547,16 +547,25 @@ fn budgetMsNow() i64 {
 fn sendRequestBody(req: *std.http.Client.Request, body: ?[]const u8) !void {
     // PSEUDOCODE:
     // 1. If body is non-empty, set content-length, write body unflushed, end, and flush
-    // 2. Otherwise dispatch bodiless request
-    if (body) |b| {
-        if (b.len > 0) {
-            req.transfer_encoding = .{ .content_length = b.len };
+    // 2. Otherwise dispatch bodiless request — but only for methods that carry no
+    //    body; for POST/PUT/PATCH/DELETE an empty body must still be sent with a
+    //    content-length: 0 header (std asserts !requestHasBody() inside sendBodiless).
+    const payload = if (body) |b| b else "";
+    if (req.method.requestHasBody()) {
+        if (payload.len > 0) {
+            req.transfer_encoding = .{ .content_length = payload.len };
             var req_body = try req.sendBodyUnflushed(&.{});
-            try req_body.writer.writeAll(b);
+            try req_body.writer.writeAll(payload);
             try req_body.end();
             try req.connection.?.flush();
             return;
         }
+        // Body-bearing method with empty body → send explicit content-length: 0.
+        req.transfer_encoding = .{ .content_length = 0 };
+        var req_body = try req.sendBodyUnflushed(&.{});
+        try req_body.end();
+        try req.connection.?.flush();
+        return;
     }
     try req.sendBodiless();
 }
@@ -1379,6 +1388,48 @@ test "fetch POST: send body + custom headers, server receives complete" {
     try testing.expect(std.mem.indexOf(u8, req, "x-trace-id: abc-123") != null or
         std.mem.indexOf(u8, req, "X-Trace-Id: abc-123") != null);
     try testing.expect(std.mem.endsWith(u8, req, "{\"name\":\"test item\",\"qty\":3}"));
+}
+
+test "fetch POST: empty/null body sends content-length 0 (no sendBodiless panic)" {
+    // Regression: body-bearing methods (POST/PUT/PATCH/DELETE) with a null or
+    // empty body must NOT fall through to sendBodiless() — std asserts
+    // !method.requestHasBody() there and panics/aborts the process.
+    const alloc = testing.allocator;
+    const io = testing.io;
+
+    const response =
+        "HTTP/1.1 200 OK\r\n" ++
+        "content-length: 2\r\n" ++
+        "\r\n" ++
+        "ok";
+
+    var h = try FetchHarness.init(io, response, 1);
+    defer h.deinit();
+    try h.start();
+
+    const u = try h.url(alloc, "/api/search");
+    defer alloc.free(u);
+
+    // body = null  → must still succeed (previously crashed)
+    var res = fetch(alloc, io, .{
+        .url = u,
+        .method = "POST",
+        .body = null,
+        .timeout_s = 10,
+    }) catch {
+        h.deinit();
+        return error.TestUnexpectedResult;
+    };
+    defer res.deinit(alloc);
+
+    try testing.expectEqual(@as(u16, 200), res.status);
+    try testing.expectEqualStrings("ok", res.body);
+
+    try h.ctx.received_mutex.lock(h.io);
+    defer h.ctx.received_mutex.unlock(h.io);
+    const req = h.ctx.received.items;
+    try testing.expect(std.mem.startsWith(u8, req, "POST /api/search HTTP/1.1"));
+    try testing.expect(std.mem.indexOf(u8, req, "content-length: 0") != null);
 }
 
 test "fetch GET 404: correct status, error body still readable" {

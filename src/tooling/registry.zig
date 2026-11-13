@@ -1108,13 +1108,88 @@ fn executeSkillList(alloc: Allocator) ![]u8 {
     return buf.toOwnedSlice();
 }
 
+fn skillQueryScore(s: *const skills_mod.SkillInfo, query: []const u8) usize {
+    // PSEUDOCODE: empty query matches all (score 1); name hit (100) beats description hit (30); 0 = no match.
+    if (query.len == 0) return 1;
+    if (containsCI(s.name, query)) return 100;
+    if (containsCI(s.description, query)) return 30;
+    return 0;
+}
+
+fn executeSkillSearch(alloc: Allocator, input_json: []const u8) ![]u8 {
+    // PSEUDOCODE:
+    // 1. Read query / limit from input JSON.
+    // 2. Score every skill (name > description); drop zero scores.
+    // 3. Insertion sort by score desc; cap by limit.
+    // 4. Emit JSON array [{name, description, path}]; zero matches -> no_match hint object.
+    const query = json.findString(input_json, "query") orelse "";
+    const limit: usize = blk: {
+        const raw = json.findString(input_json, "limit") orelse "10";
+        break :blk std.fmt.parseInt(usize, raw, 10) catch 10;
+    };
+
+    const Scored = struct { name: []const u8, desc: []const u8, path: []const u8, score: usize };
+    var matches = std.ArrayListUnmanaged(Scored).empty;
+    defer matches.deinit(alloc);
+
+    if (skills_mod.getSkills()) |list| {
+        for (list) |*s| {
+            const sc = skillQueryScore(s, query);
+            if (sc > 0) {
+                matches.append(alloc, .{ .name = s.name, .desc = s.description, .path = s.path, .score = sc }) catch break;
+            }
+        }
+    }
+
+    if (matches.items.len == 0) {
+        return std.fmt.allocPrint(
+            alloc,
+            "{{\"no_match\":true,\"hint\":\"no skills match '{s}': search by skill-name prefix or keyword, then load with operation=detail\",\"closest_names\":[]}}",
+            .{query},
+        );
+    }
+
+    // Insertion sort by score desc (list is short; stable enough for a top-N view).
+    for (1..matches.items.len) |i| {
+        var j = i;
+        while (j > 0 and matches.items[j].score > matches.items[j - 1].score) : (j -= 1) {
+            const tmp = matches.items[j];
+            matches.items[j] = matches.items[j - 1];
+            matches.items[j - 1] = tmp;
+        }
+    }
+
+    var out = utils.BufWriter.init(alloc);
+    defer out.deinit();
+    try out.writeAll("[");
+    const keep = @min(matches.items.len, limit);
+    for (matches.items[0..keep], 0..) |m, i| {
+        if (i > 0) try out.writeAll(",");
+        const en = try json.escape(alloc, m.name);
+        defer alloc.free(en);
+        const ed = try json.escape(alloc, m.desc);
+        defer alloc.free(ed);
+        const ep = try json.escape(alloc, m.path);
+        defer alloc.free(ep);
+        try out.print(
+            "{{\"name\":\"{s}\",\"description\":\"{s}\",\"path\":\"{s}\"}}",
+            .{ en, ed, ep },
+        );
+    }
+    try out.writeAll("]");
+    return alloc.dupe(u8, out.list.items);
+}
+
 pub fn executeSkills(alloc: Allocator, io: std.Io, input_json: []const u8) ![]u8 {
     // PSEUDOCODE:
-    // 1. Determine requested operation (detail vs list).
+    // 1. Determine requested operation (detail vs search vs list).
     // 2. Dispatch to dedicated sub-handler.
     const operation = json.findString(input_json, "operation") orelse "list";
     if (std.mem.eql(u8, operation, "detail")) {
         return executeSkillDetail(alloc, io, input_json);
+    }
+    if (std.mem.eql(u8, operation, "search")) {
+        return executeSkillSearch(alloc, input_json);
     }
     return executeSkillList(alloc);
 }

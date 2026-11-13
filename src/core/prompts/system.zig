@@ -104,8 +104,6 @@ pub const skills_guidance_header =
     \\
     \\## Available skills
     \\
-    \\When a task matches the trigger conditions of a skill description below, read the corresponding SKILL.md with a file reading tool (`file_read` or `codeact`) BEFORE your first action on that task — including before asking clarifying questions or exploring the codebase — then follow its steps. No need to re-ask the user about conventions.
-    \\Priority: when several skills apply, process skills (brainstorming, systematic-debugging, planning, review) set the approach first; implementation skills carry it out. User instructions and AGENTS.md override skills; skills override default behavior.
-    \\Read each skill at most ONCE per task: if its content is already present in the conversation, proceed directly to its steps. If you are a subagent executing a specific self-contained task, follow that task — do not detour into unrelated skills.
+    \\Compact index (name + path only; descriptions are not repeated). Discover by task with `skills` operation="search" (returns name + description + path). Load full instructions with `skills` operation="detail", name=<skill> — BEFORE your first action when a skill matches the task. Priority: brainstorming, systematic-debugging, planning, review set the approach first; implementation skills carry it out. User instructions and AGENTS.md override skills. Read each skill at most ONCE per task; if its content is already in the conversation, proceed to its steps.
     \\
 ;

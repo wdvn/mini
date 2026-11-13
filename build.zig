@@ -74,6 +74,7 @@ pub fn build(b: *std.Build) void {
     });
     exe_mod.addIncludePath(qjs_path);
     exe_mod.linkLibrary(qjs_lib);
+    exe_mod.linkSystemLibrary("sqlite3", .{ .use_pkg_config = .yes });
     exe_mod.addOptions("build_info", build_info);
 
     const exe = b.addExecutable(.{
@@ -187,6 +188,19 @@ pub fn build(b: *std.Build) void {
     const run_obs_mask_tests = b.addRunArtifact(obs_mask_tests);
     const test_obs_mask_step = b.step("test-obs-mask", "Run observation masking tests only");
     test_obs_mask_step.dependOn(&run_obs_mask_tests.step);
+
+    // 3c1d. SQLite ledger_db PoC (RFC 003) — tests ledger_db.zig directly.
+    const ledger_mod = b.createModule(.{
+        .root_source_file = b.path("src/core/ledger_db.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    ledger_mod.linkSystemLibrary("sqlite3", .{ .use_pkg_config = .yes });
+    const ledger_tests = b.addTest(.{ .root_module = ledger_mod });
+    const run_ledger_tests = b.addRunArtifact(ledger_tests);
+    const test_ledger_step = b.step("test-ledger", "Run SQLite ledger_db PoC tests only");
+    test_ledger_step.dependOn(&run_ledger_tests.step);
 
     // 3c2. Hook dispatcher tool_id testcases
     const hook_tool_id_mod = b.createModule(.{

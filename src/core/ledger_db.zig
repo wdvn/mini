@@ -34,6 +34,13 @@ pub const ToolCallRow = struct {
     full_path: ?[]u8,
 };
 
+/// Owned turn row returned by queryTurns.
+pub const TurnRow = struct {
+    turn_id: i64,
+    session_id: []u8,
+    user_prompt: ?[]u8,
+};
+
 pub const Ledger = struct {
     db: ?*c.sqlite3 = null,
     alloc: Allocator,
@@ -185,6 +192,25 @@ pub const Ledger = struct {
         _ = c.sqlite3_bind_int64(stmt, 11, utils.milliTimestamp());
 
         if (c.sqlite3_step(stmt) != c.SQLITE_DONE) return error.SqliteStepFailed;
+    }
+
+    /// Query all turns for a session, ordered by turn_id.
+    pub fn queryTurns(self: *Ledger, session_id: []const u8) ![]TurnRow {
+        const sql = "SELECT turn_id, session_id, user_prompt FROM turns WHERE session_id = ?1 ORDER BY turn_id;";
+        var stmt: ?*c.sqlite3_stmt = null;
+        if (c.sqlite3_prepare_v2(self.db, sql.ptr, -1, &stmt, null) != c.SQLITE_OK) return error.SqlitePrepareFailed;
+        defer _ = c.sqlite3_finalize(stmt);
+        _ = c.sqlite3_bind_text(stmt, 1, session_id.ptr, @intCast(session_id.len), c.SQLITE_TRANSIENT);
+
+        var rows = std.ArrayListUnmanaged(TurnRow).empty;
+        errdefer rows.deinit(self.alloc);
+        while (c.sqlite3_step(stmt) == c.SQLITE_ROW) {
+            const turn_id = c.sqlite3_column_int64(stmt, 0);
+            const sid = try self.dupColText(stmt, 1);
+            const up = if (c.sqlite3_column_type(stmt, 2) != c.SQLITE_NULL) try self.dupColText(stmt, 2) else null;
+            rows.append(self.alloc, .{ .turn_id = turn_id, .session_id = sid, .user_prompt = up }) catch break;
+        }
+        return rows.toOwnedSlice(self.alloc);
     }
 
     /// Query all tool_calls for an act, ordered by obs_id (chronological).

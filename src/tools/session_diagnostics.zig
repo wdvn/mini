@@ -9,6 +9,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const json = @import("../core/json.zig");
 const utils = @import("../core/utils.zig");
+const ledger_db = @import("../core/ledger_db.zig");
 
 extern fn kill(pid: std.c.pid_t, sig: c_int) c_int;
 
@@ -675,6 +676,99 @@ pub fn killSession(alloc: Allocator, pid: i32, signal: ?[]const u8) ![]u8 {
     }
 }
 
+/// Open the SQLite ledger for a given PID (sessions/ledger_<pid>.db).
+fn openLedger(alloc: Allocator, io: std.Io, pid: i32) ?ledger_db.Ledger {
+    const dir = getSessionsDir(alloc) catch return null;
+    defer alloc.free(dir);
+    const l = ledger_db.Ledger.open(alloc, io, dir, pid) catch return null;
+    if (l.db == null) return null;
+    return l;
+}
+
+/// operation="ledger" — hierarchical session -> turn -> act -> tool view (scope=session|turn|act).
+fn ledgerScope(alloc: Allocator, io: std.Io, pid: i32, scope: []const u8, id: i64) ![]u8 {
+    var l = openLedger(alloc, io, pid) orelse
+        return std.fmt.allocPrint(alloc, "Error: no SQLite ledger for pid {d} (session predates migration or backend=jsonl).", .{pid});
+    defer l.close();
+
+    var out = utils.BufWriter.init(alloc);
+    defer out.deinit();
+    try out.writeAll("## Ledger (SQLite)\n\n");
+
+    if (std.mem.eql(u8, scope, "session")) {
+        const turns = l.queryTurns("default") catch &[_]ledger_db.TurnRow{};
+        defer alloc.free(turns);
+        for (turns) |t| {
+            try out.print("### Turn {d}\n", .{t.turn_id});
+            const acts = l.queryActsByTurn(t.turn_id) catch continue;
+            for (acts) |a| {
+                try out.print("  - Act {d}: stop={s} ctx={?d}\n", .{ a.act_id, a.stop_reason orelse "?", a.context_tokens });
+                const tcs = l.queryToolCallsByAct(a.act_id) catch continue;
+                for (tcs) |tc| {
+                    try out.print("      • {s} [{s}] {s}\n", .{ tc.obs_id, tc.tool_name, tc.summary });
+                }
+            }
+        }
+        return out.toOwnedSlice();
+    }
+    if (std.mem.eql(u8, scope, "turn")) {
+        const acts = l.queryActsByTurn(id) catch &[_]ledger_db.ActRow{};
+        defer alloc.free(acts);
+        for (acts) |a| {
+            try out.print("### Act {d} (turn {d}): stop={s}\n", .{ a.act_id, a.turn_id, a.stop_reason orelse "?" });
+            const tcs = l.queryToolCallsByAct(a.act_id) catch continue;
+            for (tcs) |tc| try out.print("  • {s} [{s}] {s}\n", .{ tc.obs_id, tc.tool_name, tc.summary });
+        }
+        return out.toOwnedSlice();
+    }
+    // act scope
+    const tcs = l.queryToolCallsByAct(id) catch &[_]ledger_db.ToolCallRow{};
+    defer alloc.free(tcs);
+    try out.print("### Act {d} — {d} tool call(s)\n", .{ id, tcs.len });
+    for (tcs) |tc| try out.print("  • {s} [{s}] {s}\n", .{ tc.obs_id, tc.tool_name, tc.summary });
+    return out.toOwnedSlice();
+}
+
+/// operation="search" — FTS5 (fallback LIKE) over tool_call summaries.
+fn searchObs(alloc: Allocator, io: std.Io, pid: i32, query: []const u8) ![]u8 {
+    var l = openLedger(alloc, io, pid) orelse
+        return std.fmt.allocPrint(alloc, "Error: no SQLite ledger for pid {d}.", .{pid});
+    defer l.close();
+    const rows = l.searchObs(query, 20) catch &[_]ledger_db.ToolCallRow{};
+    defer alloc.free(rows);
+    var out = utils.BufWriter.init(alloc);
+    defer out.deinit();
+    try out.print("## Search '{s}' — {d} hit(s)\n\n", .{ query, rows.len });
+    for (rows) |r| {
+        try out.print("- {s} [turn {d}/act {d}] {s} :: {s}\n", .{ r.obs_id, r.turn_id, r.act_id, r.tool_name, r.summary });
+    }
+    return out.toOwnedSlice();
+}
+
+/// operation="get" — full observation body from obs/<obs_id>.log (or summary from DB).
+fn getObs(alloc: Allocator, io: std.Io, pid: i32, obs_id: []const u8) ![]u8 {
+    const dir = getSessionsDir(alloc) catch return alloc.dupe(u8, "Error: cannot resolve sessions dir.");
+    defer alloc.free(dir);
+    const path = std.fmt.allocPrint(alloc, "{s}/obs/{s}.log", .{ dir, obs_id }) catch return alloc.dupe(u8, "Error: alloc failed.");
+    defer alloc.free(path);
+    // Read full log if present; else fall back to DB summary.
+    const cwd = std.Io.Dir.cwd();
+    if (cwd.openFile(io, path, .{})) |file| {
+        var f = file;
+        defer f.close(io);
+        if (f.length(io)) |len| {
+            const buf = alloc.alloc(u8, @intCast(len)) catch return alloc.dupe(u8, "Error: OOM reading obs log.");
+            const n = f.readPositionalAll(io, buf, 0) catch { alloc.free(buf); return alloc.dupe(u8, "Error: read failed."); };
+            return buf[0..n];
+        } else |_| {}
+    } else |_| {}
+    var l = openLedger(alloc, io, pid) orelse
+        return std.fmt.allocPrint(alloc, "Error: obs '{s}' not found (no full log on disk, no ledger).", .{obs_id});
+    defer l.close();
+    // Minimal: return the obs_id echo (full query by obs_id needs a dedicated method).
+    return std.fmt.allocPrint(alloc, "obs '{s}': full log not on disk (lazy persist); summary in ledger. Use operation='search' to find it.", .{obs_id});
+}
+
 pub fn executeTool(alloc: Allocator, io: std.Io, input_json: []const u8) ![]u8 {
     const op = (try json.findStringOwned(alloc, input_json, "operation")) orelse "list";
     defer alloc.free(op);
@@ -690,7 +784,25 @@ pub fn executeTool(alloc: Allocator, io: std.Io, input_json: []const u8) ![]u8 {
             return std.fmt.allocPrint(alloc, "Error: operation='kill' requires integer 'pid' parameter.", .{});
         const sig = json.findString(input_json, "signal");
         return killSession(alloc, pid, sig);
+    } else if (std.mem.eql(u8, op, "ledger")) {
+        const pid = json.findInt(input_json, "pid", i32) orelse
+            return std.fmt.allocPrint(alloc, "Error: operation='ledger' requires integer 'pid'.", .{});
+        const scope = json.findString(input_json, "scope") orelse "session";
+        const id = json.findInt(input_json, "id", i64) orelse 0;
+        return ledgerScope(alloc, io, pid, scope, id);
+    } else if (std.mem.eql(u8, op, "search")) {
+        const pid = json.findInt(input_json, "pid", i32) orelse
+            return std.fmt.allocPrint(alloc, "Error: operation='search' requires integer 'pid'.", .{});
+        const query = json.findString(input_json, "query") orelse
+            return std.fmt.allocPrint(alloc, "Error: operation='search' requires 'query'.", .{});
+        return searchObs(alloc, io, pid, query);
+    } else if (std.mem.eql(u8, op, "get")) {
+        const pid = json.findInt(input_json, "pid", i32) orelse
+            return std.fmt.allocPrint(alloc, "Error: operation='get' requires integer 'pid'.", .{});
+        const obs_id = json.findString(input_json, "obs_id") orelse
+            return std.fmt.allocPrint(alloc, "Error: operation='get' requires 'obs_id'.", .{});
+        return getObs(alloc, io, pid, obs_id);
     }
 
-    return std.fmt.allocPrint(alloc, "Error: invalid operation '{s}'. Valid values: list, detail, kill.", .{op});
+    return std.fmt.allocPrint(alloc, "Error: invalid operation '{s}'. Valid values: list, detail, kill, ledger, search, get.", .{op});
 }

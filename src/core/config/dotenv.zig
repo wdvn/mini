@@ -62,8 +62,16 @@ pub fn loadDotEnvFiles(env_map: *std.process.Environ.Map, io: std.Io, home: ?[]c
 
 pub fn loadJsonConfigFiles(alloc: Allocator, env_map: *std.process.Environ.Map, io: std.Io, home: ?[]const u8) void {
     // PSEUDOCODE:
-    // 1. Check MINI_AGENT_FOLDER/config.json
-    // 2. Check MINI_HOME/config.json or ~/.mini/config.json
+    // 1. Check MINI_CONFIG_FILE (explicit --config override)
+    // 2. Check MINI_AGENT_FOLDER/config.json
+    // 3. Check MINI_HOME/config.json or ~/.mini/config.json
+    if (env_map.get("MINI_CONFIG_FILE")) |explicit_cfg| {
+        if (explicit_cfg.len > 0) {
+            loadExplicitJsonConfig(alloc, env_map, io, explicit_cfg);
+            return;
+        }
+    }
+
     if (env_map.get("MINI_AGENT_FOLDER")) |agent_dir| {
         if (agent_dir.len > 0) {
             var json_path_buf: [512]u8 = undefined;
@@ -272,6 +280,65 @@ pub fn applyPlanningAndWatchdogJsonConfig(cfg: *const JsonConfig, env_map: *std.
     if (cfg.watchdog_recap_interval) |val| count += setEnvInt(usize, env_map, "MINI_WATCHDOG_RECAP_INTERVAL", val);
     if (cfg.watchdog_interval_ms) |val| count += setEnvInt(u32, env_map, "MINI_WATCHDOG_INTERVAL_MS", val);
     return count;
+}
+
+/// Loads an explicitly requested config file (`--config <path>` or `MINI_CONFIG_FILE`).
+///
+/// CLI arguments outrank shell environment variables, so values defined by this file
+/// overwrite existing env entries — unlike implicitly discovered config files, which
+/// only fill gaps (`setEnvDefault`). Path/JSON problems are reported as warnings
+/// instead of being silently ignored.
+pub fn loadExplicitJsonConfig(alloc: Allocator, env_map: *std.process.Environ.Map, io: std.Io, path: []const u8) void {
+    // PSEUDOCODE:
+    // 1. Open and stat the file (<= 64KB); warn and return on any failure
+    // 2. Apply JSON categories into a throwaway env map, so only keys the file defines are produced
+    // 3. Copy every produced pair into the real env map (put overwrites)
+    // 4. Report the applied count
+    const cwd = std.Io.Dir.cwd();
+    const file = cwd.openFile(io, path, .{}) catch |e| {
+        main.stderrPrint("[config] Warning: cannot open config file '{s}': {s}\n", .{ path, @errorName(e) });
+        return;
+    };
+    defer file.close(io);
+
+    const stat = file.stat(io) catch {
+        main.stderrPrint("[config] Warning: cannot stat config file '{s}'\n", .{path});
+        return;
+    };
+    if (stat.size == 0 or stat.size > 64 * 1024) {
+        main.stderrPrint("[config] Warning: config file '{s}' is empty or too large ({d} bytes)\n", .{ path, stat.size });
+        return;
+    }
+
+    const buf = alloc.alloc(u8, @intCast(stat.size)) catch return;
+    defer alloc.free(buf);
+
+    const n = utils.readAll(io, file, buf) catch {
+        main.stderrPrint("[config] Warning: cannot read config file '{s}'\n", .{path});
+        return;
+    };
+
+    var parsed = std.json.parseFromSlice(JsonConfig, alloc, buf[0..n], .{ .ignore_unknown_fields = true }) catch {
+        main.stderrPrint("[config] Warning: invalid JSON in config file '{s}'\n", .{path});
+        return;
+    };
+    defer parsed.deinit();
+
+    var staged = std.process.Environ.Map.init(alloc);
+    defer staged.deinit();
+    const cfg = parsed.value;
+    _ = applyGeneralAndModelJsonConfig(&cfg, &staged);
+    _ = applyThinkingAndMemActJsonConfig(&cfg, &staged);
+    _ = applyActionLoopAndMediaJsonConfig(&cfg, &staged);
+    _ = applyPlanningAndWatchdogJsonConfig(&cfg, &staged);
+
+    const keys = staged.keys();
+    const values = staged.values();
+    for (keys, values) |key, val| env_map.put(key, val) catch continue;
+
+    if (keys.len > 0 and !utils.isSubagent()) {
+        main.stderrPrint("[config] Loaded {d} settings from {s} (explicit)\n", .{ keys.len, path });
+    }
 }
 
 pub fn tryLoadJsonConfig(alloc: Allocator, env_map: *std.process.Environ.Map, io: std.Io, path: []const u8) void {

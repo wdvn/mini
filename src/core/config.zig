@@ -54,6 +54,7 @@ pub const setEnvBool = root.setEnvBool;
 pub const setEnvDefault = root.setEnvDefault;
 pub const tryLoadFile = root.tryLoadFile;
 pub const tryLoadJsonConfig = root.tryLoadJsonConfig;
+pub const loadExplicitJsonConfig = root.loadExplicitJsonConfig;
 pub const tryLoadProviderJson = root.tryLoadProviderJson;
 pub const detectActiveProviderKey = root.detectActiveProviderKey;
 pub const resolveProvidersDir = root.resolveProvidersDir;

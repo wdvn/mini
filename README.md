@@ -261,6 +261,7 @@ Options:
   --hook-command <cmd>     Lifecycle hook command
   --no-mcp                 Disable Model Context Protocol server connections
   --mcp-config <path>      Custom path to mcp.json
+  --config <path>          Explicit config.json file (overrides shell env & MINI_CONFIG_FILE)
   -v, --version            Display version information and build timestamp
   -h, --help               Display help message
 ```
@@ -299,7 +300,7 @@ Within interactive REPL mode, commands start with `/`:
 
 ## Configuration Cheatsheet
 
-Configuration values resolve hierarchically: **CLI Flags** > **Shell Environment** > **`$MINI_ENV_FILE`** > **`<workspace_root>/.env`** > **`.agent/.env`** > **`.agent/config.json`** > **`~/.mini/config.json`** > **Defaults**.
+Configuration values resolve hierarchically: **CLI Flags** > **`--config <path>`** > **Shell Environment** > **`$MINI_ENV_FILE`** > **`<workspace_root>/.env`** > **`.agent/.env`** > **`.agent/config.json`** > **`~/.mini/config.json`** > **Defaults**.
 
 ### Global Configuration (`~/.mini/config.json`)
 

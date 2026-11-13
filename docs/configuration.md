@@ -53,17 +53,18 @@
 When resolving configuration settings, `mini-agent` evaluates sources in the following strict order (highest to lowest priority):
 
 1. **CLI Arguments**: Command-line flags (e.g. `--model`, `--mode`, `--session`) take absolute precedence.
-2. **Shell Environment Variables**: Variables explicitly exported in the current shell process (`export OPENAI_COMPAT_URL=...`).
-3. **Explicit Dotenv File**: File specified via `MINI_ENV_FILE` or `--env-file`.
-4. **Project Workspace Dotenv**: Local `./.env` in the current working directory.
-5. **Project Agent Dotenv**: `.agent/.env` in the workspace.
-6. **Project JSON Configuration**: `.agent/config.json` in the active workspace.
-7. **Global User Configuration**: `~/.mini/config.json` (unifies all global defaults and credentials).
-8. **Provider Profiles**: Active provider JSON defaults from `~/.mini/providers/<name>.json` or builtin definitions.
-9. **Hardcoded Defaults**: Safe fallbacks defined in `src/core/config/types.zig`.
+2. **Explicit JSON Config File**: File passed via `--config <path>` (or `MINI_CONFIG_FILE`). Because it is requested from the command line, its keys **override** shell environment variables.
+3. **Shell Environment Variables**: Variables explicitly exported in the current shell process (`export OPENAI_COMPAT_URL=...`).
+4. **Explicit Dotenv File**: File specified via `MINI_ENV_FILE` or `--env-file`.
+5. **Project Workspace Dotenv**: Local `./.env` in the current working directory.
+6. **Project Agent Dotenv**: `.agent/.env` in the workspace.
+7. **Project JSON Configuration**: `.agent/config.json` in the active workspace.
+8. **Global User Configuration**: `~/.mini/config.json` (unifies all global defaults and credentials).
+9. **Provider Profiles**: Active provider JSON defaults from `~/.mini/providers/<name>.json` or builtin definitions.
+10. **Hardcoded Defaults**: Safe fallbacks defined in `src/core/config/types.zig`.
 
 > [!NOTE]
-> Environment variables already present in the active shell environment are **never overwritten** by values loaded from `.env` or `config.json` files.
+> Implicitly discovered sources (`.env`, `.agent/config.json`, `~/.mini/config.json`) only fill gaps: environment variables already present in the active shell are **never overwritten** by them. The sole exception is the explicitly requested `--config <path>` file, which outranks the shell environment because it is a command-line request. Configuration files that cannot be opened, are empty, or contain invalid JSON are reported as warnings on stderr instead of being skipped silently.
 
 ---
 

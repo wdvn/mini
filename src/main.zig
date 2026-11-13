@@ -185,6 +185,9 @@ fn overrideSystemPromptFromFile(alloc: Allocator, io: std.Io, cfg: *config_mod.C
 }
 
 fn setupConfig(alloc: Allocator, io: std.Io, env_map: *std.process.Environ.Map, args: *const Args) config_mod.Config {
+    if (args.config_file) |cfg_path| {
+        if (cfg_path.len > 0) env_map.put("MINI_CONFIG_FILE", cfg_path) catch {};
+    }
     config_mod.loadDotEnv(alloc, env_map, io);
     if (args.mode) |m| env_map.put("MINI_EXECUTION_MODE", m) catch {};
     var cfg = config_mod.Config.load(alloc, env_map, io) catch |e| {
@@ -508,6 +511,7 @@ const Args = struct {
     acp: bool = false,
     no_mcp: bool = false,
     mcp_config: ?[]const u8 = null,
+    config_file: ?[]const u8 = null,
     show_help: bool = false,
     show_version: bool = false,
 };
@@ -560,6 +564,9 @@ fn parseArgs(args: []const []const u8) !Args {
         } else if (std.mem.eql(u8, arg, "--mcp-config")) {
             i += 1;
             if (i < args.len) result.mcp_config = args[i];
+        } else if (std.mem.eql(u8, arg, "--config")) {
+            i += 1;
+            if (i < args.len) result.config_file = args[i];
         } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
             result.show_help = true;
         } else if (std.mem.eql(u8, arg, "--version") or std.mem.eql(u8, arg, "-v")) {
@@ -655,6 +662,7 @@ fn printHelp() void {
         \\  --hook-command <cmd>   Prehook / monitoring hook command executed before/after actions
         \\  --no-mcp               Do not connect to MCP servers
         \\  --mcp-config <path>    Path to mcp.json file (overrides MINI_MCP_CONFIG)
+        \\  --config <path>        Explicit config.json file (overrides shell env & MINI_CONFIG_FILE)
         \\  --version, -v          Print version
         \\  --help, -h             Print this help guide
         \\

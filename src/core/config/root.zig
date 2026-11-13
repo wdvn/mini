@@ -51,6 +51,7 @@ pub const setEnvBool = dotenv.setEnvBool;
 pub const setEnvDefault = dotenv.setEnvDefault;
 pub const tryLoadFile = dotenv.tryLoadFile;
 pub const tryLoadJsonConfig = dotenv.tryLoadJsonConfig;
+pub const loadExplicitJsonConfig = dotenv.loadExplicitJsonConfig;
 pub const tryLoadProviderJson = dotenv.tryLoadProviderJson;
 pub const detectActiveProviderKey = dotenv.detectActiveProviderKey;
 pub const resolveProvidersDir = dotenv.resolveProvidersDir;
@@ -193,4 +194,103 @@ test {
     _ = workspace;
     _ = dotenv;
     _ = resolvers;
+}
+
+test "loadJsonConfigFiles honors MINI_CONFIG_FILE" {
+    const alloc = std.testing.allocator;
+    var env_map = std.process.Environ.Map.init(alloc);
+    defer env_map.deinit();
+    env_map.put("MINI_CONFIG_FILE", "/nonexistent-mini-test/config.json") catch unreachable;
+
+    // Must not crash and must not fall back to real ~/.mini/config.json side effects.
+    loadJsonConfigFiles(alloc, &env_map, std.testing.io, null);
+}
+
+test "loadJsonConfigFiles loads explicit MINI_CONFIG_FILE" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    const tmp_home = "/tmp/test_mini_config_file";
+    const cwd = std.Io.Dir.cwd();
+    cwd.createDirPath(io, tmp_home) catch {};
+    defer cwd.deleteTree(io, tmp_home) catch {};
+
+    const cfg_path = "/tmp/test_mini_config_file/custom.json";
+    {
+        const f = try cwd.createFile(io, cfg_path, .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io,
+            \\{ "openai_compat_model": "test-config-file-model" }
+        );
+    }
+
+    var env_map = std.process.Environ.Map.init(alloc);
+    defer env_map.deinit();
+    env_map.put("MINI_CONFIG_FILE", cfg_path) catch unreachable;
+
+    loadJsonConfigFiles(alloc, &env_map, io, null);
+    try std.testing.expectEqualStrings("test-config-file-model", env_map.get("OPENAI_COMPAT_MODEL").?);
+}
+
+test "explicit config file overrides shell environment values" {
+    // PSEUDOCODE:
+    // 1. Pre-populate env_map with shell-like OpenAI-compat variables.
+    // 2. Point MINI_CONFIG_FILE at a file defining different values.
+    // 3. loadJsonConfigFiles must let the explicit file win (CLI > shell env).
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    const tmp_dir = "/tmp/test_mini_explicit_cfg";
+    const cwd = std.Io.Dir.cwd();
+    cwd.createDirPath(io, tmp_dir) catch {};
+    defer cwd.deleteTree(io, tmp_dir) catch {};
+
+    const cfg_path = "/tmp/test_mini_explicit_cfg/explicit.json";
+    {
+        const f = try cwd.createFile(io, cfg_path, .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io,
+            \\{ "openai_compat_url": "http://explicit/v1", "openai_compat_model": "explicit-model" }
+        );
+    }
+
+    var env_map = std.process.Environ.Map.init(alloc);
+    defer env_map.deinit();
+    try env_map.put("OPENAI_COMPAT_URL", "http://shell/v1");
+    try env_map.put("OPENAI_COMPAT_MODEL", "shell-model");
+    try env_map.put("MINI_CONFIG_FILE", cfg_path);
+
+    loadJsonConfigFiles(alloc, &env_map, io, null);
+
+    try std.testing.expectEqualStrings("http://explicit/v1", env_map.get("OPENAI_COMPAT_URL").?);
+    try std.testing.expectEqualStrings("explicit-model", env_map.get("OPENAI_COMPAT_MODEL").?);
+}
+
+test "explicit config file leaves unrelated env vars untouched" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    const tmp_dir = "/tmp/test_mini_explicit_cfg_keep";
+    const cwd = std.Io.Dir.cwd();
+    cwd.createDirPath(io, tmp_dir) catch {};
+    defer cwd.deleteTree(io, tmp_dir) catch {};
+
+    const cfg_path = "/tmp/test_mini_explicit_cfg_keep/partial.json";
+    {
+        const f = try cwd.createFile(io, cfg_path, .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io,
+            \\{ "max_tokens": 1234 }
+        );
+    }
+
+    var env_map = std.process.Environ.Map.init(alloc);
+    defer env_map.deinit();
+    try env_map.put("OPENAI_COMPAT_MODEL", "shell-model");
+    try env_map.put("MINI_CONFIG_FILE", cfg_path);
+
+    loadJsonConfigFiles(alloc, &env_map, io, null);
+
+    try std.testing.expectEqualStrings("1234", env_map.get("MINI_MAX_TOKENS").?);
+    try std.testing.expectEqualStrings("shell-model", env_map.get("OPENAI_COMPAT_MODEL").?);
 }

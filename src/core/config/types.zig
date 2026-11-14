@@ -99,12 +99,15 @@ pub const Config = struct {
     dynamic_thinking_enabled: bool = true,
     /// Strip reasoning/thinking tokens from multi-turn context history (default: true).
     drop_thinking_in_history: bool = true,
-    /// Proactive observation aging: mask old tool_result outputs in history (default: true).
-    enable_proactive_observation_pruning: bool = true,
+    /// Proactive observation aging: mask old tool_result outputs in history (default: false — superseded by SQLite ledger, RFC 003).
+    enable_proactive_observation_pruning: bool = false,
     /// Tool outputs with more than this many lines get masked when aged out.
     observation_prune_threshold_lines: usize = 30,
     /// Keep the last N turns of tool observations raw before masking older ones.
     observation_retention_turns: usize = 1,
+    /// History injection mode: "full" (inject all history) or "plan_only"
+    /// (inject only index 0 + plan/guidance; past queried via session_diagnostics ledger).
+    history_injection_mode: []const u8 = "plan_only",
 
     // MemAct Config
     memact_enabled: bool,
@@ -309,6 +312,7 @@ pub const JsonConfig = struct {
     enable_proactive_observation_pruning: ?bool = null,
     observation_prune_threshold_lines: ?usize = null,
     observation_retention_turns: ?usize = null,
+    history_injection_mode: ?[]const u8 = null,
     // MemAct Config
     memact_enabled: ?bool = null,
     context_window: ?u32 = null,

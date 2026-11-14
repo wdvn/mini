@@ -1119,18 +1119,40 @@ fn prepareStepInputMessages(
     input_msgs_count: *usize,
 ) !GuidanceProgressContext {
     _ = self.backend.sanitizeHistory(&self.history);
-    // Issue #4: proactive observation aging — mask old tool_result bodies before
-    // the payload is built, so history-driven context bloat is bounded without
-    // waiting for a reactive context-limit error.
-    if (self.config.enable_proactive_observation_pruning) {
-        self.history.maskOlderObservations(
-            self.config.observation_retention_turns,
-            self.config.observation_prune_threshold_lines,
-        ) catch {};
-    }
+    // RFC 003: history injection mode.
+    // - "plan_only" (default): inject only index 0 (original prompt) + ephemeral
+    //   guidance + plan progress. Past tool outputs/acts are queried on demand via
+    //   session_diagnostics (ledger/search/get). This bounds context growth without
+    //   masking (info is preserved in the SQLite ledger, not destroyed).
+    // - "full": legacy behavior — inject the entire history.
     input_msgs_count.* = self.history.len();
-    const input_msgs = self.history.messages()[0..input_msgs_count.*];
-    try temp_msgs.appendSlice(self.alloc, input_msgs);
+    const all_msgs = self.history.messages();
+    if (std.mem.eql(u8, self.config.history_injection_mode, "plan_only")) {
+        // Keep only the original user prompt (index 0); drop the rest.
+        const keep: usize = if (all_msgs.len > 0) 1 else 0;
+        try temp_msgs.appendSlice(self.alloc, all_msgs[0..keep]);
+        // Report count as 1 so downstream logging reflects the actual injected slice.
+        input_msgs_count.* = keep;
+
+        // Ledger guidance: tell the model how to recover past work instead of
+        // re-running tools blindly (prevents action loops under plan_only mode).
+        if (self.history.len() > 1) {
+            const pid: u32 = @intCast(std.c.getpid());
+            const guidance = std.fmt.allocPrint(self.alloc,
+                "NOTE: older tool outputs are not in this context (stored in the session ledger to save tokens). " ++
+                "If you need the result of an earlier action, query it with `session_diagnostics` " ++
+                "(operation=\"search\", query=\"<keyword>\", pid={d}) or operation=\"ledger\" " ++
+                "(pid={d}, scope=\"session\") instead of re-running the same tool. Do NOT repeat a tool call whose " ++
+                "result you already saw or can recover from the ledger.", .{ pid, pid }) catch null;
+            if (guidance) |g| {
+                const blocks = try self.alloc.alloc(proto.ContentBlock, 1);
+                blocks[0] = .{ .text = g };
+                try temp_msgs.append(self.alloc, .{ .role = .user, .content = blocks });
+            }
+        }
+    } else {
+        try temp_msgs.appendSlice(self.alloc, all_msgs);
+    }
 
     var guidance_ctx = GuidanceProgressContext.init();
     try guidance_ctx.inject(self, act_id, temp_msgs);

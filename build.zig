@@ -195,6 +195,22 @@ pub fn build(b: *std.Build) void {
     const test_obs_mask_step = b.step("test-obs-mask", "Run observation masking tests only");
     test_obs_mask_step.dependOn(&run_obs_mask_tests.step);
 
+    // 3c1c2. Turn-boundary pruning testcases (stateless loop issue)
+    const turn_boundary_mod = b.createModule(.{
+        .root_source_file = b.path("testcases/test_turn_boundary_prune.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    turn_boundary_mod.addImport("mini", test_mod);
+    turn_boundary_mod.addIncludePath(qjs_path);
+    turn_boundary_mod.linkLibrary(qjs_lib);
+    turn_boundary_mod.linkSystemLibrary("sqlite3", .{ .use_pkg_config = .yes });
+    const turn_boundary_tests = b.addTest(.{ .root_module = turn_boundary_mod });
+    const run_turn_boundary_tests = b.addRunArtifact(turn_boundary_tests);
+    const test_turn_boundary_step = b.step("test-turn-boundary", "Run turn boundary pruning tests only");
+    test_turn_boundary_step.dependOn(&run_turn_boundary_tests.step);
+
     // 3c1d. SQLite ledger_db PoC (RFC 003) — tests ledger_db.zig directly.
     const ledger_mod = b.createModule(.{
         .root_source_file = b.path("src/core/ledger_db.zig"),
@@ -456,6 +472,7 @@ pub fn build(b: *std.Build) void {
     test_unit_step.dependOn(&run_deferred_tests.step);
     test_unit_step.dependOn(&run_skills_lazy_tests.step);
     test_unit_step.dependOn(&run_obs_mask_tests.step);
+    test_unit_step.dependOn(&run_turn_boundary_tests.step);
     test_unit_step.dependOn(&run_connect_tests.step);
     test_unit_step.dependOn(&run_leak_tests.step);
     test_unit_step.dependOn(&run_capabilities_tests.step);

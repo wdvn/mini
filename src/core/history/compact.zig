@@ -51,6 +51,71 @@ pub fn compactWithSummary(self: *History, summary: []const u8) !void {
     if (!utils.isSubagent()) main.stderrPrint("\n[history] Memory cleaned and context summary saved.\n", .{});
 }
 
+/// Stateless turn-boundary pruning: after a completed turn, keep only the
+/// original user question (msgs[0]) and the final assistant answer; drop all
+/// intermediate assistant/tool-call/tool-result messages so the next turn does
+/// not re-send the full trace to the provider.
+///
+/// The final answer message is sanitized to text-only blocks: keeping dangling
+/// tool_use blocks (whose tool_results were dropped) would break provider
+/// message validation on the next request.
+///
+/// No-op when the turn did not end with a final answer (failed/stalled turn
+/// keeps its trace for error recovery) or when there is nothing intermediate.
+pub fn compactTurnBoundary(self: *History) void {
+    // PSEUDOCODE:
+    // 1. Scan backwards for the last assistant message containing a non-empty
+    //    .text block (the final answer). None found -> keep trace, return.
+    // 2. Nothing intermediate to drop (answer is at index <= 1) -> return.
+    // 3. Rebuild the answer message with text-only blocks (drop tool_use etc.).
+    // 4. Free msgs[1..last_answer) and shift the answer (and anything after it)
+    //    left, so history becomes [original question, final answer, ...tail].
+    const n = self.msgs.items.len;
+    if (n <= 2) return;
+
+    var last_answer: usize = n; // sentinel: no final answer found
+    var i = n;
+    while (i > 0) {
+        i -= 1;
+        const msg = self.msgs.items[i];
+        if (msg.role != .assistant) continue;
+        for (msg.content) |block| {
+            if (block == .text and block.text.len > 0) {
+                last_answer = i;
+                break;
+            }
+        }
+        if (last_answer != n) break;
+    }
+    if (last_answer == n or last_answer <= 1) return;
+
+    // Sanitize the retained answer message: text blocks only.
+    const answer_msg = &self.msgs.items[last_answer];
+    var kept: std.ArrayListUnmanaged(proto.ContentBlock) = .empty;
+    errdefer {
+        for (kept.items) |b| types.History.freeContentBlocks(self.alloc, &.{b});
+        kept.deinit(self.alloc);
+    }
+    for (answer_msg.content) |block| {
+        if (block == .text and block.text.len > 0) {
+            kept.append(self.alloc, types.History.cloneContentBlock(self.alloc, block) catch continue) catch return;
+        }
+    }
+    if (kept.items.len == 0) return; // no usable answer — keep the trace
+
+    const new_content = kept.toOwnedSlice(self.alloc) catch return;
+    types.History.freeContentBlocks(self.alloc, answer_msg.content);
+    answer_msg.content = new_content;
+
+    // Drop all intermediate messages between the original question and the answer.
+    for (self.msgs.items[1..last_answer]) |msg| types.History.freeContentBlocks(self.alloc, msg.content);
+    const tail_len = n - last_answer;
+    std.mem.copyForwards(proto.Message, self.msgs.items[1 .. 1 + tail_len], self.msgs.items[last_answer..]);
+    self.msgs.items.len = 1 + tail_len;
+
+    if (!utils.isSubagent()) main.stderrPrint("[history] Turn boundary: pruned {d} intermediate messages, kept original question + final answer\n", .{last_answer - 1});
+}
+
 /// Compact according to MemAct logic: PRESERVES msgs.items[0] (original user prompt),
 /// places summary message at index 1, and DROPS the rest.
 pub fn compactMemAct(self: *History, act_id: usize, summary: []const u8) !void {

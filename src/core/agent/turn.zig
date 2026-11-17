@@ -860,6 +860,13 @@ pub fn executeTurnWorker(
     // "sync": blocks inline; "off": no-op. Never alters the turn outcome.
     self.maybeExtractMemories() catch {};
 
+    // Stateless turn boundary (issue: intermediate trace leak): after a
+    // completed turn, keep only the original question + final answer in
+    // history. Intermediate assistant_tool_call / tool_result messages of this
+    // turn are dropped so the next turn does not re-send them to the provider.
+    // Memory extraction above already consumed request/tools/final message.
+    self.history.compactTurnBoundary();
+
     const duped_last_message = if (self.last_agent_message) |msg|
         self.alloc.dupe(u8, msg) catch null
     else

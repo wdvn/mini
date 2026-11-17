@@ -138,6 +138,7 @@ pub const History = struct {
     pub const needsCompaction = compact_mod.needsCompaction;
     pub const compactWithSummary = compact_mod.compactWithSummary;
     pub const compactMemAct = compact_mod.compactMemAct;
+    pub const compactTurnBoundary = compact_mod.compactTurnBoundary;
     pub const ensureClaudeCompatible = compat.ensureClaudeCompatible;
     pub const ensureOpenAICompatible = compat.ensureOpenAICompatible;
 };

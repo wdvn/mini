@@ -96,7 +96,10 @@ test "offload: write and read back" {
 
     // The file must exist and round-trip.
     const cwd = std.Io.Dir.cwd();
-    const file = cwd.openFile(io, path, .{}) catch @panic("offload file not found: " ++ path);
+    const file = cwd.openFile(io, path, .{}) catch |err| {
+        std.debug.print("offload file not found: {s} (error: {s})\n", .{ path, @errorName(err) });
+        return err;
+    };
     defer file.close(io);
     const stat = try file.stat(io);
     const buf = try alloc.alloc(@intCast(stat.size));

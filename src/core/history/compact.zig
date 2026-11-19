@@ -80,3 +80,44 @@ pub fn compactMemAct(self: *History, act_id: usize, summary: []const u8) !void {
 
     if (!utils.isSubagent()) main.stderrPrint("\n[history] Context compacted (MemAct): preserved original prompt (index 0), {s} summary at index 1, dropped {d} messages.\n", .{ if (replace_old_summary) "replaced" else "inserted", dropped });
 }
+
+/// Phase compression (issue #11): keep the first `keep_head` messages (system
+/// prompt / original user request) and the last `keep_tail` messages (current
+/// working window), replacing everything in between with a single
+/// `[Phase Summary]` user message.
+///
+/// This is the model-driven equivalent of what `compactWithSummary` does
+/// automatically: the LLM explicitly calls `compress_done` with a one-line
+/// summary of a finished phase.  The raw messages are not deleted from disk
+/// (they remain in the acts journal), so crash recovery still works.
+///
+/// `keep_head`: messages from the front to retain (original prompt, etc.).
+/// `keep_tail`: messages from the end to retain (current active work).
+/// `summary`:  one-line text describing what was accomplished in the dropped range.
+pub fn compressPhase(self: *History, keep_head: usize, keep_tail: usize, summary: []const u8) !void {
+    const n = self.msgs.items.len;
+    // Nothing to compress if the range is already within head+tail
+    if (n <= keep_head + keep_tail) return;
+
+    const drop_start = keep_head;
+    const drop_count = n - keep_head - keep_tail;
+
+    // Free the dropped messages (everything between head and tail)
+    for (self.msgs.items[drop_start .. drop_start + drop_count]) |msg| {
+        types.History.freeContentBlocks(self.alloc, msg.content);
+    }
+
+    // Shift the tail portion down to fill the gap.
+    // copyForwards(T, dest, source) copies source.len items forward.
+    std.mem.copyForwards(proto.Message, self.msgs.items[drop_start .. drop_start + keep_tail], self.msgs.items[drop_start + drop_count ..]);
+    self.msgs.items.len = keep_head + keep_tail;
+
+    // Insert the summary message at position keep_head (before the tail)
+    const summary_copy = try self.alloc.dupe(u8, summary);
+    const blocks = try self.alloc.alloc(proto.ContentBlock, 1);
+    blocks[0] = .{ .text = summary_copy };
+    const sum_msg = proto.Message{ .role = .user, .content = blocks, .tier = .summarized };
+    _ = try self.msgs.insert(self.alloc, keep_head, sum_msg);
+
+    if (!utils.isSubagent()) main.stderrPrint("\n[history] compressPhase: kept {d} head + summary + {d} tail, dropped {d} raw messages.\n", .{ keep_head, keep_tail, drop_count });
+}

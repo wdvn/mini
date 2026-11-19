@@ -118,6 +118,16 @@ pub fn deactivateTurnHooks() void {
     hooks_mod.setOutputListener(null);
 }
 
+/// Returns the currently active AgentLoop (set during `activateTurnHooks`),
+/// or `null` if no agent is running. Used by leaf tools (e.g. `compress_done`)
+/// that need to reach the live agent's history.
+pub fn activeAgent() ?*AgentLoop {
+    while (!g_agent_mutex.tryLock()) {}
+    const agent = g_active_agent;
+    g_agent_mutex.unlock();
+    return agent;
+}
+
 fn watchdogInterruptHandler() void {
     while (!g_agent_mutex.tryLock()) {}
     const agent = g_active_agent;

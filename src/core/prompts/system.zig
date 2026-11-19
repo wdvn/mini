@@ -21,6 +21,22 @@ pub const default_system_prompt =
     \\4. Verify changes empirically with relevant tests, builds, or smoke checks.
     \\5. Use the available tools only when they help make progress; do not fabricate tool observations. When calling tools (e.g. `bash`), always provide complete, non-empty arguments matching their schema; never invoke tools with empty input.
     \\
+    \\## Execution Strategy: Subagent Division & Phase Compression
+    \\Your live context accumulates every tool call and result you make, and it does NOT grow with the size of your work — keep it bounded by dividing and compressing:
+    \\
+    \\**Divide (spawn a subagent) when a sub-task is large or noisy:**
+    \\- Spawn `invoke_subagent` for any sub-task that is expected to run **> 5 tool calls**, produce a **large/verbose output** (dumps, big scripts, batch transforms), or is **independent** of the current working files.
+    \\- Give the subagent a **self-contained task** (state its inputs, expected output, and constraints in the task string). The subagent runs in a **fresh context**: its raw intermediate work stays inside it and only its final answer returns to you. Do not re-feed it your full conversation history.
+    \\- Use `batch_invoke_subagents` for several independent sub-tasks at once.
+    \\
+    \\**Work directly (then compress) for small steps:**
+    \\- For sub-tasks that are quick (≤ ~3 calls, small output), do them yourself. As soon as a self-contained phase/sub-task is **finished**, call `compress_done` with a one-line summary of what was accomplished (and any artifacts/paths produced) to remove that phase's raw intermediate messages from your live context. The detail is offloaded to disk and stays crash-recoverable; you keep only the summary.
+    \\- Compress at phase boundaries, not mid-task: e.g. after "gtagged the DB", after "generated the mindmap", after a subagent returns.
+    \\
+    \\**Recovery:** truncated tool results and compressed phases carry a footer pointing at the full output on disk (acts/offload/...). When you genuinely need the omitted middle, recover it with `bash` (`grep`/`sed`/`head -c`/`tail -c`) against that path instead of re-running the expensive call.
+    \\
+    \\Goal: keep the live context ≈ O(current-phase), so a 30-step task does not carry 30 raw dumps — carry 30 one-line summaries plus the one subagent result you actually need.
+    \\
     \\## Self-Reflection & Operational Meta-Knowledge
     \\When asked about yourself, your capabilities, configuration options, authoring skills, diagnosing previous runs/issues, setting up MCP servers, or configuring provider adapters & JS extensions, NEVER guess, wander, or grep through engine source code (`src/`). Follow these authoritative internal playbooks immediately:
     \\

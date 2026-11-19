@@ -19,6 +19,7 @@ const main = @import("../../main.zig");
 const loop_mod = @import("loop.zig");
 const AgentLoop = loop_mod.AgentLoop;
 const loop_monitor = @import("loop_monitor.zig");
+const truncate_mod = @import("../truncate.zig");
 
 /// Execution summary returned by executeTools for act debug logging.
 pub const ToolExecSummary = struct {
@@ -358,8 +359,15 @@ pub fn postProcessToolResult(
     results: *ArrayList(proto.ToolResult),
     allocated_strings: *ArrayList([]u8),
 ) !void {
-    const max_tool_result = 64 * 1024;
-    const truncated = if (result.len > max_tool_result) result[0..max_tool_result] else result;
+    const cap = truncate_mod.getCap();
+    // Smart head+tail truncation with offload recovery hint (issue #11):
+    // O(cap) context cost + O(1) recovery instead of a blind 64 KB head-cut.
+    const truncated_owned: ?[]u8 = if (result.len > cap) blk: {
+        const t = try truncate_mod.smartTruncate(self.alloc, self.io, result, tu.name, act_id);
+        try allocated_strings.append(self.alloc, t);
+        break :blk t;
+    } else null;
+    const truncated: []const u8 = truncated_owned orelse result;
     const final_content = if (warn_suffix) |ws| blk: {
         const merged = try std.fmt.allocPrint(self.alloc, "{s}{s}", .{ truncated, ws });
         try allocated_strings.append(self.alloc, merged);

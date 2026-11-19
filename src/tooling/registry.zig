@@ -376,9 +376,14 @@ const core_tools = [_][]const u8{
 };
 
 /// Tools always sent in deferred mode (never hidden behind tool_search).
+/// Includes the two context-management primitives (`invoke_subagent`,
+/// `compress_done`) because the Execution Strategy prompt actively directs the
+/// model to use them — hiding them behind tool_search would make the guidance
+/// reference tools the model cannot see.
 const essential_tools = [_][]const u8{
     "bash",       "file_write", "file_edit",
     "http_request", "skills",   "tool_search",
+    "compress_done", "invoke_subagent",
 };
 
 /// Built-in tools that are hidden until promoted.

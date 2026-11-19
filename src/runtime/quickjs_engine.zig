@@ -113,6 +113,7 @@ pub const Engine = struct {
             self.ctx = null;
         }
         if (self.rt) |rt| {
+            c.JS_SetInterruptHandler(rt, null, null);
             c.JS_FreeRuntime(rt);
             self.rt = null;
         }
@@ -143,6 +144,7 @@ pub const Engine = struct {
             self.ctx = null;
         }
         if (self.rt) |rt| {
+            c.JS_SetInterruptHandler(rt, null, null);
             c.JS_FreeRuntime(rt);
             self.rt = null;
         }

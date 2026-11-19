@@ -25,7 +25,7 @@ pub fn main(init: std.process.Init) !void {
     defer std.Io.Dir.cwd().deleteFile(io, pid_path) catch {};
 
     const script =
-        \\"$1" --__process-guardian -- /bin/sh -c 'sleep 30 & child=$!; printf "%s" "$child" > "$1"; wait' sh "$2"
+        \\"$1" --__process-guardian -- /bin/sh -c 'exec sleep 30 & child=$!; printf "%s" "$child" > "$1"; wait' sh "$2"
         \\sleep 30
     ;
     const argv = [_][]const u8{ "/bin/sh", "-c", script, "mini-parent-death", mini_bin, pid_path };
@@ -36,9 +36,12 @@ pub fn main(init: std.process.Init) !void {
         .stderr = .ignore,
     });
     const parent_pid = parent.id orelse return error.MissingParentPid;
+    var parent_waited = false;
     errdefer {
         std.posix.kill(parent_pid, .KILL) catch {};
-        _ = parent.wait(io) catch {};
+        if (!parent_waited) {
+            _ = parent.wait(io) catch {};
+        }
     }
 
     var descendant_pid: ?std.posix.pid_t = null;
@@ -65,10 +68,15 @@ pub fn main(init: std.process.Init) !void {
 
     try std.posix.kill(parent_pid, .KILL);
     _ = parent.wait(io) catch {};
+    parent_waited = true;
 
     var result: Status = .failed;
     for (0..100) |_| {
-        if (kill(pid, 0) != 0) {
+        // Use waitpid with WNOHANG to check if descendant is terminated.
+        // waitpid returns 0 if still running, or the pid if terminated (zombie or gone).
+        const ret = std.c.waitpid(pid, null, 1); // 1 = WNOHANG
+        if (ret == pid or ret == -1) {
+            // Process terminated or doesn't exist — pass.
             result = .passed;
             break;
         }

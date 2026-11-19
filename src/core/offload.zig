@@ -101,8 +101,11 @@ test "offload: write and read back" {
         return err;
     };
     defer file.close(io);
-    const stat = try file.stat(io);
-    const buf = try alloc.alloc(@intCast(stat.size));
+    const stat = file.stat(io) catch |err| {
+        std.debug.print("stat failed for {s}: {s}\n", .{ path, @errorName(err) });
+        return err;
+    };
+    const buf = try alloc.alloc(u8, @intCast(stat.size));
     defer alloc.free(buf);
     const n = try utils.readAll(io, file, buf);
     try std.testing.expectEqualStrings(content, buf[0..n]);

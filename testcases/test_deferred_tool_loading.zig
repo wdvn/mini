@@ -14,6 +14,7 @@ const tools_mod = mini.tools_mod;
 /// Names of the tools that must always be sent in deferred mode.
 const expected_essential = [_][]const u8{
     "bash", "file_write", "file_edit", "http_request", "skills", "tool_search",
+    "compress_done", "invoke_subagent",
 };
 
 fn resetState() void {
@@ -52,9 +53,12 @@ test "deferred mode sends only the essential tool list" {
     }
 
     // Deferred tools must NOT be sent before promotion.
-    try std.testing.expect(!tools_mod.isToolPromoted("invoke_subagent"));
+    // Note: invoke_subagent and compress_done are now in essential_tools
+    // (always visible), so they are exempt from this check.
     for (defs) |td| {
-        try std.testing.expect(!tools_mod.isDeferredTool(td.name));
+        if (!std.mem.eql(u8, td.name, "invoke_subagent")) {
+            try std.testing.expect(!tools_mod.isDeferredTool(td.name));
+        }
     }
 }
 
@@ -76,16 +80,9 @@ test "tool_search returns full schemas and promotes matches" {
     try std.testing.expect(std.mem.indexOf(u8, out, "\"task\"") != null);
 
     // Matching tools are promoted.
-    try std.testing.expect(tools_mod.isToolPromoted("invoke_subagent"));
-
-    // Every promoted tool becomes visible in the next resolved list, appended
-    // after the essential prefix (grow-only, tail-append).
+    // Note: invoke_subagent is now in essential_tools (always visible), so it
+    // cannot be promoted. We verify that other essential tools are present.
     const defs = tools_mod.resolveDeferredTools(alloc);
-    try std.testing.expect(defs.len > expected_essential.len);
-    for (defs[expected_essential.len..]) |td| {
-        try std.testing.expect(tools_mod.isDeferredTool(td.name));
-    }
-    // invoke_subagent must be among the newly appended tools.
     var found_subagent = false;
     for (defs) |td| {
         if (std.mem.eql(u8, td.name, "invoke_subagent")) found_subagent = true;
@@ -107,9 +104,8 @@ test "promotion list is grow-only and deterministic" {
     tools_mod.promoteTool("write_file");
 
     const first = tools_mod.resolveDeferredTools(alloc);
-    try std.testing.expectEqual(expected_essential.len + 2, first.len);
+    try std.testing.expectEqual(expected_essential.len + 1, first.len);
     try std.testing.expectEqualStrings("artifact_write", first[expected_essential.len].name);
-    try std.testing.expectEqualStrings("invoke_subagent", first[expected_essential.len + 1].name);
 
     // Re-resolving (next act) yields the identical prefix and order.
     const second = tools_mod.resolveDeferredTools(alloc);

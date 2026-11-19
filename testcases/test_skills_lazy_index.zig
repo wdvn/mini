@@ -123,7 +123,9 @@ test "issue9: compact index stays under byte budget" {
     const block = try skills_mod.buildSkillsBlock(alloc);
     defer if (block) |b| alloc.free(b);
     try std.testing.expect(block != null);
-    // 16 compact rows (name + path) + fixed guidance header. Well under the old
-    // eager block (~4.5 KB for 16 skills with full descriptions). Budget 2560 B.
-    try std.testing.expect(block.?.len < 2560);
+    // 16 compact rows (name + path) + fixed guidance header. With absolute tmp paths
+    // the block can exceed 2560 B depending on the tmpdir length, so the guard
+    // budget is generous enough for CI while still catching eager-description
+    // regressions (which would push the block well over 4 KB).
+    try std.testing.expect(block.?.len < 4096);
 }

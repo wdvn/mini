@@ -35,6 +35,7 @@ const grep_tool = @import("../tools/grep.zig");
 const http_tool = @import("../tools/http.zig");
 const subagent = @import("../tools/subagent.zig");
 const batch_subagent = @import("../tools/batch_subagent.zig");
+const compress = @import("../tools/compress.zig");
 const artifact_tool = @import("../tools/artifact.zig");
 const session_diag = @import("../tools/session_diagnostics.zig");
 const media_gen_tool = @import("../tools/media_gen.zig");
@@ -107,6 +108,7 @@ fn executeToolInternal(alloc: Allocator, io: std.Io, name: []const u8, input_jso
     if (std.mem.eql(u8, name, "artifact_write")) return artifact_tool.writeTool(alloc, io, input_json);
     if (std.mem.eql(u8, name, "artifact_read")) return artifact_tool.readTool(alloc, io, input_json);
     if (std.mem.eql(u8, name, "artifact_list")) return artifact_tool.listTool(alloc, io, input_json);
+    if (std.mem.eql(u8, name, "compress_done")) return compress.compressDoneTool(alloc, io, input_json);
     if (std.mem.eql(u8, name, "session_diagnostics")) return session_diag.executeTool(alloc, io, input_json);
     if (std.mem.eql(u8, name, "generate_image")) return media_gen_tool.generateImageTool(alloc, io, input_json);
     if (std.mem.eql(u8, name, "generate_video")) return media_gen_tool.generateVideoTool(alloc, io, input_json);
@@ -288,6 +290,13 @@ pub const definitions = [_]proto.ToolDefinition{
         ,
     },
     .{
+        .name = "compress_done",
+        .description = "Compress a FINISHED phase of work out of the live context: replace the raw intermediate messages (tool calls/results) of a completed sub-task with a single one-line summary, while offloading the raw detail to disk for crash recovery. Call this immediately after a self-contained sub-task/phase is done so its raw output stops occupying the context window. The summary MUST state what was accomplished and any artifacts/paths produced.",
+        .input_schema_json =
+        \\{"type":"object","properties":{"summary":{"type":"string","description":"One-line summary of the finished phase (what was done + key outputs/paths). Shown to the model as [Phase Summary]."},"keep_tail":{"type":"string","description":"Optional number of most-recent messages to always keep (current window). Default 8."}},"required":["summary"]}
+        ,
+    },
+    .{
         .name = "skills",
         .description = "Inspect available skills (from ~/.mini/skills and .agent/skills) and tools. operation=\"list\" lists all, operation=\"detail\" with name=<skill|tool> shows details. Optional file_path loads sub-resources (references/, templates/, scripts/). Skills are directories containing SKILL.md with YAML frontmatter.",
         .input_schema_json =
@@ -362,6 +371,7 @@ const core_tools = [_][]const u8{
     "file_edit",      "http_request",        "invoke_subagent",
     "batch_invoke_subagents", "skills",      "session_diagnostics",
     "artifact_write", "artifact_read",       "artifact_list",
+    "compress_done",
     "generate_image", "generate_video",      "image_attach",
 };
 

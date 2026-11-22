@@ -701,7 +701,11 @@ pub fn fetchWithClient(alloc: Allocator, client: *std.http.Client, opts: Options
     var redirect_buffer: [4096]u8 = undefined;
     var response = try req.receiveHead(&redirect_buffer);
     const status: u16 = @intFromEnum(response.head.status);
-    const reason: []const u8 = response.head.reason;
+    // `response.head.reason` points into the connection's read buffer, which is
+    // overwritten once the body is consumed via `response.reader()` below. Own a
+    // stable copy before reading the body (freed after packResponse copies it).
+    const reason = try alloc.dupe(u8, response.head.reason);
+    defer alloc.free(reason);
 
     var header_list = std.ArrayList(Response.Header).empty;
     defer {
@@ -1760,4 +1764,34 @@ test "postStream: idle stream responds to interrupt within one poll slice" {
     // NOT the full 30s idle window.
     try testing.expect(elapsed < 2_000);
     signals.setInterrupted(false);
+}
+
+test "fetch: reason phrase preserved after large body read (invalidateStrings regression)" {
+    // Regression: std's `response.reader()` invalidates `response.head` strings,
+    // and the connection read buffer holding `head.reason` is overwritten as the
+    // body is consumed. Copying `reason` before reading the body keeps the reason
+    // phrase intact regardless of body size.
+    const alloc = testing.allocator;
+    const io = testing.io;
+    const body_len = 200000;
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(alloc);
+    try resp.appendSlice(alloc, "HTTP/1.1 200 Totally Fine Reason Phrase\r\ncontent-length: ");
+    var numbuf: [16]u8 = undefined;
+    const ns = try std.fmt.bufPrint(&numbuf, "{d}", .{body_len});
+    try resp.appendSlice(alloc, ns);
+    try resp.appendSlice(alloc, "\r\n\r\n");
+    try resp.appendNTimes(alloc, 'A', body_len);
+
+    var h = try FetchHarness.init(io, resp.items, 1);
+    defer h.deinit();
+    try h.start();
+
+    const u = try h.url(alloc, "/big");
+    defer alloc.free(u);
+
+    var res = try fetch(alloc, io, .{ .url = u, .timeout_s = 10 });
+    defer res.deinit(alloc);
+
+    try testing.expectEqualStrings("Totally Fine Reason Phrase", res.reason);
 }

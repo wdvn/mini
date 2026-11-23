@@ -90,20 +90,36 @@ pub const RemoteTool = struct {
 // ---------------------------------------------------------------------------
 
 /// A connected MCP server communicating via child process stdio.
+/// Configuration for an HTTP (Streamable HTTP / JSON-RPC-over-HTTP) MCP server.
+pub const HttpConfig = struct {
+    url: []const u8,
+    /// JSON object string of extra request headers, e.g. '{"Authorization":"Bearer x"}'.
+    headers_json: []const u8 = "{}",
+    timeout_ms: i64 = 30_000,
+};
+
 pub const McpServer = struct {
     alloc: Allocator,
     /// Server name (from config).
     name: []const u8,
-    child: Child,
+    /// HTTP transport config. When set, this server talks Streamable HTTP via
+    /// the QuickJS-hosted wire module (mcp_js.zig) instead of a child process;
+    /// `child`/`stdin_file`/`stdout_file` are left zeroed and unused.
+    http: ?HttpConfig = null,
+    child: Child = undefined,
     child_pid: std.process.Child.Id = 0,
-    stdin_file: std.Io.File,
-    stdout_file: std.Io.File,
+    stdin_file: std.Io.File = undefined,
+    stdout_file: std.Io.File = undefined,
     /// List of discovered tools.
     tools: ArrayList(RemoteTool),
     next_id: i64 = 1,
-    /// Argv slice (owned) to be freed upon shutdown.
+    /// Argv slice (owned) to be freed on shutdown (stdio transport only).
     argv_owned: []const []const u8 = &.{},
-    /// Stream buffer for line reader.
+    /// HTTP config strings (owned) to be freed on shutdown (http transport).
+    http_url: []const u8 = "",
+    http_headers_json: []const u8 = "{}",
+    http_timeout_ms: i64 = 30_000,
+    /// Stream buffer for line reader (stdio transport only).
     recv_buf: ArrayList(u8) = .empty,
     /// Per-server mutex. Serializes access to the child pipe fds and
     /// child.stdin/stdout between the agent worker thread (tools/call
@@ -197,6 +213,8 @@ pub const McpServer = struct {
             .input_json = params_json,
         });
 
+        if (self.http != null) return self.httpCall(method, params_json);
+
         const id = self.next_id;
         self.next_id += 1;
 
@@ -220,6 +238,79 @@ pub const McpServer = struct {
         return try self.alloc.dupe(u8, std.mem.trim(u8, line, " \t\r"));
     }
 
+    /// HTTP transport: delegate the JSON-RPC exchange to the QuickJS wire module.
+    /// Returns the JSON-RPC response string (owned). Empty string if the server
+    /// deferred the response (202/empty body) — callers treat "" as no-result.
+    fn httpCall(self: *McpServer, method: []const u8, params_json: ?[]const u8) ![]u8 {
+        const mcp_js = @import("mcp_js.zig");
+        const id = self.next_id;
+        self.next_id += 1;
+
+        const params_esc = if (params_json) |p|
+            try json.escape(self.alloc, p)
+        else
+            try self.alloc.dupe(u8, "");
+        defer self.alloc.free(params_esc);
+
+        const method_esc = try json.escape(self.alloc, method);
+        defer self.alloc.free(method_esc);
+
+        const headers_esc = try json.escape(self.alloc, self.http_headers_json);
+        defer self.alloc.free(headers_esc);
+
+        const url_esc = try json.escape(self.alloc, self.http_url);
+        defer self.alloc.free(url_esc);
+
+        const code = try std.fmt.allocPrint(
+            self.alloc,
+            "globalThis.__mcp.call(\"{s}\", \"{s}\", {d}, \"{s}\", \"{s}\", {d})",
+            .{ url_esc, headers_esc, id, method_esc, params_esc, self.http_timeout_ms },
+        );
+        defer self.alloc.free(code);
+
+        const resp = mcp_js.evalToString(self.alloc, code) catch |e| {
+            self.dispatchError(method, e);
+            return e;
+        };
+        if (resp.len == 0) {
+            self.alloc.free(resp);
+            return error.McpNoResponse;
+        }
+        return resp;
+    }
+
+    /// HTTP transport: fire a notification (no response expected).
+    fn httpNotify(self: *McpServer, method: []const u8, params_json: ?[]const u8) !void {
+        const mcp_js = @import("mcp_js.zig");
+
+        const params_esc = if (params_json) |p|
+            try json.escape(self.alloc, p)
+        else
+            try self.alloc.dupe(u8, "");
+        defer self.alloc.free(params_esc);
+
+        const method_esc = try json.escape(self.alloc, method);
+        defer self.alloc.free(method_esc);
+
+        const headers_esc = try json.escape(self.alloc, self.http_headers_json);
+        defer self.alloc.free(headers_esc);
+
+        const url_esc = try json.escape(self.alloc, self.http_url);
+        defer self.alloc.free(url_esc);
+
+        const code = try std.fmt.allocPrint(
+            self.alloc,
+            "globalThis.__mcp.notify(\"{s}\", \"{s}\", \"{s}\", \"{s}\", {d})",
+            .{ url_esc, headers_esc, method_esc, params_esc, self.http_timeout_ms },
+        );
+        defer self.alloc.free(code);
+
+        _ = mcp_js.evalToString(self.alloc, code) catch |e| {
+            self.dispatchError(method, e);
+            return e;
+        };
+    }
+
     /// Send notification (without awaiting response).
     fn notify(self: *McpServer, method: []const u8) !void {
         hooks.dispatch(self.alloc, main.g_io, .{
@@ -227,6 +318,8 @@ pub const McpServer = struct {
             .mcp_server = self.name,
             .mcp_method = method,
         });
+
+        if (self.http != null) return self.httpNotify(method, null);
 
         const msg = try std.fmt.allocPrint(self.alloc,
             \\{{"jsonrpc":"2.0","method":"{s}"}}
@@ -364,6 +457,7 @@ pub const McpServer = struct {
             std.atomic.spinLoopHint();
         }
         defer self.mu.unlock();
+        if (self.http != null) return false; // no pipes in HTTP transport
         if (self.pipes_closed.swap(true, .acq_rel)) return false;
         // Close pipes first so the kernel doesn't re-close them on child exit.
         self.stdin_file.close(main.g_io);
@@ -371,6 +465,15 @@ pub const McpServer = struct {
         self.child.stdin = null;
         self.child.stdout = null;
         return true;
+    }
+
+    /// Free HTTP-transport owned strings (safe to call on stdio servers — no-op).
+    pub fn deinitHttp(self: *McpServer) void {
+        if (self.http == null) return;
+        if (self.http_url.len > 0) self.alloc.free(self.http_url);
+        if (self.http_headers_json.len > 0) self.alloc.free(self.http_headers_json);
+        self.http_url = "";
+        self.http_headers_json = "{}";
     }
 
     /// Shut down server and release resources.
@@ -398,6 +501,9 @@ pub const McpServer = struct {
             self.alloc.free(t.input_schema_json);
         }
         self.tools.deinit(self.alloc);
+
+        // Free http strings (no-op for stdio servers).
+        self.deinitHttp();
 
         // Free argv items, recv_buf, and server name.
         self.recv_buf.deinit(self.alloc);
@@ -478,11 +584,82 @@ pub const McpClientManager = struct {
             const server_cfg = match.obj;
             i = match.next_idx;
 
-            const command = json.findString(server_cfg, "command") orelse continue;
-            self.spawnServer(server_name, command, server_cfg) catch |e| {
+            const command = json.findString(server_cfg, "command");
+            const url = json.findString(server_cfg, "url");
+
+            if (url != null and command == null) {
+                self.spawnHttpServer(server_name, server_cfg) catch |e| {
+                    main.stderrPrint("[mcp] Error connecting http server {s}: {s}\n", .{ server_name, @errorName(e) });
+                };
+                continue;
+            }
+            if (command == null) continue;
+
+            self.spawnServer(server_name, command.?, server_cfg) catch |e| {
                 main.stderrPrint("[mcp] Error spawning {s}: {s}\n", .{ server_name, @errorName(e) });
             };
         }
+    }
+
+    /// Connect an HTTP (Streamable HTTP) MCP server via the QuickJS wire module.
+    fn spawnHttpServer(self: *McpClientManager, name: []const u8, config_json: []const u8) !void {
+        const mcp_js = @import("mcp_js.zig");
+        const url = json.findString(config_json, "url") orelse return error.MissingUrl;
+
+        // Collect env map entries as extra request headers (e.g. Authorization
+        // bearer token for the memory worker).
+        var headers_buf = utils.BufWriter.init(self.alloc);
+        defer headers_buf.deinit();
+        {
+            const w = &headers_buf;
+            w.writeByte('{') catch |e| return e;
+            var first = true;
+            if (json.findObject(config_json, "env")) |env_obj| {
+                var it = @import("mcp_header_iter.zig").HttpHeaderIter{ .obj = env_obj };
+                while (it.next()) |kv| {
+                    if (!first) w.writeByte(',') catch |e| return e;
+                    w.writeByte('"') catch |e| return e;
+                    for (kv.key) |ch| {
+                        if (ch == '"') w.writeAll("\\\"") catch |e| return e else w.writeByte(ch) catch |e| return e;
+                    }
+                    w.writeAll("\":\"") catch |e| return e;
+                    for (kv.value) |ch| {
+                        if (ch == '"') w.writeAll("\\\"") catch |e| return e else w.writeByte(ch) catch |e| return e;
+                    }
+                    w.writeByte('"') catch |e| return e;
+                    first = false;
+                }
+            }
+            w.writeByte('}') catch |e| return e;
+        }
+
+        // Ensure the JS wire runtime is up before handshaking.
+        _ = try mcp_js.ensureRuntime(self.alloc);
+
+        const name_copy = try self.alloc.dupe(u8, name);
+        var server = McpServer{
+            .alloc = self.alloc,
+            .name = name_copy,
+            .tools = .empty,
+            .http = .{ .url = "", .headers_json = "{}" },
+            .http_url = try self.alloc.dupe(u8, url),
+            .http_headers_json = try self.alloc.dupe(u8, headers_buf.list.items),
+            .http_timeout_ms = 30_000,
+        };
+
+        server.handshake() catch |e| {
+            main.stderrPrint("[mcp] {s}: http handshake failed ({s}), skipping.\n", .{ name, @errorName(e) });
+            server.deinitHttp();
+            return;
+        };
+        server.discoverTools() catch |e| {
+            main.stderrPrint("[mcp] {s}: http discoverTools failed ({s}), skipping.\n", .{ name, @errorName(e) });
+            server.deinitHttp();
+            return;
+        };
+
+        try self.servers.append(self.alloc, server);
+        main.stderrPrint("[mcp] {s}: http server connected ({d} tools)\n", .{ name, server.tools.items.len });
     }
 
     fn parseArgvList(alloc: Allocator, command: []const u8, config_json: []const u8) ![]const []const u8 {

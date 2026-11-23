@@ -283,3 +283,12 @@ pub fn addSystemErrorObservation(self: *History, err_msg: []const u8) !void {
     // Must be .user so LLM can read as an observation
     try self.msgs.append(self.alloc, .{ .role = .user, .content = blocks, .tier = .recent });
 }
+
+pub fn addAssistantObservation(self: *History, text: []const u8) !void {
+    const text_copy = try self.alloc.dupe(u8, text);
+    errdefer self.alloc.free(text_copy);
+    const blocks = try self.alloc.alloc(proto.ContentBlock, 1);
+    errdefer self.alloc.free(blocks);
+    blocks[0] = .{ .text = text_copy };
+    try self.msgs.append(self.alloc, .{ .role = .assistant, .content = blocks, .tier = .recent });
+}

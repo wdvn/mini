@@ -48,13 +48,13 @@ pub const watchdog_adv_normal =
     "✅ Progress Assessment: trajectory is healthy. Continue with your planned next step, or deliver findings if the request has been fulfilled.";
 
 // ---------------------------------------------------------------------------
-// Failure & timeout feedback (injected as user messages)
+// Failure & timeout feedback (injected as assistant message)
 // ---------------------------------------------------------------------------
 
 /// Watchdog timeout message.
 /// Format args: {s} = timeout reason.
 pub const watchdog_timeout_fmt =
-    "[Watchdog Timeout]: the previous action timed out and was terminated (LLM decision: KILL). Reason: {s}.\n" ++
+    "[System Event]: the previous action timed out and was terminated (LLM decision: KILL). Reason: {s}.\n" ++
     "✅ Required next action (choose exactly ONE):\n" ++
     "  1. SPLIT — break the command into smaller steps with shorter timeouts.\n" ++
     "  2. BACKGROUND — run long-running commands in the background if supported.\n" ++

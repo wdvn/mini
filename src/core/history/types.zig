@@ -131,6 +131,7 @@ pub const History = struct {
     pub const addToolResults = append.addToolResults;
     pub const addToolResultsWithImages = append.addToolResultsWithImages;
     pub const addSystemErrorObservation = append.addSystemErrorObservation;
+    pub const addAssistantObservation = append.addAssistantObservation;
     pub const popLast = append.popLast;
     pub const truncate = append.truncate;
     pub const compact = compact_mod.compact;

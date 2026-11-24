@@ -97,7 +97,10 @@ function _doRpc(url, headersJson, id, method, paramsJson, timeoutMs) {
   if (resp.status === 401 || resp.status === 403) {
     throw new Error("MCP HTTP auth failed (HTTP " + resp.status + ")");
   }
-  if (resp.status !== 200 && resp.status !== 202) {
+  // 200/202/204 all carry no error semantics: 204 (No Content) is a common
+  // notification/response ack from Streamable-HTTP servers (e.g. Cloudflare
+  // Workers). Treat all three as success with empty payload.
+  if (resp.status !== 200 && resp.status !== 202 && resp.status !== 204) {
     throw new Error("MCP HTTP error (HTTP " + resp.status + "): " + String(resp.body || "").slice(0, 200));
   }
 

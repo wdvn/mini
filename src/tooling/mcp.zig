@@ -1,8 +1,9 @@
 //! mcp.zig — Model Context Protocol (MCP) client.
 //!
-//! Connects to external MCP servers via stdio JSON-RPC 2.0.
-//! Each server is spawned as a child process communicating over
-//! stdin/stdout following the MCP protocol specification.
+//! Connects to external MCP servers via stdio JSON-RPC 2.0 or Streamable HTTP.
+//! Each stdio server is spawned as a child process communicating over
+//! stdin/stdout; each HTTP server exchanges JSON-RPC over POST /mcp through
+//! the QuickJS-compiled wire module (mcp_http.js / mcp_js.zig).
 //!
 //! ## Configuration
 //! File `~/.mini/mcp.json` (or `$MINI_MCP_CONFIG`):
@@ -16,13 +17,18 @@
 //!     "database": {
 //!       "command": "python3",
 //!       "args": ["-m", "mcp_server_sqlite", "mydb.sqlite"]
+//!     },
+//!     "memory": {
+//!       "url": "https://mem.thewdvn.cc/mcp",
+//!       "headers": { "Authorization": "Bearer <token>" },
+//!       "type": "http"
 //!     }
 //!   }
 //! }
 //! ```
 //!
 //! ## Tool naming
-//! Tool names carry a server prefix: `filesystem__read_file`, `database__query`.
+//! Tool names carry a server prefix: `filesystem__read_file`, `memory__search`.
 //!
 //! ## MCP Protocol (JSON-RPC 2.0 over stdio)
 //! 1. Spawn process
@@ -91,6 +97,26 @@ pub const RemoteTool = struct {
 
 /// A connected MCP server communicating via child process stdio.
 /// Configuration for an HTTP (Streamable HTTP / JSON-RPC-over-HTTP) MCP server.
+/// Escape a string for embedding inside a JSON string literal (no surrounding quotes).
+fn writeEscaped(w: anytype, s: []const u8) !void {
+    for (s) |ch| {
+        switch (ch) {
+            '"' => try w.writeAll("\\\""),
+            '\\' => try w.writeAll("\\\\"),
+            '\n' => try w.writeAll("\\n"),
+            '\r' => try w.writeAll("\\r"),
+            '\t' => try w.writeAll("\\t"),
+            else => {
+                if (ch < 0x20) {
+                    try w.print("\\u{x:0>4}", .{ch});
+                } else {
+                    try w.writeByte(ch);
+                }
+            },
+        }
+    }
+}
+
 pub const HttpConfig = struct {
     url: []const u8,
     /// JSON object string of extra request headers, e.g. '{"Authorization":"Bearer x"}'.
@@ -586,8 +612,19 @@ pub const McpClientManager = struct {
 
             const command = json.findString(server_cfg, "command");
             const url = json.findString(server_cfg, "url");
+            const type_str = json.findString(server_cfg, "type");
 
-            if (url != null and command == null) {
+            // HTTP server entry: { "url": "...", "headers": {...}, "type": "http" }
+            // The explicit "type":"http" marker or bare "url" (without command)
+            // both select the HTTP transport.
+            const is_http = (url != null and command == null) or
+                (type_str != null and std.ascii.eqlIgnoreCase(type_str.?, "http"));
+
+            if (is_http) {
+                if (url == null) {
+                    main.stderrPrint("[mcp] {s}: type=http requires a \"url\" field, skipping.\n", .{server_name});
+                    continue;
+                }
                 self.spawnHttpServer(server_name, server_cfg) catch |e| {
                     main.stderrPrint("[mcp] Error connecting http server {s}: {s}\n", .{ server_name, @errorName(e) });
                 };
@@ -606,26 +643,37 @@ pub const McpClientManager = struct {
         const mcp_js = @import("mcp_js.zig");
         const url = json.findString(config_json, "url") orelse return error.MissingUrl;
 
-        // Collect env map entries as extra request headers (e.g. Authorization
-        // bearer token for the memory worker).
+        // Build the extra-headers JSON string for the wire module.
+        // Preferred source: the "headers" object in the server entry
+        //   "headers": { "Authorization": "Bearer <token>" }
+        // Backwards compat: "env" object entries are also treated as headers.
         var headers_buf = utils.BufWriter.init(self.alloc);
         defer headers_buf.deinit();
         {
             const w = &headers_buf;
             w.writeByte('{') catch |e| return e;
             var first = true;
+
+            if (json.findObject(config_json, "headers")) |hdr_obj| {
+                var it = @import("mcp_header_iter.zig").HttpHeaderIter{ .obj = hdr_obj };
+                while (it.next()) |kv| {
+                    if (!first) w.writeByte(',') catch |e| return e;
+                    w.writeByte('"') catch |e| return e;
+                    try writeEscaped(w, kv.key);
+                    w.writeAll("\":\"") catch |e| return e;
+                    try writeEscaped(w, kv.value);
+                    w.writeByte('"') catch |e| return e;
+                    first = false;
+                }
+            }
             if (json.findObject(config_json, "env")) |env_obj| {
                 var it = @import("mcp_header_iter.zig").HttpHeaderIter{ .obj = env_obj };
                 while (it.next()) |kv| {
                     if (!first) w.writeByte(',') catch |e| return e;
                     w.writeByte('"') catch |e| return e;
-                    for (kv.key) |ch| {
-                        if (ch == '"') w.writeAll("\\\"") catch |e| return e else w.writeByte(ch) catch |e| return e;
-                    }
+                    try writeEscaped(w, kv.key);
                     w.writeAll("\":\"") catch |e| return e;
-                    for (kv.value) |ch| {
-                        if (ch == '"') w.writeAll("\\\"") catch |e| return e else w.writeByte(ch) catch |e| return e;
-                    }
+                    try writeEscaped(w, kv.value);
                     w.writeByte('"') catch |e| return e;
                     first = false;
                 }

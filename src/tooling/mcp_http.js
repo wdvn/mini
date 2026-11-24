@@ -97,12 +97,12 @@ function _doRpc(url, headersJson, id, method, paramsJson, timeoutMs) {
   if (resp.status === 401 || resp.status === 403) {
     throw new Error("MCP HTTP auth failed (HTTP " + resp.status + ")");
   }
-  if (resp.status !== 200 && resp.status !== 202) {
+  if (resp.status !== 200 && resp.status !== 202 && resp.status !== 204) {
     throw new Error("MCP HTTP error (HTTP " + resp.status + "): " + String(resp.body || "").slice(0, 200));
   }
 
-  // 202 with empty body = notification accepted (or server defers response)
-  if (resp.status === 202) return id === null || id === undefined ? "ok" : "";
+  // 202/204 with empty body = notification accepted (or server defers response)
+  if (resp.status !== 200) return id === null || id === undefined ? "ok" : "";
 
   var rpc = _extractRpc(resp.body);
   if (rpc === null) {

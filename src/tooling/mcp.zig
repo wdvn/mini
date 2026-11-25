@@ -493,6 +493,20 @@ pub const McpServer = struct {
         return true;
     }
 
+    /// Free every string owned by a discovered tool and deinit the tools
+    /// list. Shared by the shutdown path and the spawnHttpServer fail paths
+    /// so that a server that is dropped before it is registered never leaks
+    /// its already-allocated tool strings.
+    fn freeDiscoveredTools(self: *McpServer) void {
+        for (self.tools.items) |t| {
+            self.alloc.free(t.tool_name);
+            self.alloc.free(t.prefixed_name);
+            self.alloc.free(t.description);
+            self.alloc.free(t.input_schema_json);
+        }
+        self.tools.deinit(self.alloc);
+    }
+
     /// Free HTTP-transport owned strings (safe to call on stdio servers — no-op).
     pub fn deinitHttp(self: *McpServer) void {
         if (self.http == null) return;
@@ -520,13 +534,7 @@ pub const McpServer = struct {
         if (self.child.id) |_| {
             _ = self.child.wait(main.g_io) catch {};
         }
-        for (self.tools.items) |t| {
-            self.alloc.free(t.tool_name);
-            self.alloc.free(t.prefixed_name);
-            self.alloc.free(t.description);
-            self.alloc.free(t.input_schema_json);
-        }
-        self.tools.deinit(self.alloc);
+        self.freeDiscoveredTools();
 
         // Free http strings (no-op for stdio servers).
         self.deinitHttp();
@@ -697,12 +705,18 @@ pub const McpClientManager = struct {
 
         server.handshake() catch |e| {
             main.stderrPrint("[mcp] {s}: http handshake failed ({s}), skipping.\n", .{ name, @errorName(e) });
+            server.freeDiscoveredTools();
             server.deinitHttp();
+            self.alloc.free(server.name);
             return;
         };
         server.discoverTools() catch |e| {
             main.stderrPrint("[mcp] {s}: http discoverTools failed ({s}), skipping.\n", .{ name, @errorName(e) });
+            // discoverTools may have appended some tools before failing; free
+            // them and the partial tools list so nothing is leaked.
+            server.freeDiscoveredTools();
             server.deinitHttp();
+            self.alloc.free(server.name);
             return;
         };
 
@@ -894,5 +908,71 @@ test "mcp parseConfig accepts servers and mcpServers" {
 
     mgr.parseConfig("{\"servers\":{}}");
     try std.testing.expectEqual(@as(usize, 0), mgr.toolCount());
+}
+
+// Reproduces the exact allocation+cleanup sequence of spawnHttpServer's fail
+// paths so a regression that leaks the server name / http strings / partially
+// discovered tools is caught at compile-test time.
+//
+// Two shapes are covered:
+//   (a) handshake fails  -> tools is still .empty (nothing appended)
+//   (b) discoverTools fails -> one tool was appended before the failure
+// In both cases the production code runs the identical 3-line cleanup:
+//   server.freeDiscoveredTools();
+//   server.deinitHttp();
+//   self.alloc.free(server.name);
+// If that cleanup is incomplete, DebugAllocator deinit at the end panics.
+test "mcp spawnHttpServer fail path frees name/http/tools (no leak)" {
+    var gpa = std.heap.DebugAllocator(.{ .stack_trace_frames = 16 }){};
+    const alloc = gpa.allocator();
+
+    // (a) handshake fail: .empty tools list, owned name + http strings.
+    {
+        const name = try alloc.dupe(u8, "memsvc");
+        const url = try alloc.dupe(u8, "http://127.0.0.1:1/mcp");
+        const hdrs = try alloc.dupe(u8, "{}");
+        var server = McpServer{
+            .alloc = alloc,
+            .name = name,
+            .tools = .empty,
+            .http = .{ .url = "", .headers_json = "{}" },
+            .http_url = url,
+            .http_headers_json = hdrs,
+        };
+        // ---- exact production fail-path cleanup ----
+        server.freeDiscoveredTools();
+        server.deinitHttp();
+        alloc.free(name);
+        // (releases url + hdrs owned by deinitHttp above)
+    }
+
+    // (b) discoverTools fail: one tool appended with 4 owned strings.
+    {
+        const name = try alloc.dupe(u8, "memsvc");
+        const url = try alloc.dupe(u8, "http://127.0.0.1:1/mcp");
+        const hdrs = try alloc.dupe(u8, "{}");
+        var server = McpServer{
+            .alloc = alloc,
+            .name = name,
+            .tools = .empty,
+            .http = .{ .url = "", .headers_json = "{}" },
+            .http_url = url,
+            .http_headers_json = hdrs,
+        };
+        try server.tools.append(alloc, .{
+            .server_name = server.name,
+            .tool_name = try alloc.dupe(u8, "add"),
+            .prefixed_name = try alloc.dupe(u8, "memsvc__add"),
+            .description = try alloc.dupe(u8, "add two ints"),
+            .input_schema_json = try alloc.dupe(u8, "{}"),
+        });
+        // ---- exact production fail-path cleanup ----
+        server.freeDiscoveredTools();
+        server.deinitHttp();
+        alloc.free(name);
+    }
+
+    // DebugAllocator panics here if ANY allocation from either block leaked.
+    try std.testing.expectEqual(std.heap.Check.ok, gpa.deinit());
 }
 

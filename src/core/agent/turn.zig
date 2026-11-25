@@ -590,6 +590,20 @@ pub fn handleActError(
         error.Interrupted => return handleInterruptedActError(self, act_id),
         error.LLMAuthenticationError => return handleAuthActError(self, act_id, e),
         error.LLMRateLimitExceeded, error.LLMProviderUnavailable => return handleThrottledActError(self, act_id, e, try_count, rate_limit_retries, history_len),
+        // Transport-level failures (connection refused / timed out / reset by peer /
+        // unexpected end of stream) are transient by nature: the LLM proxy or provider
+        // is temporarily unreachable. Retrying them immediately in a tight loop almost
+        // never helps (the peer is still down) and produces retry storms — 4 acts
+        // failing within the same second was observed in session journals. Route them
+        // through the throttled handler so they get exponential backoff (2s → 4s →
+        // 8s … capped at RATE_LIMIT_MAX_BACKOFF_S) and share the rate-limit retry
+        // budget instead of burning the generic act-retry budget.
+        error.ConnectionRefused,
+        error.ConnectionTimedOut,
+        error.ConnectionResetByPeer,
+        error.NetworkUnreachable,
+        error.EndOfStream,
+        => return handleThrottledActError(self, act_id, e, try_count, rate_limit_retries, history_len),
         error.LLMContextWindowExceeded => return handleContextExceededActError(self, act_id, e, try_count, max_retries, history_len),
         else => return handleGenericActError(self, act_id, e, try_count, max_retries, history_len),
     }

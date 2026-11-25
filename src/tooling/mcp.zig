@@ -331,10 +331,16 @@ pub const McpServer = struct {
         );
         defer self.alloc.free(code);
 
-        _ = mcp_js.evalToString(self.alloc, code) catch |e| {
+        // evalToString returns an owned dup of the JS result. A notification
+        // ignores the payload, so the string must be freed here or it leaks once
+        // per notify() — i.e. on every handshake. DebugAllocator reported it as
+        // "memory address ... leaked" at mcp.zig:334 (httpNotify) on every run
+        // that connected an HTTP MCP server.
+        const resp = mcp_js.evalToString(self.alloc, code) catch |e| {
             self.dispatchError(method, e);
             return e;
         };
+        self.alloc.free(resp);
     }
 
     /// Send notification (without awaiting response).
@@ -531,8 +537,16 @@ pub const McpServer = struct {
                 }
             }
         }
-        if (self.child.id) |_| {
-            _ = self.child.wait(main.g_io) catch {};
+        // Only the stdio transport owns a child process. For HTTP servers
+        // `child` is left `undefined` (never spawned), so touching
+        // self.child.id here reads uninitialised memory: in a Debug build it
+        // surfaced as `thread N panic: programmer bug caused syscall error:
+        // CHILD` inside childWaitPosix, i.e. every run that connected any
+        // HTTP MCP server aborted (exit 134) during mcp.deinit().
+        if (self.http == null) {
+            if (self.child.id) |_| {
+                _ = self.child.wait(main.g_io) catch {};
+            }
         }
         self.freeDiscoveredTools();
 

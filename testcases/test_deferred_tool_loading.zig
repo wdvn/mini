@@ -12,8 +12,11 @@ const mini = @import("mini");
 const tools_mod = mini.tools_mod;
 
 /// Names of the tools that must always be sent in deferred mode.
+/// Must match `registry.essential_tools` exactly and in order.
 const expected_essential = [_][]const u8{
-    "bash", "file_write", "file_edit", "http_request", "skills", "tool_search",
+    "bash",   "file_write",  "file_edit",
+    "http_request", "skills", "tool_search",
+    "compress_done", "invoke_subagent",
 };
 
 fn resetState() void {
@@ -51,8 +54,11 @@ test "deferred mode sends only the essential tool list" {
         try std.testing.expect(found);
     }
 
-    // Deferred tools must NOT be sent before promotion.
+    // An essential tool is never promoted: it is already sent every act.
     try std.testing.expect(!tools_mod.isToolPromoted("invoke_subagent"));
+    // Essential and deferred tiers must be disjoint (a name in both tiers is
+    // sent unconditionally AND advertised by tool_search, and can never be
+    // promoted — see registry.deferred_tools).
     for (defs) |td| {
         try std.testing.expect(!tools_mod.isDeferredTool(td.name));
     }
@@ -66,17 +72,16 @@ test "tool_search returns full schemas and promotes matches" {
     resetState();
 
     const out = try tools_mod.executeTool(alloc, mini.g_io, "tool_search",
-        \\{"query":"subagent","limit":5}
+        \\{"query":"artifact","limit":5}
     );
     defer alloc.free(out);
 
     // Full schema is materialized (not just a name).
-    try std.testing.expect(std.mem.indexOf(u8, out, "\"name\":\"invoke_subagent\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "\"name\":\"artifact_write\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "\"input_schema\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "\"task\"") != null);
 
     // Matching tools are promoted.
-    try std.testing.expect(tools_mod.isToolPromoted("invoke_subagent"));
+    try std.testing.expect(tools_mod.isToolPromoted("artifact_write"));
 
     // Every promoted tool becomes visible in the next resolved list, appended
     // after the essential prefix (grow-only, tail-append).
@@ -85,12 +90,12 @@ test "tool_search returns full schemas and promotes matches" {
     for (defs[expected_essential.len..]) |td| {
         try std.testing.expect(tools_mod.isDeferredTool(td.name));
     }
-    // invoke_subagent must be among the newly appended tools.
-    var found_subagent = false;
+    // artifact_write must be among the newly appended tools.
+    var found_artifact = false;
     for (defs) |td| {
-        if (std.mem.eql(u8, td.name, "invoke_subagent")) found_subagent = true;
+        if (std.mem.eql(u8, td.name, "artifact_write")) found_artifact = true;
     }
-    try std.testing.expect(found_subagent);
+    try std.testing.expect(found_artifact);
 }
 
 test "promotion list is grow-only and deterministic" {
@@ -101,15 +106,18 @@ test "promotion list is grow-only and deterministic" {
     resetState();
 
     tools_mod.promoteTool("artifact_write");
-    tools_mod.promoteTool("invoke_subagent");
-    // Duplicate + alias promotion must not reorder or duplicate entries.
+    tools_mod.promoteTool("artifact_read");
+    // Duplicate + alias + essential-name promotion must not reorder or
+    // duplicate entries; essential names are never promoted at all.
     tools_mod.promoteTool("artifact_write");
     tools_mod.promoteTool("write_file");
+    tools_mod.promoteTool("invoke_subagent");
 
     const first = tools_mod.resolveDeferredTools(alloc);
     try std.testing.expectEqual(expected_essential.len + 2, first.len);
     try std.testing.expectEqualStrings("artifact_write", first[expected_essential.len].name);
-    try std.testing.expectEqualStrings("invoke_subagent", first[expected_essential.len + 1].name);
+    try std.testing.expectEqualStrings("artifact_read", first[expected_essential.len + 1].name);
+    try std.testing.expect(!tools_mod.isToolPromoted("invoke_subagent"));
 
     // Re-resolving (next act) yields the identical prefix and order.
     const second = tools_mod.resolveDeferredTools(alloc);

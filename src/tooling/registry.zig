@@ -387,8 +387,12 @@ const essential_tools = [_][]const u8{
 };
 
 /// Built-in tools that are hidden until promoted.
+/// MUST stay disjoint from `essential_tools`: a tool in both tiers is sent
+/// unconditionally AND reported as "hidden" by tool_search, and
+/// promoteTool() silently no-ops for it (essential tools are never promoted),
+/// so `isToolPromoted` can never become true for its name.
 const deferred_tools = [_][]const u8{
-    "codeact",         "invoke_subagent", "batch_invoke_subagents",
+    "codeact",         "batch_invoke_subagents",
     "session_diagnostics", "artifact_write",  "artifact_read",
     "artifact_list",       "generate_image",  "generate_video",
     "image_attach",

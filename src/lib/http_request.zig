@@ -409,15 +409,32 @@ pub const ConnectTarget = struct {
     }
 };
 
-fn resolveConnectTarget(
+/// True for addresses the reachability probe must not touch.
+///
+/// Loopback connects cannot blackhole: the kernel resolves them locally, so a
+/// dead port returns `ECONNREFUSED` immediately and a live port completes
+/// immediately. There is nothing to bound, and probing anyway would open a
+/// throwaway TCP connection to every `127.0.0.1:port` endpoint — which is the
+/// exact shape of the deployment's LLM proxy (`MINI_LLM_URL=http://127.0.0.1:8080`),
+/// and of the integration tests' one-shot servers. A phantom `accept()` there is
+/// observable spam at best and a wasted connection slot at worst.
+fn isProbeExempt(addr4: [4]u8) bool {
+    // 127.0.0.0/8
+    return addr4[0] == 127;
+}
+
+pub fn resolveConnectTarget(
     io: std.Io,
     uri: std.Uri,
     host_buf: *[net.HostName.max_len]u8,
 ) ?ConnectTarget {
     // PSEUDOCODE:
     // 1. IPv4 preference and TLS support gate the whole pre-connect path.
-    // 2. Skip host names that are already IP literals.
-    // 3. Resolve the first A record and render it as a dotted quad.
+    // 2. IP-literal hosts (LAN/proxy endpoints, e.g. http://10.255.255.1:8080)
+    //    skip DNS but MUST still get the bounded probe: build the target
+    //    straight from the literal. Host *names* go through resolution.
+    // 3. Loopback is exempt — it cannot blackhole (see `isProbeExempt`).
+    // 4. Resolve the first A record and render it as a dotted quad.
     if (!preferIpv4()) return null;
 
     const protocol = std.http.Client.Protocol.fromUri(uri) orelse return null;
@@ -425,20 +442,47 @@ fn resolveConnectTarget(
 
     const host_name = uri.getHost(host_buf) catch return null;
 
-    if (net.IpAddress.parseIp4(host_name.bytes, uri.port orelse 0)) |_| return null else |_| {}
-    if (net.IpAddress.parseIp6(host_name.bytes, uri.port orelse 0)) |_| return null else |_| {}
-
     const port: u16 = uri.port orelse switch (protocol) {
         .plain => 80,
         .tls => 443,
     };
 
+    // IPv4 literal: no DNS, but the probe is exactly what this path needs. A
+    // blackholed literal address is the *most* common shape for a hanging
+    // connect (LAN/proxy endpoints), and skipping the probe here meant the
+    // kernel's full SYN-retry window (~127s) applied with Ctrl+C unobserved.
+    if (net.IpAddress.parseIp4(host_name.bytes, port)) |ip| {
+        // Loopback needs no probe, and probing it would add a phantom
+        // connection to a local endpoint.
+        if (isProbeExempt(ip.ip4.bytes)) return null;
+
+        var target = ConnectTarget{
+            .ip_str = undefined,
+            .ip_len = 0,
+            .addr4 = ip.ip4.bytes,
+            .port = port,
+            .protocol = protocol,
+            .host_name = host_name,
+        };
+        @memcpy(target.ip_str[0..host_name.bytes.len], host_name.bytes);
+        target.ip_len = host_name.bytes.len;
+        return target;
+    } else |_| {}
+
+    // IPv6 literals cannot use the IPv4 reachability probe, so fall back to
+    // std's own connect (unchanged legacy behaviour).
+    if (net.IpAddress.parseIp6(host_name.bytes, port)) |_| return null else |_| {}
+
     const addr = resolveFirstIpv4(io, host_name, port) orelse return null;
+
+    // Same exemption for host names that resolve to loopback (`localhost`).
+    const resolved: [4]u8 = .{ addr.bytes[0], addr.bytes[1], addr.bytes[2], addr.bytes[3] };
+    if (isProbeExempt(resolved)) return null;
 
     var target = ConnectTarget{
         .ip_str = undefined,
         .ip_len = 0,
-        .addr4 = .{ addr.bytes[0], addr.bytes[1], addr.bytes[2], addr.bytes[3] },
+        .addr4 = resolved,
         .port = port,
         .protocol = protocol,
         .host_name = host_name,

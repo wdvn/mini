@@ -576,6 +576,30 @@ fn handleGenericActError(
     return .retry_act;
 }
 
+/// True for errors that are transient transport failures: the LLM proxy or
+/// provider is temporarily unreachable. Such errors must share the rate-limit
+/// backoff budget instead of the generic immediate-retry budget — retrying them
+/// in a tight loop almost never helps (the peer is still down) and produced
+/// retry storms (4 acts failing within the same second, seen in session
+/// journals; PR #23).
+///
+/// `ConnectTimeout` belongs here too: it is the connect probe's own budget
+/// expiry (lib/http_request.zig::probeIpv4Reachable) — the peer did not answer
+/// within the connect budget — but it used to fall through to the generic
+/// handler, which rolls back and retries *immediately* with no backoff (#26).
+pub fn isTransientTransportError(e: anyerror) bool {
+    return switch (e) {
+        error.ConnectionRefused,
+        error.ConnectionTimedOut,
+        error.ConnectionResetByPeer,
+        error.NetworkUnreachable,
+        error.EndOfStream,
+        error.ConnectTimeout,
+        => true,
+        else => false,
+    };
+}
+
 /// Dispatches classified error handling during act loop execution.
 pub fn handleActError(
     self: *AgentLoop,
@@ -590,22 +614,16 @@ pub fn handleActError(
         error.Interrupted => return handleInterruptedActError(self, act_id),
         error.LLMAuthenticationError => return handleAuthActError(self, act_id, e),
         error.LLMRateLimitExceeded, error.LLMProviderUnavailable => return handleThrottledActError(self, act_id, e, try_count, rate_limit_retries, history_len),
-        // Transport-level failures (connection refused / timed out / reset by peer /
-        // unexpected end of stream) are transient by nature: the LLM proxy or provider
-        // is temporarily unreachable. Retrying them immediately in a tight loop almost
-        // never helps (the peer is still down) and produces retry storms — 4 acts
-        // failing within the same second was observed in session journals. Route them
-        // through the throttled handler so they get exponential backoff (2s → 4s →
-        // 8s … capped at RATE_LIMIT_MAX_BACKOFF_S) and share the rate-limit retry
-        // budget instead of burning the generic act-retry budget.
-        error.ConnectionRefused,
-        error.ConnectionTimedOut,
-        error.ConnectionResetByPeer,
-        error.NetworkUnreachable,
-        error.EndOfStream,
-        => return handleThrottledActError(self, act_id, e, try_count, rate_limit_retries, history_len),
         error.LLMContextWindowExceeded => return handleContextExceededActError(self, act_id, e, try_count, max_retries, history_len),
-        else => return handleGenericActError(self, act_id, e, try_count, max_retries, history_len),
+        // Transport-level failures are transient by nature: the LLM proxy or
+        // provider is temporarily unreachable. Route them through the throttled
+        // handler so they get exponential backoff (2s → 4s → 8s … capped at
+        // RATE_LIMIT_MAX_BACKOFF_S) and share the rate-limit retry budget
+        // instead of burning the generic act-retry budget.
+        else => if (isTransientTransportError(e))
+            return handleThrottledActError(self, act_id, e, try_count, rate_limit_retries, history_len)
+        else
+            return handleGenericActError(self, act_id, e, try_count, max_retries, history_len),
     }
 }
 
@@ -649,6 +667,35 @@ test "terminal Act errors preserve ACP exhaustion reason" {
         proto.FailureReason.provider_unavailable,
         actErrorTransition(.fail_provider_unavailable).fail,
     );
+}
+
+test "issue26: every transient transport error shares the throttled backoff path" {
+    // Guards the classification itself: if any of these ever falls back to the
+    // generic handler, the act is retried immediately with no backoff and we
+    // regress to the retry storm described in PR #23.
+    for ([_]anyerror{
+        error.ConnectionRefused,
+        error.ConnectionTimedOut,
+        error.ConnectionResetByPeer,
+        error.NetworkUnreachable,
+        error.EndOfStream,
+        // The connect probe's own budget expiry — the half of #26 that was
+        // missing: it used to land in handleGenericActError (immediate retry).
+        error.ConnectTimeout,
+    }) |e| {
+        try std.testing.expect(isTransientTransportError(e));
+    }
+}
+
+test "issue26: non-transport errors are not swallowed into the backoff path" {
+    // Rate limits/providers have their own branch; these must stay generic so
+    // the `else` fall-through is proven to be reachable for real errors.
+    try std.testing.expect(!isTransientTransportError(error.LLMRateLimitExceeded));
+    try std.testing.expect(!isTransientTransportError(error.LLMProviderUnavailable));
+    try std.testing.expect(!isTransientTransportError(error.LLMAuthenticationError));
+    try std.testing.expect(!isTransientTransportError(error.LLMContextWindowExceeded));
+    try std.testing.expect(!isTransientTransportError(error.OutOfMemory));
+    try std.testing.expect(!isTransientTransportError(error.Interrupted));
 }
 
 fn executeSingleActAttempt(

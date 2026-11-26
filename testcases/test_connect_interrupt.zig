@@ -11,10 +11,18 @@
 //! the connect budget expires), the call must return promptly instead of blocking
 //! for the kernel retry window.
 //!
-//! The target is built directly rather than resolved from a URL: `preconnectIpv4`
-//! intentionally skips host names that are already IP literals, so a literal-only
-//! URL would never reach the connect path under test. 192.0.2.0/24 is RFC 5737
-//! TEST-NET-1, guaranteed non-routable, so the connect genuinely blackholes.
+//! 192.0.2.0/24 is RFC 5737 TEST-NET-1, guaranteed non-routable, so the connect
+//! genuinely blackholes.
+//!
+//! Two entry points are covered:
+//!   * `connectTargetInterruptible` — the probe itself, driven by a hand-built
+//!     `ConnectTarget`.
+//!   * `preconnectIpv4Interruptible` with a **literal-IP URL** — the end-to-end
+//!     path a real config uses (`MINI_LLM_URL=http://10.255.255.1:8080/v1`).
+//!     This one used to bail out of `resolveConnectTarget()` with `null`
+//!     whenever the host was already an IP literal (issue #26), so the bounded
+//!     probe was skipped entirely and `std`'s unbounded `connect(2)` inherited
+//!     the kernel's ~127s SYN-retry window with Ctrl+C unobserved.
 
 const std = @import("std");
 const testing = std.testing;
@@ -148,3 +156,115 @@ test "connect: reachable target succeeds promptly" {
 }
 
 
+// ---------------------------------------------------------------------------
+// Issue #26: literal-IP endpoints must get the bounded probe too.
+//
+// `resolveConnectTarget()` used to `return null` as soon as the host parsed as
+// an IPv4/IPv6 literal — "std will handle it". That made the *most common*
+// hanging shape (LAN/proxy endpoints configured as a numeric IP, e.g.
+// `MINI_LLM_URL=http://10.255.255.1:8080/v1`) skip the bounded probe entirely,
+// so the kernel's full SYN-retry window applied and Ctrl+C was unobserved.
+// ---------------------------------------------------------------------------
+
+test "issue26: literal-IPv4 URL gets the bounded probe (interrupt is honoured)" {
+    const io = testing.io;
+
+    signals.setInterrupted(false);
+    defer signals.setInterrupted(false);
+
+    const interrupter = try std.Thread.spawn(.{}, struct {
+        fn run() void {
+            std.Io.sleep(std.testing.io, std.Io.Duration.fromMilliseconds(200), .awake) catch {};
+            signals.setInterrupted(true);
+        }
+    }.run, .{});
+    defer interrupter.join();
+
+    // `preconnectIpv4Interruptible` warms the TLS state (CA bundle), so the
+    // client owns allocations and must be deinit'd. Safe here: the interrupt
+    // path never returns a connection to release.
+    var client = std.http.Client{ .allocator = testing.allocator, .io = io };
+    defer client.deinit();
+    const uri = try std.Uri.parse("http://192.0.2.1:9/");
+
+    const started = mini.utils.milliTimestamp();
+    const result = http_request.preconnectIpv4Interruptible(&client, uri);
+    const elapsed_ms = mini.utils.milliTimestamp() - started;
+
+    // Before the fix this hung for the kernel retry window (~127s) and returned
+    // a connection (probe skipped -> plain blocking connect).
+    try testing.expectError(error.Interrupted, result);
+    try testing.expect(elapsed_ms < 5_000);
+}
+
+test "issue26: literal-IPv4 URL honours the connect budget, not the kernel retry window" {
+    const io = testing.io;
+
+    signals.setInterrupted(false);
+    defer signals.setInterrupted(false);
+
+    var client = std.http.Client{ .allocator = testing.allocator, .io = io };
+    defer client.deinit();
+    const uri = try std.Uri.parse("http://192.0.2.1:9/");
+
+    const started = mini.utils.milliTimestamp();
+    const result = http_request.preconnectIpv4InterruptibleBudget(&client, uri, 1_000);
+    const elapsed_ms = mini.utils.milliTimestamp() - started;
+
+    try testing.expectError(error.ConnectTimeout, result);
+    try testing.expect(elapsed_ms < 5_000);
+}
+
+test "issue26: resolveConnectTarget builds a target for a literal-IPv4 host" {
+    // Direct unit coverage for the branch that used to `return null`.
+    const io = testing.io;
+    var host_buf: [std.Io.net.HostName.max_len]u8 = undefined;
+    const uri = try std.Uri.parse("http://10.255.255.1:8080/v1");
+
+    const target = http_request.resolveConnectTarget(io, uri, &host_buf) orelse
+        return error.TestUnexpectedResult;
+
+    // Literal bytes must survive verbatim (no DNS round-trip involved).
+    try testing.expectEqualStrings("10.255.255.1", target.ip_buf_slice());
+    try testing.expectEqual([4]u8{ 10, 255, 255, 1 }, target.addr4);
+    try testing.expectEqual(@as(u16, 8080), target.port);
+    try testing.expectEqual(std.http.Client.Protocol.plain, target.protocol);
+}
+
+test "issue26: resolveConnectTarget still bails out for IPv6 literals" {
+    // IPv6 cannot use the IPv4 reachability probe, so falling back to std is
+    // correct there — this pins that the fix did not accidentally widen.
+    const io = testing.io;
+    var host_buf: [std.Io.net.HostName.max_len]u8 = undefined;
+    const uri = try std.Uri.parse("http://[2001:db8::1]:8080/");
+
+    try testing.expect(http_request.resolveConnectTarget(io, uri, &host_buf) == null);
+}
+
+test "issue26: loopback is exempt from the probe (no phantom connection)" {
+    // A loopback connect cannot blackhole: the kernel answers locally, so a dead
+    // port fails instantly and a live one completes instantly. Probing anyway
+    // opened a throwaway TCP connection to every 127.0.0.1:port endpoint — which
+    // is exactly the deployment's LLM proxy shape, and it broke the one-shot
+    // integration servers in this file's sibling tests.
+    const io = testing.io;
+    var host_buf: [std.Io.net.HostName.max_len]u8 = undefined;
+
+    for ([_][]const u8{
+        "http://127.0.0.1:8080/v1",
+        "http://127.1.2.3:9/",
+        "http://localhost:1234/",
+    }) |url| {
+        const uri = try std.Uri.parse(url);
+        try testing.expect(http_request.resolveConnectTarget(io, uri, &host_buf) == null);
+    }
+}
+
+test "issue26: a routable literal is NOT exempt" {
+    // Pins that the exemption is loopback-only, not "all literals".
+    const io = testing.io;
+    var host_buf: [std.Io.net.HostName.max_len]u8 = undefined;
+    const uri = try std.Uri.parse("http://10.255.255.1:8080/v1");
+
+    try testing.expect(http_request.resolveConnectTarget(io, uri, &host_buf) != null);
+}

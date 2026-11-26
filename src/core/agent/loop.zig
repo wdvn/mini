@@ -598,7 +598,33 @@ fn initWatchdog(alloc: Allocator, io: std.Io, coordinator: *act_queue.ActCoordin
     }
 
     /// Releases memory.
+    /// If SIGTERM/SIGHUP asked us to stop, close the durable task record as
+    /// `interrupted` so a later `--continue`/`--resume` can pick it up.
+    ///
+    /// Idempotent: a task already at a terminal status is left alone, and a
+    /// process that never started a task is a no-op.
+    fn closeTaskOnTermination(self: *AgentLoop) void {
+        if (!signals.isTerminating()) return;
+        const tm = if (self.task_mgr) |m| m else return;
+        const rec = if (tm.record) |r| r else return;
+        if (rec.status != .running) return;
+        // Persist whatever the current act produced before closing, so the
+        // resumed run does not lose work done up to the interrupt.
+        tm.appendActDelta(self.io, &self.history);
+        tm.finish(self.io, .interrupted);
+        main.stderrPrint("\n\x1b[33m[agent] Task interrupted by system restart — resume with --continue\x1b[0m\n", .{});
+    }
+
     pub fn deinit(self: *AgentLoop) void {
+        // Close the durable task if the process is being terminated mid-act.
+        //
+        // Normally `finishTurn` writes the terminal task status. But SIGTERM can
+        // arrive while an act is still running, so the turn never reaches that
+        // code — and before this the record stayed `running` forever, making it
+        // indistinguishable from a task that was actually executing. Closing it
+        // as `interrupted` here is what makes `--resume`/`--continue` work after
+        // a deploy.
+        self.closeTaskOnTermination();
         // Join any in-flight async memory extraction before tearing down
         // shared state (backend, memory store) it may still be using.
         if (self.extraction_thread) |t| {

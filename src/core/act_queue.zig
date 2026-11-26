@@ -11,6 +11,8 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const utils = @import("utils.zig");
+// Interrupt flag is process-global; resetTurn must be able to drain it.
+const signals = @import("signals.zig");
 
 // ---------------------------------------------------------------------------
 // Act Status & Monitor State
@@ -167,6 +169,21 @@ pub const ActCoordinator = struct {
             self.alloc.free(adv);
             self.pending_recap_advisory = null;
         }
+
+        // Drain watchdog state left over from an aborted previous turn (#30).
+        //
+        // A watchdog KILL sets `pending_timeout_context` and `signals.interrupted`
+        // and expects `handleInterruptedActError` to consume them. When the turn
+        // dies *before* reaching that handler (crash, hard kill, an error path
+        // that unwinds straight out of the act loop), both survive into the next
+        // turn: the reason string is then injected as a `[System Event]` on top
+        // of an act the new turn never took, and the stale interrupt flag aborts
+        // the new act immediately (observed 26x across 5 session files).
+        if (self.pending_timeout_context) |ctx| {
+            self.alloc.free(ctx);
+            self.pending_timeout_context = null;
+        }
+        signals.setInterrupted(false);
 
         self.turn_active.store(true, .seq_cst);
         self.turn_completed.store(false, .seq_cst);
@@ -419,4 +436,63 @@ test "ActCoordinator: pending recap advisory queue" {
 
     // Popping again should yield null
     try std.testing.expect(coord.popPendingRecapAdvisory() == null);
+}
+
+test "issue30: resetTurn drains a leftover watchdog timeout reason" {
+    // A watchdog KILL stores the reason and expects handleInterruptedActError to
+    // consume it. When the turn dies before reaching that handler, the stale
+    // string used to survive into the next turn and get injected as a
+    // `[System Event]` describing an action the new turn never took.
+    const alloc = std.testing.allocator;
+    var coord = ActCoordinator.init(alloc);
+    defer coord.deinit();
+
+    try coord.setPendingTimeoutContext("The action identifier is empty and produced zero bytes for 120s");
+    // Sanity: the setter works and the value round-trips (pop returns an owned
+    // slice, so it must be freed).
+    const sanity = coord.popPendingTimeoutContext();
+    try std.testing.expect(sanity != null);
+    alloc.free(sanity.?);
+
+    // Re-arm, then simulate the next turn starting without anyone draining it.
+    try coord.setPendingTimeoutContext("stale reason from the previous turn");
+    coord.resetTurn();
+    try std.testing.expect(coord.popPendingTimeoutContext() == null);
+}
+
+test "issue30: resetTurn clears a stale interrupt flag" {
+    // Same failure mode, other half: a watchdog KILL also sets the global
+    // interrupt flag. If it survives into the next turn, `renderStepHeader()`
+    // returns error.Interrupted immediately and the new act dies before doing
+    // anything (observed as "the agent stops mid-turn for no reason").
+    const alloc = std.testing.allocator;
+    var coord = ActCoordinator.init(alloc);
+    defer coord.deinit();
+
+    signals.setInterrupted(false);
+    defer signals.setInterrupted(false);
+
+    signals.setInterrupted(true);
+    try std.testing.expect(signals.isInterrupted());
+
+    coord.resetTurn();
+    try std.testing.expect(!signals.isInterrupted());
+}
+
+test "issue30: resetTurn still resets the monitoring state it always did" {
+    // Guard against the drain logic accidentally replacing the original resets.
+    const alloc = std.testing.allocator;
+    var coord = ActCoordinator.init(alloc);
+    defer coord.deinit();
+
+    coord.setTimedOut(true);
+    try coord.setPendingTimeoutContext("boom");
+
+    coord.resetTurn();
+
+    const state = coord.getMonitorState();
+    try std.testing.expectEqual(@as(usize, 0), state.completed_acts);
+    try std.testing.expectEqual(@as(usize, 0), state.act_id);
+    try std.testing.expect(!state.is_timed_out);
+    try std.testing.expect(coord.popPendingTimeoutContext() == null);
 }

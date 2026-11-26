@@ -331,6 +331,11 @@ pub fn flushActProgress(self: *AgentLoop, act_id: usize) !void {
 }
 
 fn handleInterruptedActError(self: *AgentLoop, act_id: usize) !ActErrorResolution {
+    // PSEUDOCODE:
+    // 1. Both interrupt flavours (watchdog KILL, user Ctrl+C) must close the
+    //    act in the journal — otherwise `act_started` is left dangling (#30).
+    // 2. Watchdog path: feed the reason to the next act, then continue.
+    // 3. User path: stop the turn.
     if (self.coordinator.isTimedOut()) {
         const timeout_ctx = self.coordinator.popPendingTimeoutContext();
         defer if (timeout_ctx) |ctx| self.alloc.free(ctx);
@@ -349,6 +354,17 @@ fn handleInterruptedActError(self: *AgentLoop, act_id: usize) !ActErrorResolutio
         self.coordinator.setTimedOut(false);
         self.last_act_failed = true;
 
+        // Close the act before the reason is consumed by the next act.
+        if (self.journal) |*j| {
+            j.recordError(self.io, act_id, .act_cancelled, "Act killed by Watchdog (timeout)", .{
+                .backend = self.backend.name(),
+                .model = self.backend.model(),
+                .error_name = "WatchdogTimeout",
+                .attempt = self.current_act_attempt,
+                .raw_snippet = reason,
+            }) catch {};
+        }
+
         const err_msg = try std.fmt.allocPrint(self.alloc, prompts_mod.watchdog_timeout_fmt, .{reason});
         defer self.alloc.free(err_msg);
         try self.history.addAssistantObservation(err_msg);
@@ -365,6 +381,11 @@ fn handleInterruptedActError(self: *AgentLoop, act_id: usize) !ActErrorResolutio
     } else {
         main.stderrPrint("\n\x1b[33m[Stopped by user (Ctrl+C)]\x1b[0m\n", .{});
     }
+    self.last_act_failed = true;
+    if (self.journal) |*j| {
+        j.recordEvent(self.io, act_id, .act_cancelled, "Act cancelled by user (Ctrl+C)") catch {};
+    }
+    self.coordinator.finishAct(act_id, false);
     return .stop_turn;
 }
 

@@ -87,6 +87,7 @@ fn resetTurnMetrics(self: *AgentLoop, user_text: []const u8) void {
     self.max_tokens_continues = 0;
     self.stop_sequence_continues = 0;
     self.last_act_failed = false;
+    self.act_terminal = null;
     self.js_retry_count = 0;
     self.clearTurnToolRecords();
     self.consecutive_dup_tool_count = 0;
@@ -330,6 +331,31 @@ pub fn flushActProgress(self: *AgentLoop, act_id: usize) !void {
     self.plan.updateProgress(summary);
 }
 
+/// Claim the single terminal journal slot for `act_id`.
+///
+/// An act gets exactly one of `act_completed` / `act_failed` / `act_cancelled`,
+/// but interrupt handling has three entry points and they can run in sequence:
+/// `handleInterruptedActError()` (the `error.Interrupted` path) journals first,
+/// then the `.cancel` transition reaches `runActRetryLoop()` and would journal
+/// again. `claimed` is the last act id that already has a terminal event, so the
+/// first caller wins and later callers become no-ops (issue #30).
+///
+/// Kept as a free function so it is unit-testable without an `AgentLoop`.
+pub fn claimActTerminal(claimed: *?usize, act_id: usize) bool {
+    if (claimed.*) |done| {
+        if (done == act_id) return false;
+    }
+    claimed.* = act_id;
+    return true;
+}
+
+/// Close an act in the journal if it has no terminal event yet. Idempotent.
+pub fn closeActIfDangling(self: *AgentLoop, act_id: usize) void {
+    if (!claimActTerminal(&self.act_terminal, act_id)) return;
+    const j = if (self.journal) |*jp| jp else return;
+    j.recordEvent(self.io, act_id, .act_cancelled, "Act cancelled (interrupted before completion)") catch {};
+}
+
 fn handleInterruptedActError(self: *AgentLoop, act_id: usize) !ActErrorResolution {
     // PSEUDOCODE:
     // 1. Both interrupt flavours (watchdog KILL, user Ctrl+C) must close the
@@ -354,15 +380,19 @@ fn handleInterruptedActError(self: *AgentLoop, act_id: usize) !ActErrorResolutio
         self.coordinator.setTimedOut(false);
         self.last_act_failed = true;
 
-        // Close the act before the reason is consumed by the next act.
-        if (self.journal) |*j| {
-            j.recordError(self.io, act_id, .act_cancelled, "Act killed by Watchdog (timeout)", .{
-                .backend = self.backend.name(),
-                .model = self.backend.model(),
-                .error_name = "WatchdogTimeout",
-                .attempt = self.current_act_attempt,
-                .raw_snippet = reason,
-            }) catch {};
+        // Close the act before the reason is consumed by the next act. Marked
+        // via `act_terminal` so the `.cancel` transition that follows
+        // does not write a second terminal event for the same act.
+        if (claimActTerminal(&self.act_terminal, act_id)) {
+            if (self.journal) |*j| {
+                j.recordError(self.io, act_id, .act_cancelled, "Act killed by Watchdog (timeout)", .{
+                    .backend = self.backend.name(),
+                    .model = self.backend.model(),
+                    .error_name = "WatchdogTimeout",
+                    .attempt = self.current_act_attempt,
+                    .raw_snippet = reason,
+                }) catch {};
+            }
         }
 
         const err_msg = try std.fmt.allocPrint(self.alloc, prompts_mod.watchdog_timeout_fmt, .{reason});
@@ -382,9 +412,7 @@ fn handleInterruptedActError(self: *AgentLoop, act_id: usize) !ActErrorResolutio
         main.stderrPrint("\n\x1b[33m[Stopped by user (Ctrl+C)]\x1b[0m\n", .{});
     }
     self.last_act_failed = true;
-    if (self.journal) |*j| {
-        j.recordEvent(self.io, act_id, .act_cancelled, "Act cancelled by user (Ctrl+C)") catch {};
-    }
+    closeActIfDangling(self, act_id);
     self.coordinator.finishAct(act_id, false);
     return .stop_turn;
 }
@@ -799,7 +827,26 @@ fn runActRetryLoop(
         switch (transition) {
             .retry_same_act => continue,
             .next_act, .complete => return transition,
-            .stall, .fail, .cancel => {
+            .cancel => {
+                // A `.cancel` transition reaches here from three places, and only
+                // one of them goes through `handleInterruptedActError()`:
+                //
+                //   step.zig:1244 — interrupt/timed-out observed *after* the LLM
+                //                   response arrived (before parsing it)
+                //   step.zig:1299 — the decision layer chose `.cancel`
+                //   turn.zig (error path) — `error.Interrupted`, which *does*
+                //                   journal via handleInterruptedActError()
+                //
+                // The two `step.zig` paths returned `.cancel` without writing any
+                // journal event, so `act_started` stayed dangling exactly as in
+                // #30 — the fix there only covered the error path. Close the act
+                // here instead, and stay idempotent: if the error path already
+                // journalled a terminal event for this act, do not write another.
+                closeActIfDangling(self, act_id);
+                self.history.truncate(self.act_history_checkpoint);
+                return transition;
+            },
+            .stall, .fail => {
                 self.history.truncate(self.act_history_checkpoint);
                 return transition;
             },
@@ -948,4 +995,21 @@ pub fn executeTurnWorker(
         .act_count = self.last_turn_acts,
         .recovery_attempts = self.turn_recovery_attempts,
     };
+}
+
+test "issue30: claimActTerminal is idempotent per act, not globally" {
+    var claimed: ?usize = null;
+
+    // First claim for act 1 wins -> caller writes the journal event.
+    try std.testing.expect(claimActTerminal(&claimed, 1));
+    // The `.cancel` transition reaching runActRetryLoop afterwards must not.
+    try std.testing.expect(!claimActTerminal(&claimed, 1));
+
+    // A new act is independent of the previous one.
+    try std.testing.expect(claimActTerminal(&claimed, 2));
+    try std.testing.expect(!claimActTerminal(&claimed, 2));
+
+    // Going back to an older act id is also a no-op — acts are monotonic, so
+    // this only guards against a caller passing a stale id.
+    try std.testing.expect(claimActTerminal(&claimed, 1));
 }

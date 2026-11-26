@@ -274,6 +274,12 @@ pub const AgentLoop = struct {
     current_act_attempt: usize = 1,
     /// History length at the start of the active Act (before any retry attempt).
     act_history_checkpoint: usize = 0,
+    /// Idempotency guard for "exactly one terminal journal event per act".
+    /// Interrupt handling has three entry points (the `error.Interrupted` path via
+    /// `handleInterruptedActError`, and two `.cancel` transitions in `step.zig`);
+    /// this keeps the journalling idempotent so an act never gets two terminal
+    /// events, and never gets zero (issue #30).
+    act_terminal: ?usize = null,
     last_recovery_class: ?proto.RecoveryClass = null,
     last_failure_reason: ?proto.FailureReason = null,
     last_act_usage: ?journal_mod.DeltaUsage = null,

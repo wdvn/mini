@@ -75,16 +75,17 @@ pub fn build(b: *std.Build) void {
     const wf = b.addWriteFiles();
     const gen_dir = wf.getDirectory();
     _ = wf.addCopyFile(mcp_http_js, "mcp_http.js");
-    b.installArtifact(qjsc_exe);
-    const qjsc_installed = b.getInstallPath(.bin, "qjsc-host");
-    const run_qjsc = b.addSystemCommand(&.{qjsc_installed});
+    // Use addArtifactArg so the run step depends on qjsc-host being installed
+    // and its path is resolved by the build graph (avoids FileNotFound races
+    // on clean builds where zig-out/bin/qjsc-host does not exist yet).
+    const run_qjsc = b.addRunArtifact(qjsc_exe);
     run_qjsc.addArgs(&.{
         "-o",       "mcp_http_c.c",
         "-N",       "qjsc_mcp_http",
         "-m",
         "-s",
-        "mcp_http.js",
     });
+    _ = run_qjsc.addFileArg(mcp_http_js);
     run_qjsc.setCwd(gen_dir);
 
     const qjs_mod = b.createModule(.{

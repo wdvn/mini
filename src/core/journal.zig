@@ -19,6 +19,14 @@ pub const ActEventType = enum {
     act_started,
     act_completed,
     act_failed,
+    /// Act ended without a result: cancelled by the user (Ctrl+C) or killed by
+    /// the watchdog. Distinct from `act_failed` (an *error* was classified) and
+    /// from `act_completed` (the act produced a result).
+    ///
+    /// Without this, every interrupted act left its `act_started` with no
+    /// partner, and `session_diagnostics.evaluateAliveState()` reported
+    /// `executing_act` for sessions that were already dead (#30).
+    act_cancelled,
     llm_generation_ended,
     llm_response_invalid,
     agent_decision,

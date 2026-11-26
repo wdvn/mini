@@ -177,6 +177,40 @@ pub const TaskStore = struct {
         try cwd.rename(tmp_path, cwd, self.file_path, io);
     }
 
+    /// Reads `tasks.jsonl` once and returns the latest record per `task_id`.
+    ///
+    /// Callers that need many lookups (e.g. retention GC over every task
+    /// directory) must use this instead of calling `readLatest` per id:
+    /// `readLatest` re-reads and re-parses the whole append-only file on every
+    /// call, which turns a directory scan into O(dirs x lines).
+    pub fn loadLatest(self: *TaskStore, alloc: Allocator, io: std.Io) !LatestRecords {
+        const content = try self.readFileAlloc(io);
+        defer self.alloc.free(content);
+
+        var out = LatestRecords{ .alloc = alloc };
+        errdefer out.deinit();
+
+        var it = std.mem.splitScalar(u8, content, '\n');
+        while (it.next()) |line| {
+            const trimmed = std.mem.trim(u8, line, " \t\r");
+            if (trimmed.len == 0) continue;
+            const parsed = std.json.parseFromSlice(TaskRecord, self.alloc, trimmed, .{
+                .ignore_unknown_fields = true,
+            }) catch continue;
+            defer parsed.deinit();
+            const dup = try dupRecord(alloc, parsed.value);
+            if (out.map.getPtr(dup.task_id)) |existing| {
+                existing.deinit(alloc);
+                existing.* = dup;
+            } else {
+                const key = try alloc.dupe(u8, dup.task_id);
+                errdefer alloc.free(key);
+                try out.map.put(alloc, key, dup);
+            }
+        }
+        return out;
+    }
+
     fn readFileAlloc(self: *TaskStore, io: std.Io) ![]u8 {
         const cwd = std.Io.Dir.cwd();
         const f = try cwd.openFile(io, self.file_path, .{});
@@ -193,5 +227,29 @@ pub const TaskStore = struct {
         errdefer alloc.free(out.task_id);
         out.title = try alloc.dupe(u8, rec.title);
         return out;
+    }
+};
+
+/// Latest `TaskRecord` per `task_id`, produced by `TaskStore.loadLatest`.
+/// Owned: release with `deinit`.
+pub const LatestRecords = struct {
+    map: std.StringHashMapUnmanaged(TaskRecord) = .empty,
+    alloc: Allocator,
+
+    pub fn deinit(self: *LatestRecords) void {
+        var it = self.map.iterator();
+        while (it.next()) |entry| {
+            entry.value_ptr.deinit(self.alloc);
+            self.alloc.free(entry.key_ptr.*);
+        }
+        self.map.deinit(self.alloc);
+    }
+
+    pub fn get(self: *const LatestRecords, task_id: []const u8) ?*const TaskRecord {
+        return self.map.getPtr(task_id);
+    }
+
+    pub fn count(self: *const LatestRecords) usize {
+        return self.map.count();
     }
 };

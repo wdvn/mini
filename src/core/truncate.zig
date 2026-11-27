@@ -58,6 +58,9 @@ pub fn smartTruncate(
         const p = offload.writeOffload(alloc, io, n, content);
         break :blk p;
     } else null;
+    // `writeOffload` hands back an owned path; the marker below is the only
+    // consumer, so it must be released before this function returns.
+    defer if (offload_path) |p| alloc.free(p);
 
     const head_len = (cap * 2) / 3;
     const tail_len = cap - head_len;

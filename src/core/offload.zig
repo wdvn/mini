@@ -74,12 +74,18 @@ pub fn writeOffload(
     defer alloc.free(dir);
 
     const file_path = std.fmt.allocPrint(alloc, "{s}/{s}", .{ dir, name }) catch return null;
-    errdefer alloc.free(file_path);
+    // This function reports failure with `return null`, never with an error, so
+    // `errdefer` would never fire and every failed offload leaked `file_path`.
+    // Free it explicitly on each failure path instead.
+    var keep_path = false;
+    defer if (!keep_path) alloc.free(file_path);
 
     const cwd = std.Io.Dir.cwd();
     const file = cwd.createFile(io, file_path, .{ .truncate = true }) catch return null;
     defer file.close(io);
     file.writeStreamingAll(io, content) catch return null;
+
+    keep_path = true;
     return file_path;
 }
 
@@ -103,4 +109,31 @@ test "offload: write and read back" {
     defer alloc.free(buf);
     const n = try utils.readAll(io, file, buf);
     try std.testing.expectEqualStrings(content, buf[0..n]);
+}
+
+test "offload: failed write returns null without leaking the path" {
+    // Regression for issue #40: `writeOffload` reported failure with
+    // `return null` while the only cleanup was an `errdefer`, so every failed
+    // offload leaked the allocated path. A file name that cannot be created
+    // (a directory component that does not exist) drives the failure path.
+    const alloc = std.testing.allocator;
+    const main = @import("../main.zig");
+    const io = main.getIo();
+
+    const path = writeOffload(alloc, io, "no_such_dir/nested.txt", "body");
+    // The write must fail cleanly (null), not leak.
+    try std.testing.expect(path == null);
+}
+
+test "offload: oversized content is rejected without allocating" {
+    const alloc = std.testing.allocator;
+    const main = @import("../main.zig");
+    const io = main.getIo();
+
+    // Slightly over the cap; content itself is borrowed, nothing to free.
+    const oversized = try alloc.alloc(u8, MAX_OFFLOAD_BYTES + 1);
+    defer alloc.free(oversized);
+    @memset(oversized, 'A');
+
+    try std.testing.expect(writeOffload(alloc, io, "oversized.txt", oversized) == null);
 }

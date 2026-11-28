@@ -218,6 +218,13 @@ fn logJsException(ctx: ?*c.JSContext, where: []const u8) void {
 pub fn evalToString(alloc: Allocator, code: []const u8) ![]u8 {
     const ctx = try ensureRuntime(alloc);
 
+    // The runtime is created lazily during handshake (main thread) but tool
+    // calls are evaluated from the turn worker thread, whose stack lives at a
+    // different address. QuickJS compares the current stack pointer against
+    // rt->stack_limit computed from rt->stack_top, so without a refresh every
+    // call on another thread trips "Maximum call stack size exceeded".
+    c.JS_UpdateStackTop(c.JS_GetRuntime(ctx));
+
     const code_z = try alloc.dupeZ(u8, code);
     defer alloc.free(code_z);
 
@@ -245,4 +252,26 @@ test "mcp_js loads bytecode and exposes __mcp" {
     const probe = try evalToString(alloc, "typeof globalThis.__mcp.call");
     defer alloc.free(probe);
     try std.testing.expectEqualStrings("function", probe);
+}
+
+test "mcp_js: eval from a worker thread does not hit the old stack limit" {
+    // Regression: the runtime is created on the main thread during handshake but
+    // tool calls evaluate on the turn worker thread. Without JS_UpdateStackTop()
+    // QuickJS compares the worker's stack pointer against a limit derived from the
+    // main thread's stack top and reports "Maximum call stack size exceeded".
+    const alloc = std.testing.allocator;
+    _ = try ensureRuntime(alloc); // warm up on the main thread first
+
+    const Worker = struct {
+        fn run(a: Allocator, out: *?[]u8) void {
+            out.* = evalToString(a, "typeof globalThis.__mcp") catch null;
+        }
+    };
+
+    var out: ?[]u8 = null;
+    const t = try std.Thread.spawn(.{}, Worker.run, .{ alloc, &out });
+    t.join();
+    defer if (out) |s| alloc.free(s);
+    try std.testing.expect(out != null);
+    try std.testing.expectEqualStrings("object", out.?);
 }

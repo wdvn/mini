@@ -314,5 +314,88 @@ test "codeact: mini.skill binding exists and executes" {
     try std.testing.expect(std.mem.indexOf(u8, res.stdout, "skill result:") != null);
 }
 
+// ---------------------------------------------------------------------------
+// M2b: Blocklist must match command position, not raw substrings
+// ---------------------------------------------------------------------------
+// The blocklist used to be `std.mem.indexOf` over the whole script, so any
+// script whose *text* contained a pattern was refused even when no such command
+// ran. Measured over one 24 h window in this workspace: 38 of 45 blocked
+// commands were false positives (`rm -rf /` inside a python heredoc that only
+// printed the string, `grep "pub fn shutdown"`, a git commit message mentioning
+// `git push --force`, ...). Each false positive costs the agent a whole act and
+// teaches it nothing — the fix is to resolve the program that actually runs.
+test "security: bash blocklist ignores destructive patterns used as data" {
+    const rules = registry.bash_rules;
+
+    // Data / prose / comments must never trip the blocklist.
+    const inert = [_][]const u8{
+        // Heredoc body that merely prints the pattern.
+        "python3 - <<'PY'\nprint('rm -rf / is never run here')\nPY",
+        // grep pattern.
+        "grep -rn \"pub fn shutdown\" src/mcp.zig",
+        // Comment.
+        "# Fix shutdown() to skip the child wait\nsed -n 1,9p x.zig",
+        // Commit message passed via stdin heredoc.
+        "git commit -q -F - <<'EOF'\nadd a graceful shutdown path\nEOF",
+        // Ordinary scratch cleanup.
+        "rm -rf /tmp/scratch && echo ok",
+        "rm -rf ./zig-out",
+        // Deliberate, non-destructive git variants.
+        "git push --force-with-lease origin fix/x",
+        "git log --grep=\"git reset --hard\"",
+    };
+    for (inert) |script| {
+        try std.testing.expectEqual(
+            @as(?[]const u8, null),
+            rules.firstViolation(script),
+        );
+    }
+
+    // A command that is actually invoked is still blocked.
+    const blocked = [_]struct { script: []const u8, pattern: []const u8 }{
+        .{ .script = "rm -rf /", .pattern = "rm -rf /" },
+        .{ .script = "rm -fr ~", .pattern = "rm -rf /" },
+        .{ .script = "cd /tmp && rm -rf $HOME", .pattern = "rm -rf /" },
+        .{ .script = "shutdown -h now", .pattern = "shutdown" },
+        .{ .script = "cd /tmp; shutdown -h now", .pattern = "shutdown" },
+        .{ .script = "git push --force origin main", .pattern = "git push --force" },
+        .{ .script = "git checkout main && git reset --hard origin/main", .pattern = "git reset --hard" },
+        .{ .script = "FOO=1 nohup shutdown -h now", .pattern = "shutdown" },
+    };
+    for (blocked) |case| {
+        try std.testing.expectEqualStrings(case.pattern, rules.firstViolation(case.script).?);
+    }
+}
+
+// The wiring matters as much as the rules: the tool must go through
+// firstViolation() and still report the pattern in its BLOCKED message.
+test "security: bash tool reports the rule label when a real command is blocked" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    const res = try registry.executeTool(alloc, io, "bash", "{\"command\":\"shutdown -h now\"}");
+    defer alloc.free(res);
+
+    try std.testing.expect(std.mem.indexOf(u8, res, "BLOCKED") != null);
+    try std.testing.expect(std.mem.indexOf(u8, res, "Pattern: shutdown") != null);
+}
+
+// The inverse through the same entry point: a script that only *mentions* a
+// destructive command must actually run.
+test "security: bash tool runs a command that merely mentions a blocked pattern" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    const res = try registry.executeTool(
+        alloc,
+        io,
+        "bash",
+        "{\"command\":\"echo 'rm -rf / is never run here'\"}",
+    );
+    defer alloc.free(res);
+
+    try std.testing.expect(std.mem.indexOf(u8, res, "BLOCKED") == null);
+    try std.testing.expect(std.mem.indexOf(u8, res, "never run here") != null);
+}
 
 // ---------------------------------------------------------------------------

@@ -9,11 +9,13 @@
 //! Pipes are drained completely (excess discarded) so the child never blocks.
 //!
 //! ## Safety blocklist
-//! The following patterns are unconditionally blocked:
-//!   - `rm -rf /` or `rm -rf ~`
-//!   - `dd if=`, `mkfs`, `wipefs`
-//!   - `shutdown`, `reboot`, `halt`, `init 0`, `init 6`
-//!   - `git push --force`, `git push -f`
+//! The rules live in `bash_rules.zig` and match on *command position*, not on
+//! raw substrings, so a dangerous string used as a comment, a quoted argument,
+//! or heredoc data does not block the call. Blocked when actually invoked:
+//!   - `rm` targeting `/`, `/*`, `~`, `$HOME`
+//!   - `dd if=`, `mkfs*`, `wipefs`, `shutdown`, `reboot`, `poweroff`, `halt`,
+//!     `init 0`, `init 6`
+//!   - `git push --force`, `git reset --hard`, `git clean -f`
 //!
 //! ## Tool input schema
 //! ```json
@@ -67,23 +69,10 @@ pub fn forceKillCurrent() void {
     }
 }
 
-/// List of blocked command patterns.
-const BLOCKED_PATTERNS = [_][]const u8{
-    "rm -rf /",
-    "rm -rf ~",
-    "dd if=",
-    "mkfs",
-    "wipefs",
-    "shutdown",
-    "reboot",
-    "halt",
-    "init 0",
-    "init 6",
-    "git push --force",
-    "git push -f",
-    "git reset --hard",
-    "git clean -f",
-};
+/// Safety rules. Each one inspects command position, so a destructive string
+/// appearing as a comment, a quoted argument, or heredoc data is not a hit --
+/// see `bash_rules.zig` for why substring matching was wrong.
+pub const rules = @import("bash_rules.zig");
 
 /// Output buffer limit (bytes). Heap-allocated.
 const MAX_OUTPUT = 128 * 1024;
@@ -105,15 +94,13 @@ pub fn executeTool(alloc: Allocator, io: std.Io, input_json: []const u8) ![]u8 {
         return std.fmt.allocPrint(alloc, "Error: 'command' parameter cannot be empty. Please provide a valid shell command.", .{});
     }
 
-    // Safety check
-    for (&BLOCKED_PATTERNS) |pattern| {
-        if (std.mem.indexOf(u8, command, pattern) != null) {
-            return std.fmt.allocPrint(
-                alloc,
-                "BLOCKED: Command blocked by safety policy.\nCommand: {s}\nPattern: {s}",
-                .{ command, pattern },
-            );
-        }
+    // Safety check: only an actually-invoked destructive command is blocked.
+    if (rules.firstViolation(command)) |pattern| {
+        return std.fmt.allocPrint(
+            alloc,
+            "BLOCKED: Command blocked by safety policy.\nCommand: {s}\nPattern: {s}",
+            .{ command, pattern },
+        );
     }
 
     const stdin_str = try json.findStringOwned(alloc, input_json, "stdin");

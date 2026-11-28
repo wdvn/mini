@@ -2,7 +2,10 @@
 
 ## 1. Overview
 
-`mini-agent` integrates as a **Model Context Protocol (MCP) Client**, connecting to external tool providers via JSON-RPC 2.0 over standard input and output (stdio).
+`mini-agent` integrates as a **Model Context Protocol (MCP) Client**, connecting to external tool providers via JSON-RPC 2.0. Two transports are supported, both natively in-process:
+
+- **stdio** — spawns the server as a child process and exchanges newline-delimited JSON-RPC over its stdin/stdout.
+- **Streamable HTTP** — POSTs JSON-RPC to a remote endpoint, handling `text/event-stream` (SSE) responses and `Mcp-Session-Id` session tracking. No ambient bridge process is involved: the wire logic lives in `src/tooling/mcp_http.js`, compiled to QuickJS bytecode by `qjsc` at build time, and performs HTTP through the TLS-capable client in `src/lib/http_request.zig`.
 
 This integration allows the agent to consume rich ecosystems of specialized external servers (such as database query engines, browser automation, cloud APIs, and filesystem servers) without modifying `mini-agent` source code.
 
@@ -12,14 +15,15 @@ This integration allows the agent to consume rich ecosystems of specialized exte
 │  - Tool Registry & Dispatcher (src/tooling/registry.zig│
 │  - Policy Allowlist & Blocklist Guard                  │
 └───────────────────────────┬────────────────────────────┘
-                            │ stdio (JSON-RPC 2.0)
-            ┌───────────────┴───────────────┐
-            ▼                               ▼
-┌───────────────────────┐       ┌───────────────────────┐
-│ MCP Server: filesystem│       │ MCP Server: database  │
-│ (@modelcontextprotocol│       │ (mcp_server_sqlite)   │
-│  /server-filesystem)  │       │                       │
-└───────────────────────┘       └───────────────────────┘
+                            │
+        ┌───────────────────┴───────────────────┐
+        │ stdio (child process)                 │ Streamable HTTP (POST /mcp)
+        ▼                                       ▼
+┌───────────────────────┐           ┌───────────────────────────┐
+│ MCP Server: filesystem│           │ Remote MCP server         │
+│ (@modelcontextprotocol│           │ (mem0 / Ocypode / cloud)  │
+│  /server-filesystem)  │           │                           │
+└───────────────────────┘           └───────────────────────────┘
 ```
 
 ---
@@ -57,22 +61,37 @@ You can point to an alternate configuration file using the `MINI_MCP_CONFIG` env
       "env": {
         "GITHUB_PERSONAL_ACCESS_TOKEN": "$GITHUB_TOKEN"
       }
+    },
+    "ocypode": {
+      "type": "http",
+      "url": "https://me.thewdvn.cc/mcp",
+      "headers": {
+        "Authorization": "Bearer $MCP_LIVE_TOKEN",
+        "X-MCP-API-Key": "$MCP_LIVE_TOKEN"
+      },
+      "timeout_ms": 120000
     }
   }
 }
 ```
 
 ### 2.2. Configuration Fields
-- **`command`** (`string`, required): Executable to launch (e.g. `npx`, `python3`, `docker`).
+- **`command`** (`string`, required for stdio): Executable to launch (e.g. `npx`, `python3`, `docker`).
 - **`args`** (`array of strings`, optional): Command-line arguments passed to the server process.
-- **`env`** (`object`, optional): Environment variables injected into the server process. Supports variable expansion and `$VAR` placeholders.
+- **`env`** (`object`, optional, stdio only): Environment variables injected into the server process. For HTTP servers `env` is a legacy alias for `headers`.
+- **`type`** (`string`, optional): `"stdio"` (default when `command` is present) or `"http"`.
+- **`url`** (`string`, required for HTTP): Endpoint receiving JSON-RPC `POST`s (e.g. `https://me.thewdvn.cc/mcp`).
+- **`headers`** (`object`, optional, HTTP only): Extra request headers, typically `Authorization: Bearer <token>`. Keys and values are passed through verbatim.
+- **`timeout_ms`** (`number`, optional, HTTP only, default `30000`): Per-request timeout. Raise it for servers that answer slowly (memory extraction, long-running agents).
+
+A server entry is treated as HTTP when `"type"` is `"http"` or when `url` is set without `command`; otherwise it is spawned over stdio.
 
 ---
 
 ## 3. Tool Discovery & Namespace Prefixing
 
 Upon startup:
-1. `mini-agent` spawns each configured MCP server process over stdio.
+1. `mini-agent` connects to each configured MCP server (spawning a child process for stdio, opening an HTTP session for `type: http`).
 2. Sends the `initialize` handshake and queries `tools/list`.
 3. Discovered tools are dynamically registered in the tool registry with a namespaced prefix:
    ```
@@ -101,7 +120,17 @@ External MCP tools are first-class participants in `mini-agent`'s security model
 
 ---
 
-## 5. Lifecycle Hooks & Observability
+## 5. Transport Behaviour Notes
+
+- **Session tracking**: Streamable HTTP servers may return an `Mcp-Session-Id` header on `initialize`. It is stored per-URL and echoed on subsequent requests automatically.
+- **SSE responses**: Both `application/json` and `text/event-stream` reply bodies are accepted; the last `data:` frame carrying a JSON-RPC object wins.
+- **Status handling**: `200`, `202`, and `204` are treated as success. `202`/`204` (and any body without an RPC payload) mean "accepted, no result" — used for notifications and deferred responses. `401`/`403` surface as an explicit auth error; other statuses raise `MCP HTTP error (HTTP <code>)` with the body prefix.
+- **Timeouts**: Standard `std.http` polling; `timeout_ms` bounds the whole request/response cycle.
+- **No bridge processes**: Because HTTP is handled in-process, no `python3 bridge.py` shim (or equivalent proxy script) is needed between `mini-agent` and a Streamable HTTP server — point `url` at the endpoint directly.
+
+---
+
+## 6. Lifecycle Hooks & Observability
 
 MCP communication dispatches events to configured lifecycle hooks (`MINI_HOOK_COMMAND`):
 

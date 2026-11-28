@@ -714,7 +714,9 @@ pub const McpClientManager = struct {
             .http = .{ .url = "", .headers_json = "{}" },
             .http_url = try self.alloc.dupe(u8, url),
             .http_headers_json = try self.alloc.dupe(u8, headers_buf.list.items),
-            .http_timeout_ms = 30_000,
+            // Optional per-server "timeout_ms" (some servers — e.g. mem0
+            // extraction — legitimately take minutes to answer a tools/call).
+            .http_timeout_ms = json.findInt(config_json, "timeout_ms", i64) orelse 30_000,
         };
 
         server.handshake() catch |e| {

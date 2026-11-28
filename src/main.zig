@@ -330,6 +330,21 @@ fn setupTaskResume(
     // Baseline for retry-rollback machinery: end of restored prefix.
     agent.act_history_checkpoint = agent.history.len();
 
+    // Anchor active_turn_start on the resumed task's request prompt if present in restored history.
+    if (rec.?.request_hash != 0) {
+        var idx = agent.history.msgs.items.len;
+        while (idx > 0) {
+            idx -= 1;
+            const msg = agent.history.msgs.items[idx];
+            if (msg.role == .user and msg.content.len > 0 and msg.content[0] == .text) {
+                if (std.hash.Fnv1a_64.hash(msg.content[0].text) == rec.?.request_hash) {
+                    agent.history.active_turn_start = idx;
+                    break;
+                }
+            }
+        }
+    }
+
     // Interruption note as ephemeral user message (the model sees it first).
     // Injected for non-completed sessions so the model is aware of in-flight work.
     if (rec.?.status != .completed) {

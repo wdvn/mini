@@ -22,6 +22,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const json = @import("../core/json.zig");
+const proto = @import("../core/protocol.zig");
 const utils = @import("../core/utils.zig");
 const offload = @import("../core/offload.zig");
 const loop_mod = @import("../core/agent/loop.zig");
@@ -30,6 +31,24 @@ const activeAgentFn = loop_mod.activeAgent;
 
 /// Default number of most-recent messages to always keep (current window).
 const DEFAULT_KEEP_TAIL: usize = 8;
+
+fn appendMessagesToOffload(alloc: Allocator, bw: *std.ArrayList(u8), msgs: []const proto.Message) !void {
+    for (msgs) |msg| {
+        try bw.appendSlice(alloc, "[role=");
+        try bw.appendSlice(alloc, msg.role.toJson());
+        try bw.appendSlice(alloc, "] ");
+        for (msg.content) |cb| {
+            switch (cb) {
+                .text => |t| try bw.appendSlice(alloc, t),
+                .thinking => try bw.appendSlice(alloc, "thinking(omitted)"),
+                .tool_use => |tu| try bw.appendSlice(alloc, tu.input_json),
+                .tool_result => |tr| try bw.appendSlice(alloc, tr.content),
+                .image => try bw.appendSlice(alloc, "image(omitted)"),
+            }
+            try bw.append(alloc, '\n');
+        }
+    }
+}
 
 /// Compress a finished phase. Input JSON:
 ///   {"summary": "✅ assigned tags to 342 questions (db updated)", "keep_tail": 6}
@@ -50,10 +69,11 @@ pub fn compressDoneTool(alloc: Allocator, io: std.Io, input_json: []const u8) ![
 
     const history = &agent.history;
     const n = history.len();
-    const keep_head: usize = 1; // preserve the original user prompt (msgs[0])
+    const keep_head: usize = 1; // preserve the active turn's user prompt
+    const plan = compact_mod.planPhaseCompression(history, keep_head, keep_tail);
 
     // Nothing to compress: the phase window is already within head + tail.
-    if (n <= keep_head + keep_tail) {
+    if (plan.dropped_count == 0) {
         return std.fmt.allocPrint(
             alloc,
             "compress_done: nothing to compress (history has {d} messages, need > {d}). Summary kept: {s}",
@@ -61,42 +81,28 @@ pub fn compressDoneTool(alloc: Allocator, io: std.Io, input_json: []const u8) ![
         );
     }
 
-    const drop_start = keep_head;
-    const drop_end = n - keep_tail; // exclusive
-    const drop_count = drop_end - drop_start;
-
     // Offload the dropped messages so they stay crash-recoverable on disk.
     const phase_name = std.fmt.allocPrint(alloc, "phase_{d}_{d}.txt", .{ n, utils.milliTimestamp() }) catch null;
     if (phase_name) |pn| {
         defer alloc.free(pn);
         var bw = std.ArrayList(u8).empty;
         defer bw.deinit(alloc);
-        for (history.messages()[drop_start..drop_end]) |msg| {
-            try bw.appendSlice(alloc, "[role=");
-            try bw.appendSlice(alloc, msg.role.toJson());
-            try bw.appendSlice(alloc, "] ");
-            for (msg.content) |cb| {
-                switch (cb) {
-                    .text => |t| try bw.appendSlice(alloc, t),
-                    .thinking => try bw.appendSlice(alloc, "thinking(omitted)"),
-                    .tool_use => |tu| try bw.appendSlice(alloc, tu.input_json),
-                    .tool_result => |tr| try bw.appendSlice(alloc, tr.content),
-                    .image => try bw.appendSlice(alloc, "image(omitted)"),
-                }
-                try bw.append(alloc, '\n');
-            }
-        }
+        const msgs = history.messages();
+        try appendMessagesToOffload(alloc, &bw, msgs[0..plan.prefix_end]);
+        try appendMessagesToOffload(alloc, &bw, msgs[plan.mid_start..plan.mid_end]);
         _ = offload.writeOffload(alloc, io, pn, bw.items);
     }
 
-    // Run the actual compaction: drop the middle, keep head + a summary + tail.
+    // Run the actual compaction: drop prior turns & middle, keep active prompt + summary + aligned tail.
     try compact_mod.compressPhase(history, keep_head, keep_tail, summary);
 
+    const kept_head: usize = if (plan.keep_anchor != null) 1 else 0;
+    const kept_tail: usize = n - plan.tail_start;
     return std.fmt.allocPrint(
         alloc,
         "compress_done: phase compressed — dropped {d} raw messages, kept {d} head + {d} tail. " ++
             "Full dropped history saved under offload/<session>/phase_*.txt. Summary: {s}",
-        .{ drop_count, keep_head, keep_tail, summary },
+        .{ plan.dropped_count, kept_head, kept_tail, summary },
     );
 }
 

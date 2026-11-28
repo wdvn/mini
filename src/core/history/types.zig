@@ -20,6 +20,8 @@ pub const History = struct {
     max_messages: usize,
     /// Act ID at last compaction (to block rollbacks beyond this checkpoint).
     last_compaction_act_id: usize,
+    /// Index of the current turn's initial user prompt (0 in single-turn / fresh history).
+    active_turn_start: usize = 0,
     /// Whether to drop thinking/reasoning blocks and tags from history. Default: true.
     drop_thinking: bool = true,
     /// Whether to retain .thinking blocks in history for providers that require reasoning echo (e.g. DeepSeek). Default: false.
@@ -85,6 +87,12 @@ pub const History = struct {
     pub fn clear(self: *History) void {
         for (self.msgs.items) |msg| freeContentBlocks(self.alloc, msg.content);
         self.msgs.clearRetainingCapacity();
+        self.active_turn_start = 0;
+    }
+
+    /// Marks the start index of the current user turn before appending its prompt.
+    pub fn markActiveTurnStart(self: *History) void {
+        self.active_turn_start = self.msgs.items.len;
     }
 
     pub fn cloneContentBlock(alloc: Allocator, block: proto.ContentBlock) !proto.ContentBlock {

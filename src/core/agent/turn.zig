@@ -216,6 +216,7 @@ pub fn prepareTurnState(
     user_text: []const u8,
     images: []const proto.ImageBlock,
 ) ![]const proto.ToolDefinition {
+    self.history.markActiveTurnStart();
     if (images.len > 0) {
         try self.history.addUserWithImages(user_text, images);
     } else {

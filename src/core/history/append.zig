@@ -273,6 +273,9 @@ pub fn truncate(self: *History, target_len: usize) void {
         types.History.freeContentBlocks(self.alloc, msg.content);
     }
     self.msgs.items.len = target_len;
+    if (self.active_turn_start >= self.msgs.items.len) {
+        self.active_turn_start = 0;
+    }
 }
 
 /// Appends a system error observation from Agent.

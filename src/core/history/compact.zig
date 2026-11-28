@@ -23,6 +23,7 @@ pub fn compact(self: *History) void {
     // Shift left
     std.mem.copyForwards(proto.Message, self.msgs.items[0..keep], self.msgs.items[drop..]);
     self.msgs.items.len = keep;
+    self.active_turn_start = if (self.active_turn_start >= drop) self.active_turn_start - drop else 0;
 
     if (!utils.isSubagent()) main.stderrPrint("[history] Compacted: kept {d}/{d} messages\n", .{ keep, n });
 }
@@ -32,30 +33,52 @@ pub fn needsCompaction(self: *const History) bool {
     return self.msgs.items.len > self.max_messages;
 }
 
-/// Resets history: retains first message and inserts summary.
+/// PSEUDOCODE:
+/// 1. Resolve anchor = active_turn_start if within bounds else 0.
+/// 2. Free messages in [0..anchor] and [anchor+1..len].
+/// 3. Move msgs[anchor] to msgs[0], shrink len to 1, reset active_turn_start = 0.
+fn preserveActivePromptAndDropRest(self: *History) usize {
+    const n = self.msgs.items.len;
+    const anchor: usize = if (self.active_turn_start < n) self.active_turn_start else 0;
+    const dropped = n - 1;
+
+    for (self.msgs.items[0..anchor]) |msg| types.History.freeContentBlocks(self.alloc, msg.content);
+    for (self.msgs.items[anchor + 1 ..]) |msg| types.History.freeContentBlocks(self.alloc, msg.content);
+    if (anchor > 0) {
+        self.msgs.items[0] = self.msgs.items[anchor];
+    }
+    self.msgs.items.len = 1;
+    self.active_turn_start = 0;
+    return dropped;
+}
+
+/// Resets history: retains the active turn's prompt and inserts summary.
 pub fn compactWithSummary(self: *History, summary: []const u8) !void {
     if (self.msgs.items.len <= 1) return;
 
-    // Free messages from index 1 onwards
-    for (self.msgs.items[1..]) |msg| {
-        types.History.freeContentBlocks(self.alloc, msg.content);
-    }
-
-    self.msgs.items.len = 1;
-
     const summary_copy = try self.alloc.dupe(u8, summary);
+    errdefer self.alloc.free(summary_copy);
     const blocks = try self.alloc.alloc(proto.ContentBlock, 1);
+    errdefer self.alloc.free(blocks);
     blocks[0] = .{ .text = summary_copy };
+
+    _ = preserveActivePromptAndDropRest(self);
     try self.msgs.append(self.alloc, .{ .role = .assistant, .content = blocks, .tier = .summarized });
 
     if (!utils.isSubagent()) main.stderrPrint("\n[history] Memory cleaned and context summary saved.\n", .{});
 }
 
-/// Compact according to MemAct logic: PRESERVES msgs.items[0] (original user prompt),
+/// Compact according to MemAct logic: PRESERVES active turn's user prompt at index 0,
 /// places summary message at index 1, and DROPS the rest.
 pub fn compactMemAct(self: *History, act_id: usize, summary: []const u8) !void {
     // No-op: nothing to compact (haven't progressed past original prompt)
     if (self.msgs.items.len <= 1) return;
+
+    const summary_text = try std.fmt.allocPrint(self.alloc, "[MemAct Context Summary]\n{s}", .{summary});
+    errdefer self.alloc.free(summary_text);
+    const blocks = try self.alloc.alloc(proto.ContentBlock, 1);
+    errdefer self.alloc.free(blocks);
+    blocks[0] = .{ .text = summary_text };
 
     // Update compaction act mark
     self.last_compaction_act_id = act_id;
@@ -63,61 +86,138 @@ pub fn compactMemAct(self: *History, act_id: usize, summary: []const u8) !void {
     // If msgs[1] is summary from previous compaction -> replace; otherwise -> insert new.
     const replace_old_summary = self.msgs.items[1].tier == .summarized;
 
-    // Free all messages from index 1 onwards (do not touch msgs[0] — original prompt)
-    const dropped = self.msgs.items.len - 1;
-    for (self.msgs.items[1..]) |msg| types.History.freeContentBlocks(self.alloc, msg.content);
-    self.msgs.items.len = 1;
+    // Free all messages except the active turn's initial user prompt (moved to index 0)
+    const dropped = preserveActivePromptAndDropRest(self);
 
     // Create summary message. Role must be .user so Claude API does not reject
     // with 400 "first message must be user" (old session legacy compaction format).
-    const summary_text = try std.fmt.allocPrint(self.alloc, "[MemAct Context Summary]\n{s}", .{summary});
-    errdefer self.alloc.free(summary_text);
-    const blocks = try self.alloc.alloc(proto.ContentBlock, 1);
-    errdefer self.alloc.free(blocks);
-    blocks[0] = .{ .text = summary_text };
     const summary_msg = proto.Message{ .role = .user, .content = blocks, .tier = .summarized };
     try self.msgs.append(self.alloc, summary_msg);
 
-    if (!utils.isSubagent()) main.stderrPrint("\n[history] Context compacted (MemAct): preserved original prompt (index 0), {s} summary at index 1, dropped {d} messages.\n", .{ if (replace_old_summary) "replaced" else "inserted", dropped });
+    if (!utils.isSubagent()) main.stderrPrint("\n[history] Context compacted (MemAct): preserved active prompt (index 0), {s} summary at index 1, dropped {d} messages.\n", .{ if (replace_old_summary) "replaced" else "inserted", dropped });
 }
 
-/// Phase compression (issue #11): keep the first `keep_head` messages (system
-/// prompt / original user request) and the last `keep_tail` messages (current
-/// working window), replacing everything in between with a single
-/// `[Phase Summary]` user message.
-///
-/// This is the model-driven equivalent of what `compactWithSummary` does
-/// automatically: the LLM explicitly calls `compress_done` with a one-line
-/// summary of a finished phase.  The raw messages are not deleted from disk
-/// (they remain in the acts journal), so crash recovery still works.
-///
-/// `keep_head`: messages from the front to retain (original prompt, etc.).
-/// `keep_tail`: messages from the end to retain (current active work).
-/// `summary`:  one-line text describing what was accomplished in the dropped range.
-pub fn compressPhase(self: *History, keep_head: usize, keep_tail: usize, summary: []const u8) !void {
+fn hasToolResultBlock(msg: proto.Message) bool {
+    for (msg.content) |cb| {
+        if (cb == .tool_result) return true;
+    }
+    return false;
+}
+
+/// Execution plan for phase compression: identifies dropped prefix/middle ranges,
+/// optional active-turn anchor prompt to keep at index 0, and aligned tail start.
+pub const PhaseCompressionPlan = struct {
+    prefix_end: usize,
+    keep_anchor: ?usize,
+    mid_start: usize,
+    mid_end: usize,
+    tail_start: usize,
+    dropped_count: usize,
+};
+
+/// PSEUDOCODE:
+/// 1. Resolve anchor = active_turn_start if within bounds else 0.
+/// 2. Compute naive tail_start = n -| keep_tail.
+/// 3. If tail_start <= anchor:
+///    - If anchor > 0, compress prior turns [0..anchor] and keep [anchor..n].
+///    - Else (anchor == 0 and n <= keep_head + keep_tail), nothing to compress.
+/// 4. Otherwise align tail_start backward (down to anchor + 1) so tail never starts on tool_result.
+///    If aligning shrinks mid range to empty, drop prior turns [0..anchor] if anchor > 0 else no-op.
+pub fn planPhaseCompression(self: *const History, keep_head: usize, keep_tail: usize) PhaseCompressionPlan {
     const n = self.msgs.items.len;
-    // Nothing to compress if the range is already within head+tail
-    if (n <= keep_head + keep_tail) return;
+    const noop = PhaseCompressionPlan{
+        .prefix_end = 0,
+        .keep_anchor = null,
+        .mid_start = 0,
+        .mid_end = 0,
+        .tail_start = n,
+        .dropped_count = 0,
+    };
+    if (n == 0) return noop;
 
-    const drop_start = keep_head;
-    const drop_count = n - keep_head - keep_tail;
+    const anchor: usize = if (self.active_turn_start < n) self.active_turn_start else 0;
+    const min_tail_when_anchored: usize = if (anchor > 0) anchor + 1 else keep_head;
+    var tail_start: usize = if (n > keep_tail) n - keep_tail else 0;
 
-    // Free the dropped messages (everything between head and tail)
-    for (self.msgs.items[drop_start .. drop_start + drop_count]) |msg| {
-        types.History.freeContentBlocks(self.alloc, msg.content);
+    if (tail_start > min_tail_when_anchored) {
+        while (tail_start > min_tail_when_anchored and hasToolResultBlock(self.msgs.items[tail_start])) {
+            tail_start -= 1;
+        }
+        // If aligned tail still sits on a tool_result at the boundary, advance forward.
+        if (hasToolResultBlock(self.msgs.items[tail_start])) {
+            while (tail_start < n and hasToolResultBlock(self.msgs.items[tail_start])) {
+                tail_start += 1;
+            }
+            if (tail_start >= n) return noop;
+        }
+        if (tail_start > min_tail_when_anchored) {
+            const drop_mid = tail_start - min_tail_when_anchored;
+            return .{
+                .prefix_end = anchor,
+                .keep_anchor = if (anchor > 0 or keep_head > 0) anchor else null,
+                .mid_start = min_tail_when_anchored,
+                .mid_end = tail_start,
+                .tail_start = tail_start,
+                .dropped_count = anchor + drop_mid,
+            };
+        }
     }
 
-    // Shift the tail portion down to fill the gap.
-    // copyForwards(T, dest, source) copies source.len items forward.
-    std.mem.copyForwards(proto.Message, self.msgs.items[drop_start .. drop_start + keep_tail], self.msgs.items[drop_start + drop_count ..]);
-    self.msgs.items.len = keep_head + keep_tail;
+    // Active turn is shorter than keep_tail: compress prior completed turns [0..anchor].
+    if (anchor > 0 and !hasToolResultBlock(self.msgs.items[anchor])) {
+        return .{
+            .prefix_end = anchor,
+            .keep_anchor = null,
+            .mid_start = anchor,
+            .mid_end = anchor,
+            .tail_start = anchor,
+            .dropped_count = anchor,
+        };
+    }
 
-    // Insert the summary message at position keep_head (before the tail)
+    return noop;
+}
+
+/// Phase compression (issue #11 / #50): keep the active turn's user prompt and
+/// an aligned tail of the last `keep_tail` messages, replacing dropped prior/middle
+/// messages with a single `[Phase Summary]` user message.
+pub fn compressPhase(self: *History, keep_head: usize, keep_tail: usize, summary: []const u8) !void {
+    const n = self.msgs.items.len;
+    const plan = planPhaseCompression(self, keep_head, keep_tail);
+    if (plan.dropped_count == 0) return;
+
     const summary_copy = try self.alloc.dupe(u8, summary);
+    errdefer self.alloc.free(summary_copy);
     const blocks = try self.alloc.alloc(proto.ContentBlock, 1);
+    errdefer self.alloc.free(blocks);
     blocks[0] = .{ .text = summary_copy };
     const sum_msg = proto.Message{ .role = .user, .content = blocks, .tier = .summarized };
-    _ = try self.msgs.insert(self.alloc, keep_head, sum_msg);
 
-    if (!utils.isSubagent()) main.stderrPrint("\n[history] compressPhase: kept {d} head + summary + {d} tail, dropped {d} raw messages.\n", .{ keep_head, keep_tail, drop_count });
+    const tail_len = n - plan.tail_start;
+
+    if (plan.keep_anchor) |anchor| {
+        const anchor_msg = self.msgs.items[anchor];
+        for (self.msgs.items[0..plan.prefix_end]) |msg| {
+            types.History.freeContentBlocks(self.alloc, msg.content);
+        }
+        for (self.msgs.items[plan.mid_start..plan.mid_end]) |msg| {
+            types.History.freeContentBlocks(self.alloc, msg.content);
+        }
+        std.mem.copyForwards(proto.Message, self.msgs.items[2 .. 2 + tail_len], self.msgs.items[plan.tail_start..n]);
+        self.msgs.items[0] = anchor_msg;
+        self.msgs.items[1] = sum_msg;
+        self.msgs.items.len = 2 + tail_len;
+        self.active_turn_start = 0;
+    } else {
+        for (self.msgs.items[0..plan.prefix_end]) |msg| {
+            types.History.freeContentBlocks(self.alloc, msg.content);
+        }
+        std.mem.copyForwards(proto.Message, self.msgs.items[1 .. 1 + tail_len], self.msgs.items[plan.tail_start..n]);
+        self.msgs.items[0] = sum_msg;
+        self.msgs.items.len = 1 + tail_len;
+        self.active_turn_start = 1;
+    }
+
+    const kept_head: usize = if (plan.keep_anchor != null) 1 else 0;
+    if (!utils.isSubagent()) main.stderrPrint("\n[history] compressPhase: kept {d} head + summary + {d} tail, dropped {d} raw messages.\n", .{ kept_head, tail_len, plan.dropped_count });
 }

@@ -278,6 +278,142 @@ test "addAssistantResponse retains tool_use and drops thinking" {
     try std.testing.expectEqualStrings("bash", msg.content[0].tool_use.name);
 }
 
+fn appendTestToolPair(h: *History, call_id: []const u8, tool_name: []const u8, result_text: []const u8) !void {
+    const tu_blocks = try h.alloc.alloc(proto.ContentBlock, 1);
+    tu_blocks[0] = .{ .tool_use = .{
+        .id = try h.alloc.dupe(u8, call_id),
+        .name = try h.alloc.dupe(u8, tool_name),
+        .input_json = try h.alloc.dupe(u8, "{}"),
+    } };
+    try h.msgs.append(h.alloc, .{ .role = .assistant, .content = tu_blocks, .tier = .recent });
+
+    const tr_blocks = try h.alloc.alloc(proto.ContentBlock, 1);
+    tr_blocks[0] = .{ .tool_result = .{
+        .tool_use_id = try h.alloc.dupe(u8, call_id),
+        .content = try h.alloc.dupe(u8, result_text),
+        .is_error = false,
+    } };
+    try h.msgs.append(h.alloc, .{ .role = .user, .content = tr_blocks, .tier = .recent });
+}
+
+test "compressPhase aligns keep_tail so it never leaves an orphaned tool_result" {
+    main.g_io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var h = History.init(alloc);
+    defer h.deinit();
+
+    try h.addUser("active task");
+    try appendTestToolPair(&h, "call_1", "bash", "output 1");
+    try appendTestToolPair(&h, "call_2", "bash", "output 2");
+    try appendTestToolPair(&h, "call_3", "bash", "output 3");
+
+    // n = 7, keep_tail = 3 -> naive cut at index 4 lands on tool_result(call_2);
+    // aligned cut must back up to index 3 (assistant tool_use call_2).
+    try h.compressPhase(1, 3, "phase summary");
+
+    // Clean history must have zero orphaned tool_use/tool_result blocks
+    try std.testing.expect(h.ensureOpenAICompatible() == false);
+    try std.testing.expectEqual(@as(usize, 6), h.msgs.items.len);
+    try std.testing.expectEqualStrings("active task", h.msgs.items[0].content[0].text);
+    try std.testing.expectEqualStrings("phase summary", h.msgs.items[1].content[0].text);
+    try std.testing.expect(h.msgs.items[2].role == .assistant);
+    try std.testing.expect(h.msgs.items[2].content[0] == .tool_use);
+    try std.testing.expectEqualStrings("call_2", h.msgs.items[2].content[0].tool_use.id);
+}
+
+test "compressPhase preserves active_turn_start prompt and drops stale msgs[0] in multi-turn session" {
+    main.g_io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var h = History.init(alloc);
+    defer h.deinit();
+
+    // Turn 1 (old, already completed)
+    try h.addUser("old task");
+    try h.addAssistantText("old reply");
+
+    // Turn 2 (active)
+    h.markActiveTurnStart();
+    try h.addUser("active task");
+    try appendTestToolPair(&h, "call_1", "bash", "output 1");
+    try appendTestToolPair(&h, "call_2", "bash", "output 2");
+
+    try h.compressPhase(1, 2, "mid-turn summary");
+
+    try std.testing.expectEqualStrings("active task", h.msgs.items[0].content[0].text);
+    try std.testing.expectEqualStrings("mid-turn summary", h.msgs.items[1].content[0].text);
+    try std.testing.expectEqual(@as(usize, 0), h.active_turn_start);
+    try std.testing.expect(h.ensureOpenAICompatible() == false);
+}
+
+test "compressPhase compresses prior turns when active_turn_start is within keep_tail" {
+    main.g_io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var h = History.init(alloc);
+    defer h.deinit();
+
+    // Turn 1 & 2 (old)
+    try h.addUser("old task 1");
+    try h.addAssistantText("old reply 1");
+    try h.addUser("old task 2");
+    try h.addAssistantText("old reply 2");
+
+    // Turn 3 (active, shorter than keep_tail)
+    h.markActiveTurnStart();
+    try h.addUser("active task");
+    try h.addAssistantText("working");
+
+    try h.compressPhase(1, 4, "prior turns summary");
+
+    try std.testing.expectEqual(@as(usize, 3), h.msgs.items.len);
+    try std.testing.expectEqualStrings("prior turns summary", h.msgs.items[0].content[0].text);
+    try std.testing.expectEqualStrings("active task", h.msgs.items[1].content[0].text);
+    try std.testing.expectEqualStrings("working", h.msgs.items[2].content[0].text);
+    try std.testing.expectEqual(@as(usize, 1), h.active_turn_start);
+}
+
+test "compactMemAct preserves active_turn_start prompt instead of stale msgs[0]" {
+    main.g_io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var h = History.init(alloc);
+    defer h.deinit();
+
+    try h.addUser("old task");
+    try h.addAssistantText("old reply");
+
+    h.markActiveTurnStart();
+    try h.addUser("active task");
+    try h.addAssistantText("step 1");
+    try h.addUser("follow up");
+
+    try h.compactMemAct(11, "memact summary");
+
+    try std.testing.expectEqual(@as(usize, 2), h.msgs.items.len);
+    try std.testing.expectEqualStrings("active task", h.msgs.items[0].content[0].text);
+    try std.testing.expectEqualStrings("[MemAct Context Summary]\nmemact summary", h.msgs.items[1].content[0].text);
+    try std.testing.expectEqual(@as(usize, 0), h.active_turn_start);
+}
+
+test "compactWithSummary preserves active_turn_start prompt instead of stale msgs[0]" {
+    main.g_io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var h = History.init(alloc);
+    defer h.deinit();
+
+    try h.addUser("old task");
+    try h.addAssistantText("old reply");
+
+    h.markActiveTurnStart();
+    try h.addUser("active task");
+    try h.addAssistantText("step 1");
+
+    try h.compactWithSummary("legacy summary");
+
+    try std.testing.expectEqual(@as(usize, 2), h.msgs.items.len);
+    try std.testing.expectEqualStrings("active task", h.msgs.items[0].content[0].text);
+    try std.testing.expectEqualStrings("legacy summary", h.msgs.items[1].content[0].text);
+    try std.testing.expectEqual(@as(usize, 0), h.active_turn_start);
+}
+
 test {
     _ = types;
     _ = backup;

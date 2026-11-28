@@ -29,6 +29,9 @@ const json = @import("../core/json.zig");
 const utils = @import("../core/utils.zig");
 const main = @import("../main.zig");
 const bash_tool = @import("../tools/bash.zig");
+/// Re-exported so tests can assert on the safety rules directly instead of
+/// having to run a destructive command to observe them.
+pub const bash_rules = bash_tool.rules;
 const file_tool = @import("../tools/file.zig");
 const glob_tool = @import("../tools/glob.zig");
 const grep_tool = @import("../tools/grep.zig");

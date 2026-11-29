@@ -1,0 +1,172 @@
+//! core/metrics/schema.zig — DDL for the metrics store (RFC 002 §3.3).
+//!
+//! Every act-bearing table keys on the 4-part key
+//! `(session_uid, turn_index, act_id, attempt)`. Measured on the reference
+//! journal set, the naive `(pid, act_id)` key collapses 1,470 rows to 884
+//! (39.9 % loss) while the 4-part key loses nothing, because `act_id` restarts
+//! every turn and retries re-use it.
+//!
+//! No FTS5 (aggregation workload, ~300 KB of binary saved) and no cost/pricing
+//! columns (decision 10).
+
+const std = @import("std");
+const db_mod = @import("db.zig");
+
+/// Current schema version. Bump together with a new step in `migrate`.
+pub const current_version: i64 = 1;
+
+const ddl_v1 =
+    \\CREATE TABLE IF NOT EXISTS session (
+    \\  session_uid  TEXT PRIMARY KEY,
+    \\  pid          INTEGER NOT NULL,
+    \\  project_hash INTEGER,
+    \\  cwd          TEXT,
+    \\  backend      TEXT,
+    \\  model        TEXT,
+    \\  protocol     TEXT,
+    \\  mode         TEXT,
+    \\  started_ms   INTEGER NOT NULL,
+    \\  closed_ms    INTEGER
+    \\);
+    \\CREATE TABLE IF NOT EXISTS turn (
+    \\  session_uid  TEXT NOT NULL,
+    \\  turn_index   INTEGER NOT NULL,
+    \\  user_prompt  TEXT,
+    \\  prompt_bytes INTEGER,
+    \\  started_ms   INTEGER NOT NULL,
+    \\  ended_ms     INTEGER,
+    \\  act_count    INTEGER,
+    \\  PRIMARY KEY (session_uid, turn_index)
+    \\);
+    \\CREATE TABLE IF NOT EXISTS act (
+    \\  session_uid       TEXT NOT NULL,
+    \\  turn_index        INTEGER NOT NULL,
+    \\  act_id            INTEGER NOT NULL,
+    \\  attempt           INTEGER NOT NULL DEFAULT 1,
+    \\  ts_ms             INTEGER NOT NULL,
+    \\  stop_reason       TEXT,
+    \\  generation_stop   TEXT,
+    \\  response_validity TEXT,
+    \\  agent_decision    TEXT,
+    \\  recovery_class    TEXT,
+    \\  gen_ms            INTEGER,
+    \\  exec_ms           INTEGER,
+    \\  ctx_tokens        INTEGER,
+    \\  is_error          INTEGER DEFAULT 0,
+    \\  PRIMARY KEY (session_uid, turn_index, act_id, attempt)
+    \\);
+    \\CREATE TABLE IF NOT EXISTS usage (
+    \\  session_uid      TEXT NOT NULL,
+    \\  turn_index       INTEGER NOT NULL,
+    \\  act_id           INTEGER NOT NULL,
+    \\  attempt          INTEGER NOT NULL,
+    \\  in_tokens        INTEGER DEFAULT 0,
+    \\  out_tokens       INTEGER DEFAULT 0,
+    \\  cached_tokens    INTEGER DEFAULT 0,
+    \\  reasoning_tokens INTEGER DEFAULT 0,
+    \\  total_tokens     INTEGER DEFAULT 0,
+    \\  PRIMARY KEY (session_uid, turn_index, act_id, attempt)
+    \\);
+    \\CREATE TABLE IF NOT EXISTS tool (
+    \\  session_uid TEXT NOT NULL,
+    \\  turn_index  INTEGER NOT NULL,
+    \\  act_id      INTEGER NOT NULL,
+    \\  attempt     INTEGER NOT NULL,
+    \\  seq         INTEGER NOT NULL,
+    \\  tool_name   TEXT NOT NULL,
+    \\  ok          INTEGER DEFAULT 1,
+    \\  dur_ms      INTEGER,
+    \\  ts_ms       INTEGER NOT NULL,
+    \\  PRIMARY KEY (session_uid, turn_index, act_id, attempt, seq)
+    \\);
+    \\CREATE TABLE IF NOT EXISTS err (
+    \\  session_uid  TEXT NOT NULL,
+    \\  turn_index   INTEGER,
+    \\  act_id       INTEGER,
+    \\  attempt      INTEGER,
+    \\  ts_ms        INTEGER NOT NULL,
+    \\  event_type   TEXT NOT NULL,
+    \\  error_name   TEXT,
+    \\  http_code    INTEGER,
+    \\  server_error TEXT
+    \\);
+    \\CREATE TABLE IF NOT EXISTS plan_event (
+    \\  session_uid TEXT,
+    \\  ts_ms       INTEGER NOT NULL,
+    \\  phase       TEXT,
+    \\  steps       INTEGER,
+    \\  reason      TEXT
+    \\);
+    \\CREATE INDEX IF NOT EXISTS ix_act_ts       ON act(ts_ms);
+    \\CREATE INDEX IF NOT EXISTS ix_act_turn     ON act(session_uid, turn_index);
+    \\CREATE INDEX IF NOT EXISTS ix_usage_tokens ON usage(total_tokens);
+    \\CREATE INDEX IF NOT EXISTS ix_tool_name_ts ON tool(tool_name, ts_ms);
+    \\CREATE INDEX IF NOT EXISTS ix_err_type_ts  ON err(event_type, ts_ms);
+    \\CREATE INDEX IF NOT EXISTS ix_session_prj  ON session(project_hash, started_ms);
+;
+
+/// Applies forward-only migrations until `current_version` is reached.
+///
+/// PSEUDOCODE:
+///   1. Read PRAGMA user_version (0 on a fresh file).
+///   2. Refuse to run against a *newer* file rather than corrupting it.
+///   3. Apply each step in its own transaction, then bump user_version.
+///
+/// Every statement is `IF NOT EXISTS`, so re-running after a crash between DDL
+/// and the version bump is safe.
+pub fn migrate(db: *db_mod.Db) !void {
+    const version = try db.userVersion();
+    if (version > current_version) return error.SchemaTooNew;
+    if (version == current_version) return;
+
+    if (version < 1) {
+        try db.begin();
+        errdefer db.rollbackQuiet();
+        try db.exec(ddl_v1);
+        try db.exec("PRAGMA user_version = 1;");
+        try db.commit();
+    }
+}
+
+/// Opens the database at `path` and migrates it to `current_version`.
+pub fn openAndMigrate(path: []const u8, alloc: std.mem.Allocator) !db_mod.Db {
+    var db = try db_mod.Db.open(path, alloc);
+    errdefer db.close();
+    try migrate(&db);
+    return db;
+}
+
+test "migrate creates the schema and is idempotent" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var buf: [256]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buf, "/tmp/mini_metrics_schema_test_{d}.db", .{std.c.getpid()});
+    defer std.Io.Dir.deleteFileAbsolute(io, path) catch {};
+
+    {
+        var db = try openAndMigrate(path, alloc);
+        defer db.close();
+        try std.testing.expectEqual(current_version, try db.userVersion());
+    }
+    {
+        // Re-open: must be a no-op, not an error.
+        var db = try openAndMigrate(path, alloc);
+        defer db.close();
+        try std.testing.expectEqual(current_version, try db.userVersion());
+    }
+}
+
+test "migrate refuses a newer schema version" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var buf: [256]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buf, "/tmp/mini_metrics_future_test_{d}.db", .{std.c.getpid()});
+    defer std.Io.Dir.deleteFileAbsolute(io, path) catch {};
+
+    var db = try db_mod.Db.open(path, alloc);
+    defer db.close();
+    try db.exec("PRAGMA user_version = 99;");
+    try std.testing.expectError(error.SchemaTooNew, migrate(&db));
+}

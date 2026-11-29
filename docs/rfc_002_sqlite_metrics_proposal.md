@@ -1,9 +1,9 @@
 # RFC 002: SQLite as the Metrics & Observability Store
 
-**Status:** Proposal (awaiting implementation approval)
+**Status:** Phase 0 & Phase 1 implemented; Phase 2 (read path) pending
 **Author:** mini-agent
 **Created:** 2026-11-29
-**Revised:** 2026-11-29 (re-measured on the reference machine; Phase 0 contract added, backfill dropped)
+**Revised:** 2026-11-29 (Phase 0 contract + Phase 1 shadow write implemented and measured)
 **Supersedes (unmerged):** `rfc_002_queryable_ledger_proposal.md`, `rfc_003_sqlite_ledger_proposal.md` — both authored on the never-merged branch `feat/plan-only-history`
 **Related:** `docs/durable_tasks_and_sessions.md` §3, `docs/architecture.md` (Atomic Journaling), issue #4 / #10 (context bloat)
 
@@ -262,11 +262,34 @@ sql_mod.addIncludePath(sqlite_dep.path("."));
 const sql_lib = b.addLibrary(.{ .linkage = .static, .name = "sqlite3", .root_module = sql_mod });
 ```
 
-`exe_mod` and `test_mod` only need `addIncludePath` + `linkLibrary(sql_lib)` — the **same two
-lines** that `quickjs` uses (`build.zig:136-137`, `:173-174`). The other ~38 `*-mod`
-declarations that `addImport("mini", test_mod)` inherit it transitively; this was verified in a
-throwaway package: a consumer module that only calls `addImport` links and runs without its own
-`linkLibrary`. That is what keeps this change to 2 lines instead of 22.
+**Correction (found while implementing): this is not a 2-line change.** The draft assumed
+`addImport` would carry the linkage to every consumer. That is true *only for a module that
+directly links the library*: `addImport` inherits the linkage of the imported module's own root,
+so a consumer of a consumer does not get it for free. `build.zig` here constructs **20 modules**
+with their own `root_source_file` (`exe_mod`, `test_mod`, and 18 testcase/protocol modules), and
+`quickjs` confirms the real cost of that shape — it is spelled out **19× `linkLibrary` + 21×
+`addIncludePath`** in today's `build.zig`.
+
+The implementation collapses that to **one** declaration plus two imports by giving SQLite its own
+bridge module that owns both the `@cImport` and the static library:
+
+```zig
+// src/core/metrics/c.zig — the only @cImport("sqlite3.h") site
+pub const c = @cImport({ @cInclude("sqlite3.h"); });
+```
+
+```zig
+const metrics_sql_mod = b.createModule(.{ .root_source_file = b.path("src/core/metrics/c.zig"),
+    .target = target, .optimize = optimize, .link_libc = true });
+metrics_sql_mod.addIncludePath(sqlite_path);
+metrics_sql_mod.linkLibrary(sqlite_lib);
+```
+
+then **exactly two** `addImport("metrics_sql", metrics_sql_mod)` calls — `exe_mod` (line ~186) and
+`test_mod`, which the ~38 other `*-mod` declarations inherit transitively through their existing
+`addImport("mini", test_mod)`. That is **+8 lines total, not 44 and not 2**, and no per-module
+include path or `linkLibrary` is duplicated. Verified: the link line carries
+`libsqlite3.a -Mmetrics_sql=...` for both the exe and the test binary.
 
 Measured cost of the above on the reference machine (trivial `main` that calls
 `sqlite3_libversion()`, same flags, ext4):
@@ -276,6 +299,18 @@ Measured cost of the above on the reference machine (trivial `main` that calls
 | `ReleaseSmall` | 136,424 B | 944,512 B | **+808 KB (+0.81 MB)** |
 | `Debug` | 10,012,792 B | 31,889,954 B | +21.9 MB |
 | cold build (`Debug`, empty cache) | — | — | **5 s** |
+
+The throwaway-package numbers above were re-confirmed against the **real binary** after
+implementing Phase 1.1 (same machine, `ReleaseSmall`, whole project):
+
+| Binary | Bytes |
+|---|---|
+| `mini` before SQLite | 2,344,752 |
+| `mini` after SQLite | 3,144,032 |
+| **delta** | **+799,280 B (+780 KB)** |
+
+That is inside the "≤ +1 MB" budget this RFC set, and within 3 % of the throwaway prediction —
+so the dependency is affordable at the real binary size too.
 
 Reproduction: a throwaway package whose `main` calls `sqlite3_libversion()` through `@cImport`,
 built with exactly the flags above, `zig build -Doptimize=<mode> [-Dwith-sql=true]`.
@@ -500,7 +535,7 @@ latency, and would need a second migration immediately afterwards.
 
 | Step | Status | Evidence |
 |---|---|---|
-| 0.1 | done | every event carries `session_uid`/`pid`/`project_hash`, stamped in the single `appendEvent` funnel rather than at 30+ call sites |
+| 0.1 | done (2 parts) | every event carries `session_uid`/`pid`/`project_hash`, stamped in the single `appendEvent` funnel rather than at 30+ call sites. **The `session_started` event itself was NOT part of the original Phase 0 commit** — `grep -c session_started src/` returned 0, so the `session` table's `backend`/`model`/`protocol`/`mode`/`cwd` columns had no source at all. Added in Phase 1 as step 0.5: `ActEventType.session_started` + `SessionInfo`, emitted at `ensureJournalAndSnapshotTracker` (`turn.zig:191`). |
 | 0.2 | done | `turn_started`/`turn_ended` + `turn_index` stamped onto **every** event via `ActJournal.current_turn_index`, so acts are attributable without re-deriving boundaries |
 | 0.3 | done | `attempt` already existed; 4-part key confirmed unique |
 | 0.4 | done | `DeltaUsage.cached_tokens` forwarded through `step.zig` |
@@ -529,6 +564,59 @@ E2E 14/14**, i.e. the pre-existing suites are unchanged and 6 tests were added.
 | 1.3 | `PRAGMA user_version` + forward-only migration function | open a v0 file, migrate, reopen |
 
 **Verify:** SQL `count/group by` equals the JSONL count over the same journal set.
+
+#### Phase 1 outcome (implemented & verified)
+
+| Step | Status | Evidence |
+|---|---|---|
+| 1.1 | done | vendored amalgamation; binary **+780 KB** measured on the real `ReleaseSmall` build; all 5 RFC cross-targets compile |
+| 1.2 | done | `metrics/{c,db,schema,writer,sink}.zig`; mirror installed via a callback slot on `ActJournal` |
+| 1.3 | done | `PRAGMA user_version`, forward-only `migrate()`, refuses `SchemaTooNew` |
+| 0.5 (merged in) | done | `session_started` event + `SessionInfo{cwd,backend,model,protocol,mode}` emitted at `ensureJournalAndSnapshotTracker` |
+
+Live verification — a real single-shot run against a fresh `MINI_HOME` produced:
+
+```
+session 1 | turn 1 | act 2 | usage 2
+session: pid=85788 project_hash=-5322480092888855075 backend=adaptive
+         model=deepseek/deepseek-v4.1-flash-1017 protocol=responses mode=single_shot
+```
+
+`project_hash` matches the journal's own hash, so `session` joins to the per-project stores.
+
+Suite: **53/53 steps, 605/609 tests (4 skipped), E2E 11/11** — 12 tests added, none regressed.
+(The counts are lower than `main` only because this branch omits the unrelated structured-planning
+commit, which owns 5 unit tests and 3 E2E flows.)
+
+Five findings that changed the plan, all found by implementing rather than by review:
+
+1. **`addImport` does not propagate linkage transitively.** See the correction in §3.1: the cost
+   is one bridge module + 2 imports, not 2 lines and not 44.
+2. **A callback slot, not a direct import, connects journal → metrics.** `metrics/writer.zig`
+   imports `journal.zig` for `StateDelta`, so `journal.zig` importing the writer would be a cycle.
+   `ActJournal.mirror: ?MirrorSink` keeps the dependency one-way.
+3. **Order matters when installing the sink.** The first live run produced `session 0 / turn 1 /
+   act 2`: `session_started` was emitted *before* `setMirror`, and the mirror only sees events
+   appended after installation. Every other table populated, so no row count on `turn`/`act`
+   would have revealed it. Fixed and covered by a regression test.
+4. **`SQLITE_TRANSIENT` is not expressible portably.** The sentinel is `(void*)-1`; `@ptrFromInt`
+   rejects it on targets with aligned function pointers (`aarch64-linux-gnu`, `aarch64-macos`
+   both failed to compile). Binding with `SQLITE_STATIC` is safe here by construction — every
+   `bind*` is followed by `step()` in the same function scope, and `reset()` clears bindings
+   before a cached statement is reused.
+5. **The sink was never torn down.** `AgentLoop.deinit` called `journal.deinit` but not
+   `Sink.deinit`, so every process exit leaked the `Writer` and its open sqlite3 handle, and the
+   journal was left holding a callback whose context pointed into the freed `AgentLoop`. The
+   suite passed throughout: no test drove the full agent loop under `DebugAllocator`, so the leak
+   only appeared on a real `mini -e` run. Fixed by calling `Sink.deinit` from `AgentLoop.deinit`
+   and having it detach the mirror (`setMirror` now takes `?MirrorSink`) before freeing the
+   context. The ordering constraint is the reason the sink outlives the journal by one statement:
+   detaching needs the journal that owns the slot. Guarded by a test that asserts both the
+   detachment and the absence of a leak.
+
+Also: `x86_64-windows` does **not** build, but that is pre-existing (28 errors at baseline, all in
+`std` — `callconv(.c)` with a `void` parameter); the SQLite change adds none. It should be
+recorded as a separately tracked issue rather than counted against this RFC.
 
 ### Phase 2 — Read path
 
@@ -612,6 +700,9 @@ benefit is that no number in the database is a partially-reconstructed guess.
 | 12 | **PK is `(session_uid, turn_index, act_id, attempt)`** | measured 39.9 % key loss with `(pid, act_id)` vs 0.0 % with the 4-part key (T1/T3), confirmed by a round-trip load (§3.3) |
 | 13 | **Phase 0 lands before any SQLite code** | otherwise the DB fills with NULL keys and forces a second migration |
 | 14 | `tool_completed` is emitted at the two execution choke points, **not** from `post-tool-use` | the hook covers 9/22 bindings and carries no duration (§2.3) |
+| 15 | **No backfill still holds, and Phase 1 verify must NOT compare against existing journals** | measured on the reference machine, the *existing* journals contain **0** `turn_started`, **0** `tool_completed`, **0** `project_hash` and only 12 usage rows — all written before Phase 0. Comparing SQL counts against them would fail for the wrong reason. Verification is a scripted run against a fresh `MINI_HOME`, which is what the Phase 1 acceptance above does. |
+| 16 | `file_snapshot` table is **deferred to Phase 2** | the journal has no snapshot *event*; `FileSnapshot` only exists nested inside `StateDelta.file_snapshots`, so the table has no row source in Phase 1. Schema keeps the shape out until a writer exists rather than shipping a permanently empty table. |
+| 17 | `tool_completed` rows carry `attempt = 1` | the event is emitted mid-act and therefore carries no `StateDelta`, hence no `attempt`. Retries are keyed distinctly on the **act** rows; a per-attempt tool key would require threading the attempt into the tool funnel, which is out of Phase 1 scope. |
 
 ## 8. Open questions
 

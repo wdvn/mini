@@ -171,6 +171,22 @@ pub fn resolveTurnToolDefinitionsInner(
     return raw_tool_defs;
 }
 
+/// Collects the session-level identity for `session_started` (RFC 002 G3).
+fn sessionInfo(self: *AgentLoop) journal_mod.SessionInfo {
+    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cur_cwd = if (std.c.getcwd(&cwd_buf, cwd_buf.len)) |ptr| std.mem.sliceTo(ptr, 0) else ".";
+    return .{
+        .cwd = cur_cwd,
+        .backend = self.backend.name(),
+        .model = self.backend.model(),
+        .protocol = @tagName(self.backend.client.resolveActiveProtocol()),
+        // `repl` only when stdin is a terminal; `-e`/`--exec` and piped stdin
+        // both run a single prompt, and reporting them as `repl` made every
+        // single-shot run look interactive in the session table.
+        .mode = if (utils.isSubagent()) "subagent" else if (std.c.isatty(0) == 1) "repl" else "single_shot",
+    };
+}
+
 fn ensureJournalAndSnapshotTracker(self: *AgentLoop) void {
     if (self.journal == null) {
         var path_buf: [512]u8 = undefined;
@@ -182,6 +198,21 @@ fn ensureJournalAndSnapshotTracker(self: *AgentLoop) void {
             break :blk std.fmt.bufPrint(&path_buf, "{s}/.mini/sessions/journal_{d}.jsonl", .{ home_dir, std.c.getpid() }) catch "/tmp/mini_journal.jsonl";
         };
         self.journal = journal_mod.ActJournal.init(self.alloc, self.io, journal_path) catch null;
+
+        // RFC 002 G3: the session identity columns (backend/model/protocol/mode)
+        // had no source anywhere in the journal, so the metrics `session` table
+        // would have been permanently NULL. Emitted once, right after init.
+        if (self.journal) |*j| {
+            // Install the sink BEFORE emitting session_started: the mirror only
+            // sees events appended after setMirror, so the other order loses the
+            // session row and leaves the `session` table permanently empty.
+            self.metrics_sink = main.metrics_mod.sink.Sink.init(self.alloc, self.io);
+            if (self.metrics_sink) |*s| {
+                s.journal = j;
+                j.setMirror(s.handle());
+            }
+            j.recordSessionStarted(self.io, sessionInfo(self));
+        }
     }
 
     if (self.snapshot_tracker == null) {

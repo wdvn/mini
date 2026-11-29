@@ -208,6 +208,9 @@ pub const AgentLoop = struct {
     cas: cas_mod.CAS,
     /// Act Journal. Null if processInput has not run.
     journal: ?journal_mod.ActJournal = null,
+    /// Metrics shadow-write sink (RFC 002 Phase 1). Null when the store is
+    /// unavailable; the journal then stays the only record.
+    metrics_sink: ?main.metrics_mod.sink.Sink = null,
     /// Durable task manager (RFC-030). Null until first ensured.
     task_mgr: ?*task_manager_mod.TaskManager = null,
     /// Act Logger (Session Replay & Diagnostics).
@@ -654,6 +657,13 @@ fn initWatchdog(alloc: Allocator, io: std.Io, coordinator: *act_queue.ActCoordin
         self.token_estimator.deinit();
         self.cas.deinit();
         if (self.journal) |*j| j.deinit();
+        // After the journal: the sink detaches itself through it. Without this
+        // the Writer (and its sqlite3 handle) leaked on every exit, and the
+        // journal kept a callback pointing into this soon-to-be-freed struct.
+        if (self.metrics_sink) |*s| {
+            s.deinit();
+            self.metrics_sink = null;
+        }
         if (self.task_mgr) |tm| tm.deinit();
         if (self.act_logger) |*al| al.deinit();
         if (self.last_backend_raw_error) |raw| self.alloc.free(raw);

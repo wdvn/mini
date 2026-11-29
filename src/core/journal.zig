@@ -67,6 +67,10 @@ pub const ActEventType = enum {
     /// This is the only per-tool source; before it existed the journal could
     /// not answer "which tool is slowest" at all (RFC 002 G7).
     tool_completed,
+    /// A process opened its journal: carries backend/model/protocol/mode/cwd.
+    /// Emitted once, at journal creation. Without it the `session` table's
+    /// identity columns have no source (RFC 002 G3).
+    session_started,
 };
 
 pub const FileSnapshot = struct {
@@ -169,6 +173,22 @@ pub const ActEvent = struct {
     /// Backend error details when event_type is an LLM/provider error.
     /// Null for other events to keep JSONL compact.
     error_detail: ?ErrorDetail = null,
+    /// Session identity, carried once on `session_started` (null elsewhere).
+    /// Kept out of the per-event path on purpose: these values cannot change
+    /// during a process, so repeating them on 6,000 lines would only bloat the
+    /// journal without adding information.
+    session_info: ?SessionInfo = null,
+};
+
+/// Session-level identity emitted once per process (RFC 002 G3).
+pub const SessionInfo = struct {
+    cwd: []const u8,
+    backend: []const u8,
+    model: []const u8,
+    /// Active wire protocol: chat_completions | responses | messages | decisions.
+    protocol: []const u8,
+    /// repl | single_shot | subagent.
+    mode: []const u8,
 };
 
 pub const ActJournal = struct {
@@ -186,6 +206,31 @@ pub const ActJournal = struct {
     /// Stamped onto every event so act rows can be attributed to a turn
     /// without re-deriving turn boundaries from event order.
     current_turn_index: ?usize = null,
+    /// Optional mirror sink (RFC 002 Phase 1). When set, every appended event
+    /// is also handed to the metrics store. Kept as a plain callback so this
+    /// module stays free of any `core/metrics` import — `metrics/writer.zig`
+    /// imports `journal.zig` for `StateDelta`, and a direct import back would
+    /// create a cycle. The sink is best-effort: a failure must never surface.
+    mirror: ?MirrorSink = null,
+
+    pub const MirrorSink = struct {
+        ctx: *anyopaque,
+        /// Called with the fully stamped event, after the JSONL line is durable.
+        on_event: *const fn (ctx: *anyopaque, io: std.Io, event: ActEvent) void,
+    };
+
+    /// Installs the shadow-write sink. Called once by the agent loop.
+    /// Passing null detaches it, which `metrics.sink.Sink.deinit` does before
+    /// freeing the callback context.
+    pub fn setMirror(self: *ActJournal, sink: ?MirrorSink) void {
+        self.mirror = sink;
+    }
+
+    /// True when a mirror sink is installed. Used by tests to assert that
+    /// `Sink.deinit` detached before freeing the callback context.
+    pub fn hasMirror(self: *const ActJournal) bool {
+        return self.mirror != null;
+    }
 
     pub fn init(alloc: Allocator, io: std.Io, file_path: []const u8) !ActJournal {
         const path_dup = try alloc.dupe(u8, file_path);
@@ -334,6 +379,19 @@ pub const ActJournal = struct {
 
     /// Record the start of a conversational turn.
     /// `turn_index` is 0-based and monotonic per session.
+    /// Records the one-per-process session identity row (RFC 002 G3).
+    /// Emitted right after `ActJournal.init` succeeds, so the metrics store can
+    /// create its `session` row before any act or turn references it.
+    pub fn recordSessionStarted(self: *ActJournal, io: std.Io, info: SessionInfo) void {
+        self.appendEvent(io, .{
+            .act_id = 0,
+            .event_type = .session_started,
+            .timestamp = utils.milliTimestamp(),
+            .description = "Session started",
+            .session_info = info,
+        }) catch {};
+    }
+
     pub fn recordTurnStarted(self: *ActJournal, io: std.Io, turn_index: usize, user_prompt: []const u8) void {
         self.current_turn_index = turn_index;
         self.appendEvent(io, .{
@@ -482,6 +540,11 @@ pub const ActJournal = struct {
         if (self.parent_path) |pp| {
             writeLineTo(self.alloc, io, pp, out_buf.items) catch {};
         }
+
+        // RFC 002 Phase 1: shadow-write the same event into SQLite. Runs after
+        // the JSONL line is durable, so the journal stays authoritative even if
+        // the metrics write is dropped.
+        if (self.mirror) |sink| sink.on_event(sink.ctx, io, event);
     }
 };
 

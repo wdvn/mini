@@ -1,0 +1,271 @@
+//! core/metrics/writer.zig — domain events → SQLite rows (RFC 002 §3.4).
+//!
+//! Phase 1 is a **shadow write**: the JSONL journal stays the source of truth
+//! and every row here is recomputable from it. Two consequences drive the
+//! design:
+//!
+//!   - **Never abort an act.** All public methods are infallible; errors drop
+//!     the row. A read-only, corrupt, or locked `metrics.db` degrades the
+//!     metrics, never the agent.
+//!   - **One transaction per act.** `act` + `usage` land together, so a crash
+//!     cannot leave a usage row pointing at a missing act.
+//!
+//! Prepared statements are cached per database rather than prepared per call:
+//! the journal already fsyncs once per event, and a second prepare per write
+//! would stack avoidable work on the hot path.
+
+const std = @import("std");
+const db_mod = @import("db.zig");
+const schema = @import("schema.zig");
+const journal_mod = @import("../journal.zig");
+const utils = @import("../utils.zig");
+
+pub const Writer = struct {
+    alloc: std.mem.Allocator,
+    db: db_mod.Db,
+    /// Cached statements, prepared on first use (see `stmt()`).
+    st_session: ?db_mod.Stmt = null,
+    st_turn: ?db_mod.Stmt = null,
+    st_turn_end: ?db_mod.Stmt = null,
+    st_act: ?db_mod.Stmt = null,
+    st_usage: ?db_mod.Stmt = null,
+    st_tool: ?db_mod.Stmt = null,
+    st_err: ?db_mod.Stmt = null,
+
+    /// Opens (and migrates) the metrics database.
+    /// Returns null when the path cannot be opened — a missing metrics store is
+    /// a degraded mode, not a fatal one.
+    pub fn init(alloc: std.mem.Allocator, path: []const u8) ?Writer {
+        const db = schema.openAndMigrate(path, alloc) catch return null;
+        return Writer{ .alloc = alloc, .db = db };
+    }
+
+    pub fn deinit(self: *Writer) void {
+        inline for (.{
+            &self.st_session, &self.st_turn, &self.st_turn_end,
+            &self.st_act,     &self.st_usage, &self.st_tool,
+            &self.st_err,
+        }) |slot| {
+            if (slot.*) |s| self.db.finalize(s);
+            slot.* = null;
+        }
+        self.db.close();
+    }
+
+    /// Lazily prepares `sql` into `slot`. Returns null if preparation fails,
+    /// which the caller turns into "drop the row".
+    fn stmt(self: *Writer, slot: *?db_mod.Stmt, sql: []const u8) ?db_mod.Stmt {
+        if (slot.*) |s| {
+            s.reset();
+            return s;
+        }
+        const s = self.db.prepare(sql, self.alloc) catch return null;
+        slot.* = s;
+        return s;
+    }
+
+    /// Records a session row. Called once per process from `sessionStarted`.
+    pub fn sessionStarted(self: *Writer, rec: SessionRecord) void {
+        const s = self.stmt(&self.st_session,
+            "INSERT OR REPLACE INTO session " ++
+            "(session_uid, pid, project_hash, cwd, backend, model, protocol, mode, started_ms) " ++
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);") orelse return;
+        s.bindText(1, rec.session_uid) catch return;
+        s.bindInt(2, @intCast(rec.pid)) catch return;
+        s.bindIntOpt(3, if (rec.project_hash) |h| @as(i64, @bitCast(h)) else null) catch return;
+        s.bindTextOpt(4, rec.cwd) catch return;
+        s.bindTextOpt(5, rec.backend) catch return;
+        s.bindTextOpt(6, rec.model) catch return;
+        s.bindTextOpt(7, rec.protocol) catch return;
+        s.bindTextOpt(8, rec.mode) catch return;
+        s.bindInt(9, rec.started_ms) catch return;
+        s.stepDone() catch {};
+    }
+
+    /// Closes the session row so "still running" is queryable.
+    pub fn sessionClosed(self: *Writer, session_uid: []const u8, closed_ms: i64) void {
+        const s = self.db.prepare("UPDATE session SET closed_ms = ? WHERE session_uid = ?;", self.alloc) catch return;
+        defer self.db.finalize(s);
+        s.bindInt(1, closed_ms) catch return;
+        s.bindText(2, session_uid) catch return;
+        s.stepDone() catch {};
+    }
+
+    /// Records a turn, including the full user prompt (decision 8).
+    pub fn turnStarted(self: *Writer, rec: TurnRecord) void {
+        const s = self.stmt(&self.st_turn,
+            "INSERT OR REPLACE INTO turn " ++
+            "(session_uid, turn_index, user_prompt, prompt_bytes, started_ms) " ++
+            "VALUES (?, ?, ?, ?, ?);") orelse return;
+        s.bindText(1, rec.session_uid) catch return;
+        s.bindInt(2, @intCast(rec.turn_index)) catch return;
+        s.bindTextOpt(3, rec.user_prompt) catch return;
+        s.bindIntOpt(4, if (rec.prompt_bytes) |b| @as(i64, @intCast(b)) else null) catch return;
+        s.bindInt(5, rec.started_ms) catch return;
+        s.stepDone() catch {};
+    }
+
+    pub fn turnEnded(self: *Writer, session_uid: []const u8, turn_index: usize, ended_ms: i64, act_count: usize) void {
+        const s = self.stmt(&self.st_turn_end,
+            "UPDATE turn SET ended_ms = ?, act_count = ? WHERE session_uid = ? AND turn_index = ?;") orelse return;
+        s.bindInt(1, ended_ms) catch return;
+        s.bindInt(2, @intCast(act_count)) catch return;
+        s.bindText(3, session_uid) catch return;
+        s.bindInt(4, @intCast(turn_index)) catch return;
+        s.stepDone() catch {};
+    }
+
+    /// Records one completed act: `act` + `usage` in a single transaction.
+    ///
+    /// PSEUDOCODE:
+    ///   1. BEGIN IMMEDIATE (one writer at a time, retry-free: we just drop on
+    ///      failure rather than stalling a turn).
+    ///   2. Upsert `act`.
+    ///   3. If the delta carried usage, upsert `usage`.
+    ///   4. COMMIT; on any error ROLLBACK and drop the row.
+    pub fn actCompleted(self: *Writer, rec: ActRecord) void {
+        const usage = rec.delta.usage;
+
+        self.db.begin() catch return;
+        var ok = false;
+        defer if (!ok) self.db.rollbackQuiet();
+
+        {
+            const s = self.stmt(&self.st_act,
+                "INSERT OR REPLACE INTO act (session_uid, turn_index, act_id, attempt, ts_ms, " ++
+                "stop_reason, generation_stop, response_validity, agent_decision, recovery_class, " ++
+                "gen_ms, exec_ms, ctx_tokens, is_error) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?);") orelse return;
+            s.bindText(1, rec.session_uid) catch return;
+            s.bindInt(2, @intCast(rec.turn_index)) catch return;
+            s.bindInt(3, @intCast(rec.act_id)) catch return;
+            s.bindInt(4, @intCast(rec.delta.attempt)) catch return;
+            s.bindInt(5, rec.ts_ms) catch return;
+            s.bindTextOpt(6, rec.delta.stop_reason) catch return;
+            s.bindTextOpt(7, rec.delta.generation_stop) catch return;
+            s.bindTextOpt(8, rec.delta.response_validity) catch return;
+            s.bindTextOpt(9, rec.delta.agent_decision) catch return;
+            s.bindTextOpt(10, rec.delta.recovery_class) catch return;
+            s.bindIntOpt(11, if (rec.delta.gen_ms > 0) @as(i64, @intCast(rec.delta.gen_ms)) else null) catch return;
+            s.bindIntOpt(12, if (rec.delta.exec_ms > 0) @as(i64, @intCast(rec.delta.exec_ms)) else null) catch return;
+            s.bindIntOpt(13, if (rec.delta.context_tokens) |t| @as(i64, @intCast(t)) else null) catch return;
+            s.bindInt(14, if (rec.is_error) 1 else 0) catch return;
+            s.stepDone() catch return;
+        }
+
+        if (usage) |u| {
+            const s = self.stmt(&self.st_usage,
+                "INSERT OR REPLACE INTO usage (session_uid, turn_index, act_id, attempt, " ++
+                "in_tokens, out_tokens, cached_tokens, reasoning_tokens, total_tokens) " ++
+                "VALUES (?,?,?,?,?,?,?,?,?);") orelse return;
+            s.bindText(1, rec.session_uid) catch return;
+            s.bindInt(2, @intCast(rec.turn_index)) catch return;
+            s.bindInt(3, @intCast(rec.act_id)) catch return;
+            s.bindInt(4, @intCast(rec.delta.attempt)) catch return;
+            s.bindInt(5, @intCast(u.input_tokens)) catch return;
+            s.bindInt(6, @intCast(u.output_tokens)) catch return;
+            s.bindInt(7, @intCast(u.cached_tokens)) catch return;
+            s.bindInt(8, @intCast(u.reasoning_tokens)) catch return;
+            // Decision 9: store the wire total verbatim, synthesising only when
+            // the provider sends 0. Recomputing unconditionally would erase
+            // real provider divergence (e.g. cached tokens double-counted).
+            const total: u64 = if (u.input_tokens + u.output_tokens > 0)
+                u.input_tokens + u.output_tokens
+            else
+                0;
+            s.bindInt(9, @intCast(total)) catch return;
+            s.stepDone() catch return;
+        }
+
+        self.db.commit() catch return;
+        ok = true;
+    }
+
+    /// Records one tool invocation.
+    pub fn toolCompleted(self: *Writer, rec: ToolRecord) void {
+        const s = self.stmt(&self.st_tool,
+            "INSERT OR REPLACE INTO tool " ++
+            "(session_uid, turn_index, act_id, attempt, seq, tool_name, ok, dur_ms, ts_ms) " ++
+            "VALUES (?,?,?,?,?,?,?,?,?);") orelse return;
+        s.bindText(1, rec.session_uid) catch return;
+        s.bindInt(2, @intCast(rec.turn_index)) catch return;
+        s.bindInt(3, @intCast(rec.act_id)) catch return;
+        s.bindInt(4, @intCast(rec.attempt)) catch return;
+        s.bindInt(5, @intCast(rec.seq)) catch return;
+        s.bindText(6, rec.tool_name) catch return;
+        s.bindInt(7, if (rec.ok) 1 else 0) catch return;
+        s.bindInt(8, @intCast(rec.dur_ms)) catch return;
+        s.bindInt(9, rec.ts_ms) catch return;
+        s.stepDone() catch {};
+    }
+
+    /// Records an error row immediately (single-row insert, no transaction) so
+    /// a crash mid-act still preserves it.
+    pub fn errRecorded(self: *Writer, rec: ErrRecord) void {
+        const s = self.stmt(&self.st_err,
+            "INSERT INTO err (session_uid, turn_index, act_id, attempt, ts_ms, event_type, " ++
+            "error_name, http_code, server_error) VALUES (?,?,?,?,?,?,?,?,?);") orelse return;
+        s.bindText(1, rec.session_uid) catch return;
+        s.bindIntOpt(2, if (rec.turn_index) |t| @as(i64, @intCast(t)) else null) catch return;
+        s.bindIntOpt(3, if (rec.act_id) |a| @as(i64, @intCast(a)) else null) catch return;
+        s.bindIntOpt(4, if (rec.attempt) |a| @as(i64, @intCast(a)) else null) catch return;
+        s.bindInt(5, rec.ts_ms) catch return;
+        s.bindText(6, rec.event_type) catch return;
+        s.bindTextOpt(7, rec.error_name) catch return;
+        s.bindIntOpt(8, if (rec.http_code) |h| @as(i64, @intCast(h)) else null) catch return;
+        s.bindTextOpt(9, rec.server_error) catch return;
+        s.stepDone() catch {};
+    }
+};
+
+pub const SessionRecord = struct {
+    session_uid: []const u8,
+    pid: u32,
+    project_hash: ?u64,
+    cwd: ?[]const u8,
+    backend: ?[]const u8,
+    model: ?[]const u8,
+    protocol: ?[]const u8,
+    mode: ?[]const u8,
+    started_ms: i64,
+};
+
+pub const TurnRecord = struct {
+    session_uid: []const u8,
+    turn_index: usize,
+    user_prompt: ?[]const u8,
+    prompt_bytes: ?usize,
+    started_ms: i64,
+};
+
+pub const ActRecord = struct {
+    session_uid: []const u8,
+    turn_index: usize,
+    act_id: usize,
+    ts_ms: i64,
+    delta: journal_mod.StateDelta,
+    is_error: bool = false,
+};
+
+pub const ToolRecord = struct {
+    session_uid: []const u8,
+    turn_index: usize,
+    act_id: usize,
+    attempt: usize,
+    seq: usize,
+    tool_name: []const u8,
+    ok: bool,
+    dur_ms: u64,
+    ts_ms: i64,
+};
+
+pub const ErrRecord = struct {
+    session_uid: []const u8,
+    turn_index: ?usize,
+    act_id: ?usize,
+    attempt: ?usize,
+    ts_ms: i64,
+    event_type: []const u8,
+    error_name: ?[]const u8,
+    http_code: ?u32,
+    server_error: ?[]const u8,
+};

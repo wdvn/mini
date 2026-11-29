@@ -31,6 +31,17 @@ pub const Sink = struct {
     /// Turn ordinal of the last `turn_started`, used to attribute events that
     /// arrive before the journal has an open turn (defensive only).
     last_turn: ?usize = null,
+    /// Timestamp of the most recent `act_started`. Remembered here rather than
+    /// stored as its own row: the event carries no `attempt`, so inserting on
+    /// it would fabricate an attempt-1 row for every retry. A failure that
+    /// arrives with no delta can still pick up its real start time from this.
+    last_act_started_ms: i64 = 0,
+    /// Own copy of the session identity, captured from the first event that
+    /// carries it. It is deliberately NOT borrowed from `journal.session_uid`:
+    /// `AgentLoop.deinit` frees the journal *before* tearing the sink down, so
+    /// a borrowed pointer would be freed memory by the time `deinit` wants to
+    /// write `closed_ms` — which silently updated zero rows.
+    session_uid: ?[]u8 = null,
 
     /// Opens `<MINI_HOME>/metrics.db` (default `~/.mini/metrics.db`).
     ///
@@ -66,6 +77,14 @@ pub const Sink = struct {
     }
 
     pub fn deinit(self: *Sink) void {
+        // Close the session row before tearing the writer down: `sessionClosed`
+        // is the only writer of `closed_ms`, and without it every session looked
+        // permanently open to any "is this run finished?" query (2.A.5).
+        if (self.session_uid) |u| {
+            self.writer.sessionClosed(u, utils.milliTimestamp());
+            self.alloc.free(u);
+            self.session_uid = null;
+        }
         // Detach first: the callback context is `self`, which lives inside the
         // AgentLoop being torn down.
         if (self.journal) |j| {
@@ -78,6 +97,12 @@ pub const Sink = struct {
 
     fn onEvent(ctx: *anyopaque, _: std.Io, event: journal_mod.ActEvent) void {
         const self: *Sink = @ptrCast(@alignCast(ctx));
+        // Capture the identity once, while the event's slices are still valid.
+        if (self.session_uid == null) {
+            if (event.session_uid) |u| {
+                self.session_uid = self.alloc.dupe(u8, u) catch null;
+            }
+        }
         self.dispatch(event) catch {};
     }
 
@@ -116,17 +141,55 @@ pub const Sink = struct {
                 const turn_index = event.turn_index orelse return;
                 self.writer.turnEnded(session_uid, turn_index, event.timestamp, event.act_count orelse 0);
             },
+            .act_started => {
+                self.last_act_started_ms = event.timestamp;
+            },
             .act_completed, .act_failed, .act_cancelled => {
-                const delta = event.delta orelse return;
                 const turn_index = event.turn_index orelse return;
-                self.writer.actCompleted(.{
-                    .session_uid = session_uid,
-                    .turn_index = turn_index,
-                    .act_id = event.act_id,
-                    .ts_ms = event.timestamp,
-                    .delta = delta,
-                    .is_error = event.event_type == .act_failed,
-                });
+                const is_error = event.event_type != .act_completed;
+                // `act_completed` always carries a delta; the two failure
+                // shapes come from `recordError` and never do. Falling through
+                // to `actEndedWithoutDelta` is what keeps failed acts in the
+                // store at all (RFC 002 D1) — the previous `orelse return`
+                // silently discarded every one of them.
+                if (event.delta) |delta| {
+                    self.writer.actCompleted(.{
+                        .session_uid = session_uid,
+                        .turn_index = turn_index,
+                        .act_id = event.act_id,
+                        .ts_ms = event.timestamp,
+                        .delta = delta,
+                        .is_error = is_error,
+                    });
+                } else {
+                    self.writer.actEndedWithoutDelta(.{
+                        .session_uid = session_uid,
+                        .turn_index = turn_index,
+                        .act_id = event.act_id,
+                        .ts_ms = event.timestamp,
+                        .is_error = is_error,
+                        .started_ms = self.last_act_started_ms,
+                    });
+                }
+                self.last_act_started_ms = 0;
+                // The failure shapes also belong in `err`: they are the only
+                // record that an act ended badly, and `act.is_error` alone
+                // cannot carry the provider's name/status.
+                if (is_error) {
+                    if (event.error_detail) |d| {
+                        self.writer.errRecorded(.{
+                            .session_uid = session_uid,
+                            .turn_index = turn_index,
+                            .act_id = event.act_id,
+                            .attempt = null,
+                            .ts_ms = event.timestamp,
+                            .event_type = @tagName(event.event_type),
+                            .error_name = d.error_name,
+                            .http_code = d.http_code,
+                            .server_error = d.server_error,
+                        });
+                    }
+                }
             },
             .tool_completed => {
                 const tool = event.tool orelse return;
@@ -141,6 +204,19 @@ pub const Sink = struct {
                     .ok = tool.ok,
                     .dur_ms = tool.dur_ms,
                     .ts_ms = event.timestamp,
+                });
+            },
+            // Plan-methodology events. Three distinct types share `plan_event`;
+            // `event_type` is what keeps their counts separable (2.A.6).
+            .plan_phase_changed, .plan_step_verified, .plan_review_outcome => {
+                self.writer.planEvent(.{
+                    .session_uid = session_uid,
+                    .ts_ms = event.timestamp,
+                    .phase = null,
+                    .steps = null,
+                    // The transition / verdict text is the event description.
+                    .reason = event.description,
+                    .event_type = @tagName(event.event_type),
                 });
             },
             // Error-shaped events: recorded immediately as single rows so a

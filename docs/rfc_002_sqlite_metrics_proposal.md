@@ -618,12 +618,143 @@ Also: `x86_64-windows` does **not** build, but that is pre-existing (28 errors a
 `std` — `callconv(.c)` with a `void` parameter); the SQLite change adds none. It should be
 recorded as a separately tracked issue rather than counted against this RFC.
 
+### Phase 2.0 — `file_snapshot` (implemented & verified)
+
+Decision 16 is now closed. `file_snapshot` is schema **v2**, added as a separate forward-only
+migration step rather than folded into `ddl_v1`: every database written by Phase 1 already
+reports `user_version = 1`, so editing v1 in place would leave those users permanently without
+the table. The row source is `StateDelta.file_snapshots`, written inside the same transaction as
+its `act` row so a snapshot can never outlive the act it belongs to.
+
+Suite: `test-metrics` 9/9 at that point, including a test that builds a v1-shaped file with real
+rows, opens it, and asserts both the migration and the survival of the pre-existing row.
+
 ### Phase 2 — Read path
+
+Ordering is forced by the assessment above: **2.A must land before 2.1**, because a read path
+built on a store that is missing every failed act would report a 0 % error rate. Steps 2.A.x are
+write-path fixes to the Phase 1/2.0 code, not new scope.
 
 | Step | Change | Verify |
 |---|---|---|
-| 2.1 | `session_diagnostics.stats` + `/stats` with JSONL fallback | numbers identical to the Phase 1 shadow check |
-| 2.2 | `list` / `detail` served from SQL, JSONL retained as fallback | same output as today for an existing PID |
+| 2.A.1 | **D1**: map `act_failed`/`act_cancelled` without a delta — insert the `act` row from the event alone (`is_error = 1`, no `usage`) and also record it in `err`. | probe test: real `recordError` path yields `act=1 err=1`, matching the 12 such events in live journals |
+| 2.A.2 | **D2**: reset `last_act_exec_ms` at act start, so an act without tools stores NULL rather than the previous act's duration | two-act run (tool, then plain text) stores `exec_ms` on act 1 only |
+| 2.A.3 | **D3**: bind the wire `total_tokens` verbatim; synthesise `in + out` only when the wire sends 0 | unit test with a divergent wire total round-trips unchanged |
+| 2.A.4 | Schema v3: `act.started_ms` (nullable) + writer from `act_started`, so per-act wall-clock is a column not a re-derivation | migration test v2→v3; a live run stores `started_ms` |
+| 2.A.5 | `session.closed_ms` has no caller: emit it at journal teardown | a completed single-shot run stores `closed_ms` non-NULL |
+| 2.A.6 | `plan_event` writer for `plan_phase_changed`/`step_verified`/`review_outcome` so `detail`'s plan section survives the cutover | plan run stores rows; empty table remains a valid state |
+
+#### Phase 2.A outcome (implemented & verified)
+
+All six steps are in. Each defect had a reproduction *first*, and the test fails on the old code:
+
+| Step | Status | Evidence |
+|---|---|---|
+| 2.A.1 (D1) | done | new `Writer.actEndedWithoutDelta` (sparse `INSERT OR IGNORE`); sink routes delta-less `act_failed`/`act_cancelled` to it **and** to `err`. Reverting the sink makes the D1 test fail with `expected 1, found 0`. Live: a dead backend now stores `act` row with `is_error = 1` where it previously stored none. |
+| 2.A.2 (D2) | done | `last_act_exec_ms` reset per act, not per turn. Live: act 1 (tool) `exec_ms = 59`, act 2 (no tool) NULL. |
+| 2.A.3 (D3) | done | `DeltaUsage.total_tokens` added at the source; writer binds it verbatim and synthesises only when 0. Reverting the writer fails with `expected 99, found 12`. |
+| 2.A.4 | done | schema **v3**: `act.started_ms`. Carried on `StateDelta` rather than mirrored from `act_started`, because that event has no `attempt` and would fabricate an attempt-1 row per retry. Live: every act has `started_ms`. |
+| 2.A.5 | done | `sessionClosed` now called from `Sink.deinit`; live run stores `closed_ms` (12.2 s for a short session). |
+| 2.A.6 | done | `Writer.planEvent` + `plan_event.event_type` (also v3). Live: `plan_event = 0` on a non-plan run, which is the valid empty state (§1.3); the writer itself is covered by a test driving all three event types. |
+
+**Two defects the plan did not anticipate**, both found by running the real binary rather than the tests:
+
+1. **The first `closed_ms` implementation was a use-after-free.** It read
+   `journal.session_uid`, but `AgentLoop.deinit` frees the journal *before* the sink, so the
+   UPDATE matched zero rows and the column silently stayed NULL — and a test that closed the
+   sink while the journal was still alive could never see it. The sink now keeps its own copy,
+   captured from the first event, and a regression test drives the real teardown order
+   (journal freed, then `Sink.deinit`).
+2. **`act_started` must not be mirrored as a row.** It is the most frequent event and looked
+   like the obvious source for `started_ms`, but it carries no `attempt`; inserting on it would
+   create a phantom attempt-1 row for every retry, which is exactly the key-collision class
+   decision 12 exists to prevent. The timestamp rides on the delta instead, with the sink
+   remembering the last `act_started` so a delta-less failure can still recover its start time.
+
+One pre-existing assertion had to move with the schema: `journal.zig`'s
+`recordActComplete records usage` test compared the serialised `usage` object literally, so it
+now expects the `total_tokens` field. No behaviour changed there — the field is additive.
+
+Suite: `test-metrics` **16/16** (7 added); full `zig build test` **53/53 steps, 614/618
+(4 skipped, 0 failed)**.
+
+Unrelated finding, deliberately not touched: piping a prompt into the REPL fails with
+`error: NotATerminal`. It reproduces identically on the pre-change baseline, so it is a separate
+issue, not a Phase 2 regression.
+| 2.1 | `session_diagnostics.stats` + `/stats` with JSONL fallback | aggregate keyed on `session_uid` equals the Phase 1 shadow check; a JSONL line-count comparison is **not** the acceptance criterion (see subagent note) |
+| 2.2 | `list` / `detail` served from SQL, JSONL retained as fallback | same output as today for an existing PID, including the plan and thinking-profile sections |
+
+**2.2's hard constraint:** `detail` currently renders a *thinking profile* computed by
+`computeThinkingProfile` from `act_started` + `llm_generation_ended` + `act_completed` timestamps.
+Until 2.A.4 and the `llm_generation_ended` mirror land, that profile has no SQL source and 2.2
+must keep reading JSONL for it. Accepting a `detail` that silently drops the section would be a
+regression, not a port.
+
+#### Pre-Phase-2 assessment (measured, 2026-11-30)
+
+Before writing any read-path code, the Phase 1 store was exercised end-to-end. Three defects
+were found that make a SQL read path return wrong numbers, and each must be fixed *before*
+2.1 — otherwise `/stats` would silently disagree with the JSONL it replaces.
+
+**Shadow coverage is 4 of 29 event types.** `sink.dispatch` maps `session_started`,
+`turn_started`, `turn_ended`, `act_completed`, `act_failed`, `act_cancelled`, `tool_completed`
+and five error-shaped events. Over the 30 live journals (8,049 events):
+
+| Event type | Rows in journal | Mirrored | Why it matters to the read path |
+|---|---|---|---|
+| `act_started` | 2,003 | no | no per-act start timestamp, so wall-clock act latency is not answerable |
+| `llm_generation_ended` | 1,990 | no | generation latency is re-derived from `gen_ms` only |
+| `agent_decision` | 1,982 | no | only the final decision reaches `act.agent_decision`; the sequence is lost |
+| `act_completed` | 1,976 | yes | ✓ |
+| `task_completed` | 45 | no | no session/turn terminal outcome for `detail` |
+| `act_failed` | 12 | **partially** | see D1 below — dropped from both `act` and `err` |
+| `llm_response_invalid` | 8 | yes (`err`) | ✓ |
+| `llm_provider_error` | 7 | yes (`err`) | ✓ |
+| `task_failed` | 7 | yes (`err`) | ✓ |
+| `rollback_completed` | 6 | no | rollback accounting unavailable |
+| `skill_loaded` | 6 | no | the diagnostics `skill_loaded` counter has no SQL equivalent |
+
+`plan_event` is fully empty: `plan_phase_changed`/`plan_step_verified`/
+`plan_review_outcome` have **no writer at all**, so step 2.2's `detail` output would lose the
+plan section that `scanJournalLines` currently provides. This is the §5 "plan tables stay empty"
+risk materialising as a read-path blocker, not a cosmetic gap.
+
+**D1 — `act_failed` / `act_cancelled` are lost entirely.** `ActJournal.recordError` emits these
+events with `delta: null`; `sink.dispatch` opens the `act_completed, .act_failed, .act_cancelled`
+arm with `const delta = event.delta orelse return;`, and the `err` arm does not list them. A
+probe driving the real `recordError` path through a real `ActJournal` restored
+`act=0 err=0 turn=1 session=1`. Every failed act — the rows an error-rate query is built on — is
+therefore absent from the store. 12 such rows exist in the live journals today.
+
+**D2 — `act.exec_ms` is stale on acts that ran no tools.** `last_act_exec_ms` is reset in
+`beginTurn` but not per act, so an act with no tool call inherits the previous act's value. A
+two-act run (tool in act 1, plain text in act 2) stored `exec_ms = 22` for **both** acts.
+
+**D3 — `usage.total_tokens` is always recomputed, contradicting decision 9.** The writer binds
+`if (in + out > 0) in + out else 0`, never the wire total, while the comment above it and
+decision 9 both state the wire value is preserved verbatim.
+
+Additional pre-existing gaps, cheap to close and needed by 2.2 since they cannot be derived from
+the current schema:
+
+- `act` has `ts_ms` (completion) but no `started_ms`, so `detail`'s per-act duration has no SQL
+  source; `err` is the only table carrying `server_error`, so the `err`-only path is needed too.
+- `session.closed_ms` is never written: `sessionClosed` exists but has **no caller**, so every
+  session looks permanently open.
+- `turn.ended_ms` / `act_count` are written by `turn_ended`; verified working, kept as-is.
+
+Deferred, explicitly out of Phase 2 (documented so it is not rediscovered later):
+
+- `file_snapshot` stays at 0 rows for bash-only runs — correct, since only CAS-tracked edits
+  produce snapshots; it is not a defect.
+- Subagent journals are separate child processes, each with their own `session_uid` and each
+  mirroring into the same `metrics.db`; `MINI_PARENT_JOURNAL` writes the same JSON line into the
+  parent journal, so a *JSONL*-based aggregate double-counts a subagent's act while a
+  `session_uid`-keyed SQL aggregate does not. This makes SQL more correct here, but it means 2.1
+  must not "verify against JSONL counts" naively — the comparison has to be keyed on
+  `session_uid`, not on line counts.
+- `x86_64-windows` remains a separately tracked baseline failure (§4, Phase 1).
+
 
 ### Phase 3 — SQLite becomes the store
 
@@ -631,6 +762,12 @@ recorded as a separately tracked issue rather than counted against this RFC.
 |---|---|---|
 | 3.1 | Flip the writer default: SQLite is the source of truth, JSONL becomes the fallback (`MINI_LEDGER_BACKEND`, default `sqlite`) | agent runs with the flag both ways; no behavioural diff in the transcript |
 | 3.2 | Keep JSONL files 14 days; `--vacuum-legacy` is an explicit opt-in that deletes them | DB queries unaffected after vacuum |
+| 3.3 | Decide whether JSONL stays a *write* target at all. It is not read for behaviour anywhere (only `RESUME` reads task history, not journals), so "JSONL becomes the fallback" has no consumer to serve — the honest options are "stop writing it, keep the files 14 days" or "keep writing it for human grep". | measure write cost both ways; confirm no code path reads a journal to make a decision |
+
+**Sequencing note for 3.1.** The flip is a one-line default change, but it is only safe after
+2.A.1–2.A.6 close the coverage gaps: at the moment the JSONL is the *only* record of
+`act_started`, `task_completed`, `rollback_completed` and every `plan_*` event, so flipping first
+would discard data that nothing else stores. The flip is therefore last, not first.
 
 **No backfill (decision 11).** Historical journals are not imported. Three measured reasons:
 
@@ -664,7 +801,10 @@ benefit is that no number in the database is a partially-reconstructed guess.
 | PID reuse merging two sessions | 30 files span 47.7 days of history; a recycled PID silently appends to an existing file | `session_uid` = `pid@started_ms` (T4) |
 | Subagent journal mirroring | `MINI_PARENT_JOURNAL` copies lines without the source pid | add `pid`/`session_uid` to the mirrored payload before any PK exists (Phase 0.1) |
 | Plan tables stay empty | `plan_event` has no writer until a real plan is emitted | read path tolerates empty tables (§1.3) |
-| Schema churn during Phase 2/3 | features land mid-flight | `PRAGMA user_version` + forward-only migration (1.3) |
+| Schema churn during Phase 2/3 | features land mid-flight | `PRAGMA user_version` + forward-only migration (1.3); v2 shipped, v3 planned |
+| **Read path reports numbers the JSONL contradicts** | measured: D1 drops 12 of 12 failed acts from both `act` and `err`, so any error-rate query returns 0 % | Phase 2.A fixes the writer first (decision 19); acceptance is a `session_uid`-keyed comparison, never a line count |
+| **A JSONL count-based acceptance check is wrong by construction** | a subagent's events appear once in its own journal and again in the parent via `MINI_PARENT_JOURNAL`, so line counts double-count while `session_uid` keys do not | key every verification on `session_uid` (Phase 2.1) |
+| `detail` silently loses its thinking profile at cutover | `computeThinkingProfile` needs three event types, two of which are unmirrored | decision 20: keep reading JSONL for that section until 2.A.4 lands |
 | `act_id` instability is upstream | 18 descending `act_id` steps vs 46 terminal `task_*` events on the stable set | Phase 0.2/0.3 make `turn_index` explicit instead of inferred; `act_id` semantics are left alone |
 
 ## 6. Non-goals
@@ -701,8 +841,11 @@ benefit is that no number in the database is a partially-reconstructed guess.
 | 13 | **Phase 0 lands before any SQLite code** | otherwise the DB fills with NULL keys and forces a second migration |
 | 14 | `tool_completed` is emitted at the two execution choke points, **not** from `post-tool-use` | the hook covers 9/22 bindings and carries no duration (§2.3) |
 | 15 | **No backfill still holds, and Phase 1 verify must NOT compare against existing journals** | measured on the reference machine, the *existing* journals contain **0** `turn_started`, **0** `tool_completed`, **0** `project_hash` and only 12 usage rows — all written before Phase 0. Comparing SQL counts against them would fail for the wrong reason. Verification is a scripted run against a fresh `MINI_HOME`, which is what the Phase 1 acceptance above does. |
-| 16 | `file_snapshot` table is **deferred to Phase 2** | the journal has no snapshot *event*; `FileSnapshot` only exists nested inside `StateDelta.file_snapshots`, so the table has no row source in Phase 1. Schema keeps the shape out until a writer exists rather than shipping a permanently empty table. |
+| 16 | ~~`file_snapshot` table is **deferred to Phase 2**~~ — **closed in Phase 2.0** | The original rationale held: the journal has no snapshot *event*, `FileSnapshot` exists only nested inside `StateDelta.file_snapshots`, so the table had no row source in Phase 1. Phase 2.0 supplied the writer and shipped the table as schema v2 (separate migration step, because Phase-1 databases already report `user_version = 1`). |
 | 17 | `tool_completed` rows carry `attempt = 1` | the event is emitted mid-act and therefore carries no `StateDelta`, hence no `attempt`. Retries are keyed distinctly on the **act** rows; a per-attempt tool key would require threading the attempt into the tool funnel, which is out of Phase 1 scope. |
+| 18 | **Schema v3 adds `act.started_ms`; JSONL stops being the only source of act-start time** | measured pre-Phase-2: `act_started` is the most frequent event (2,003 of 8,049) and has no mirror, so per-act wall-clock latency and the whole thinking profile are unreachable from SQL. |
+| 19 | **Phase 2 fixes the writer before porting the reader** | D1 alone would make `/stats` report a 0 % error rate over 12 real failures; a read path on that store is worse than no read path. |
+| 20 | **`detail`'s thinking profile keeps reading JSONL until it has a SQL source** | `computeThinkingProfile` needs `act_started` + `llm_generation_ended` + `act_completed`; accepting a silently truncated `detail` would be a regression disguised as a port. |
 
 ## 8. Open questions
 

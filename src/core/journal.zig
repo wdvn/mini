@@ -109,6 +109,12 @@ pub const DeltaUsage = struct {
     /// which on real traffic can be a ~99 % discount on the input side.
     cached_tokens: u64 = 0,
     reasoning_tokens: u64 = 0,
+    /// The `total_tokens` the wire actually sent (RFC 002 decision 9). Kept
+    /// separate from `input + output` because providers disagree: a Responses
+    /// API total includes reasoning/cached splits that its own prompt+completion
+    /// fields do not sum to. The metrics writer stores this verbatim and only
+    /// synthesises `input + output` when the wire sent 0.
+    total_tokens: u64 = 0,
 };
 
 pub const StateDelta = struct {
@@ -132,6 +138,13 @@ pub const StateDelta = struct {
     gen_ms: u64 = 0,
     /// Wall-clock duration of tool execution for this act (0 = unknown).
     exec_ms: u64 = 0,
+    /// Wall-clock timestamp of `act_started` for this act (0 = unknown).
+    ///
+    /// Travels on the delta rather than as its own event mirror: `act_started`
+    /// carries no `attempt`, so mirroring it would create a phantom attempt-1
+    /// row for every retry. The delta is the only place that knows both the
+    /// start time and the attempt it belongs to.
+    started_ms: i64 = 0,
 };
 
 /// Per-tool-invocation telemetry carried by `tool_completed` events.
@@ -758,7 +771,9 @@ test "recordActComplete records usage and context_tokens in delta" {
     const content = try readWholeFile(alloc, io, path);
     defer alloc.free(content);
 
-    try std.testing.expect(std.mem.indexOf(u8, content, "\"usage\":{\"input_tokens\":1234,\"output_tokens\":567,\"cached_tokens\":1000,\"reasoning_tokens\":89}") != null);
+    // `total_tokens` is part of the wire contract now (decision 9), so the
+    // serialised usage object carries it even when the caller omits it.
+    try std.testing.expect(std.mem.indexOf(u8, content, "\"usage\":{\"input_tokens\":1234,\"output_tokens\":567,\"cached_tokens\":1000,\"reasoning_tokens\":89,\"total_tokens\":0}") != null);
     try std.testing.expect(std.mem.indexOf(u8, content, "\"context_tokens\":2048") != null);
 }
 

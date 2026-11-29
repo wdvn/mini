@@ -28,10 +28,12 @@ pub const Writer = struct {
     st_turn: ?db_mod.Stmt = null,
     st_turn_end: ?db_mod.Stmt = null,
     st_act: ?db_mod.Stmt = null,
+    st_act_ended: ?db_mod.Stmt = null,
     st_usage: ?db_mod.Stmt = null,
     st_tool: ?db_mod.Stmt = null,
     st_err: ?db_mod.Stmt = null,
     st_snapshot: ?db_mod.Stmt = null,
+    st_plan: ?db_mod.Stmt = null,
 
     /// Opens (and migrates) the metrics database.
     /// Returns null when the path cannot be opened — a missing metrics store is
@@ -43,9 +45,10 @@ pub const Writer = struct {
 
     pub fn deinit(self: *Writer) void {
         inline for (.{
-            &self.st_session, &self.st_turn, &self.st_turn_end,
-            &self.st_act,     &self.st_usage, &self.st_tool,
-            &self.st_err,     &self.st_snapshot,
+            &self.st_session, &self.st_turn,    &self.st_turn_end,
+            &self.st_act,     &self.st_act_ended, &self.st_usage,
+            &self.st_tool,    &self.st_err,     &self.st_snapshot,
+            &self.st_plan,
         }) |slot| {
             if (slot.*) |s| self.db.finalize(s);
             slot.* = null;
@@ -116,6 +119,35 @@ pub const Writer = struct {
         s.stepDone() catch {};
     }
 
+    /// Records an act that ended **without** a `StateDelta`.
+    ///
+    /// `act_failed` / `act_cancelled` arrive through `ActJournal.recordError`,
+    /// which emits no delta, so `actCompleted` cannot serve them — before this
+    /// method existed, every failed act was dropped from both `act` and `err`
+    /// and an error-rate query returned 0 % over 12 real failures (RFC 002 D1).
+    ///
+    /// The row is deliberately sparse: the delta is where `stop_reason`,
+    /// `attempt`, timings and `usage` live, so those stay NULL rather than being
+    /// invented. The act identity, its timestamp and `is_error` are all the
+    /// event itself can support.
+    pub fn actEndedWithoutDelta(self: *Writer, rec: ActEndRecord) void {
+        // PSEUDOCODE:
+        //   1. Insert-or-ignore so a later `act_completed` for the same key
+        //      (a retry that succeeded) still owns the row and its richer data.
+        //   2. Bind only what the event carries; leave delta-derived columns NULL.
+        const s = self.stmt(&self.st_act_ended,
+            "INSERT OR IGNORE INTO act (session_uid, turn_index, act_id, attempt, ts_ms, is_error, started_ms) " ++
+            "VALUES (?,?,?,?,?,?,?);") orelse return;
+        s.bindText(1, rec.session_uid) catch return;
+        s.bindInt(2, @intCast(rec.turn_index)) catch return;
+        s.bindInt(3, @intCast(rec.act_id)) catch return;
+        s.bindInt(4, @intCast(rec.attempt)) catch return;
+        s.bindInt(5, rec.ts_ms) catch return;
+        s.bindInt(6, if (rec.is_error) 1 else 0) catch return;
+        s.bindIntOpt(7, if (rec.started_ms > 0) rec.started_ms else null) catch return;
+        s.stepDone() catch {};
+    }
+
     /// Records one completed act: `act` + `usage` in a single transaction.
     ///
     /// PSEUDOCODE:
@@ -135,7 +167,7 @@ pub const Writer = struct {
             const s = self.stmt(&self.st_act,
                 "INSERT OR REPLACE INTO act (session_uid, turn_index, act_id, attempt, ts_ms, " ++
                 "stop_reason, generation_stop, response_validity, agent_decision, recovery_class, " ++
-                "gen_ms, exec_ms, ctx_tokens, is_error) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?);") orelse return;
+                "gen_ms, exec_ms, ctx_tokens, is_error, started_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?);") orelse return;
             s.bindText(1, rec.session_uid) catch return;
             s.bindInt(2, @intCast(rec.turn_index)) catch return;
             s.bindInt(3, @intCast(rec.act_id)) catch return;
@@ -150,6 +182,9 @@ pub const Writer = struct {
             s.bindIntOpt(12, if (rec.delta.exec_ms > 0) @as(i64, @intCast(rec.delta.exec_ms)) else null) catch return;
             s.bindIntOpt(13, if (rec.delta.context_tokens) |t| @as(i64, @intCast(t)) else null) catch return;
             s.bindInt(14, if (rec.is_error) 1 else 0) catch return;
+            // Null when unknown, so a missing start time is distinguishable from
+            // "started at epoch" rather than silently reading as 1970.
+            s.bindIntOpt(15, if (rec.delta.started_ms > 0) rec.delta.started_ms else null) catch return;
             s.stepDone() catch return;
         }
 
@@ -168,11 +203,13 @@ pub const Writer = struct {
             s.bindInt(8, @intCast(u.reasoning_tokens)) catch return;
             // Decision 9: store the wire total verbatim, synthesising only when
             // the provider sends 0. Recomputing unconditionally would erase
-            // real provider divergence (e.g. cached tokens double-counted).
-            const total: u64 = if (u.input_tokens + u.output_tokens > 0)
-                u.input_tokens + u.output_tokens
+            // real provider divergence (e.g. cached tokens double-counted, or a
+            // Responses total that includes reasoning the prompt+completion
+            // fields do not sum to).
+            const total: u64 = if (u.total_tokens > 0)
+                u.total_tokens
             else
-                0;
+                u.input_tokens + u.output_tokens;
             s.bindInt(9, @intCast(total)) catch return;
             s.stepDone() catch return;
         }
@@ -198,6 +235,26 @@ pub const Writer = struct {
 
         self.db.commit() catch return;
         ok = true;
+    }
+
+    /// Records a plan-methodology event (RFC 002 2.A.6).
+    ///
+    /// Three event types share this table and are distinguished by
+    /// `event_type`; without it the counts `session_diagnostics` renders
+    /// (phase_changed / step_verified / review_outcome) collapsed into one
+    /// anonymous tally. `reason` carries the event description, which is where
+    /// the human-readable transition text lives.
+    pub fn planEvent(self: *Writer, rec: PlanEventRecord) void {
+        const s = self.stmt(&self.st_plan,
+            "INSERT INTO plan_event (session_uid, ts_ms, phase, steps, reason, event_type) " ++
+            "VALUES (?,?,?,?,?,?);") orelse return;
+        s.bindText(1, rec.session_uid) catch return;
+        s.bindInt(2, rec.ts_ms) catch return;
+        s.bindTextOpt(3, rec.phase) catch return;
+        s.bindIntOpt(4, if (rec.steps) |n| @as(i64, @intCast(n)) else null) catch return;
+        s.bindTextOpt(5, rec.reason) catch return;
+        s.bindText(6, rec.event_type) catch return;
+        s.stepDone() catch {};
     }
 
     /// Records one tool invocation.
@@ -257,6 +314,19 @@ pub const TurnRecord = struct {
     started_ms: i64,
 };
 
+/// An act that ended without a `StateDelta` (see `actEndedWithoutDelta`).
+pub const ActEndRecord = struct {
+    session_uid: []const u8,
+    turn_index: usize,
+    act_id: usize,
+    /// 1 unless a retry is known; the event carries no `StateDelta.attempt`.
+    attempt: usize = 1,
+    ts_ms: i64,
+    is_error: bool,
+    /// `act_started` timestamp, when the sink still remembers it (0 = unknown).
+    started_ms: i64 = 0,
+};
+
 pub const ActRecord = struct {
     session_uid: []const u8,
     turn_index: usize,
@@ -276,6 +346,19 @@ pub const ToolRecord = struct {
     ok: bool,
     dur_ms: u64,
     ts_ms: i64,
+};
+
+pub const PlanEventRecord = struct {
+    session_uid: []const u8,
+    ts_ms: i64,
+    /// Target lifecycle phase, when the event names one.
+    phase: ?[]const u8,
+    /// Step count of the plan at the time of the event, when known.
+    steps: ?usize,
+    /// Event description (`plan_phase_changed` carries "approved -> executing").
+    reason: ?[]const u8,
+    /// `plan_phase_changed` | `plan_step_verified` | `plan_review_outcome`.
+    event_type: []const u8,
 };
 
 pub const ErrRecord = struct {

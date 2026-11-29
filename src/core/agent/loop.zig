@@ -290,6 +290,9 @@ pub const AgentLoop = struct {
     /// LLM generation wall-clock for the current act (ms). Reported in the
     /// act_completed delta so latency needs no event-pairing on read.
     last_act_gen_ms: u64 = 0,
+    /// Timestamp of the current act's `act_started`, so the delta can carry it
+    /// (RFC 002 2.A.4). 0 when unknown.
+    last_act_started_ms: i64 = 0,
     /// Tool execution wall-clock for the current act (ms).
     last_act_exec_ms: u64 = 0,
     /// 0-based ordinal of the turn currently executing (journal attribution).

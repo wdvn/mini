@@ -1260,6 +1260,9 @@ pub fn executeStep(
         .output_tokens = response.usage.completion_tokens,
         .cached_tokens = response.usage.cached_tokens,
         .reasoning_tokens = response.usage.reasoning_tokens,
+        // Verbatim wire total (decision 9); 0 means "provider sent none" and
+        // lets the metrics writer synthesise input+output instead.
+        .total_tokens = response.usage.total_tokens,
     } else null;
     self.last_act_context_tokens = @as(usize, self.token_estimator.estimateMessages(temp_input_msgs.items));
     if (self.journal) |*j| j.recordEvent(self.io, act_id, .llm_generation_ended, "LLM generation ended") catch {};

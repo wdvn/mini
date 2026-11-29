@@ -94,6 +94,7 @@ fn resetTurnMetrics(self: *AgentLoop, user_text: []const u8) void {
     self.consecutive_readonly_count = 0;
     self.action_loop_tripped = false;
     self.last_act_gen_ms = 0;
+    self.last_act_started_ms = 0;
     self.last_act_exec_ms = 0;
     self.tool_seq_this_act = 0;
     self.plan.resetTurn();
@@ -288,6 +289,7 @@ fn flushSnapshotsAndJournal(self: *AgentLoop, act_id: usize) void {
                 .context_tokens = self.last_act_context_tokens,
                 .gen_ms = self.last_act_gen_ms,
                 .exec_ms = self.last_act_exec_ms,
+                .started_ms = self.last_act_started_ms,
             });
             recorded_delta = true;
         }
@@ -308,6 +310,7 @@ fn flushSnapshotsAndJournal(self: *AgentLoop, act_id: usize) void {
                 .context_tokens = self.last_act_context_tokens,
                 .gen_ms = self.last_act_gen_ms,
                 .exec_ms = self.last_act_exec_ms,
+                .started_ms = self.last_act_started_ms,
             }) catch {};
         }
     }
@@ -797,6 +800,7 @@ fn executeSingleActAttempt(
     rate_limit_retries: *usize,
 ) !proto.ActTransition {
     self.current_act_attempt = nextActAttempt(self.current_act_attempt);
+    self.last_act_started_ms = utils.milliTimestamp();
     if (self.journal) |*j| j.recordEvent(self.io, act_id, .act_started, "Act started") catch {};
 
     const transition = self.executeStep(act_id, tool_defs, text_cb, think_cb) catch |e| {
@@ -964,6 +968,10 @@ pub fn executeTurnWorker(
     while (true) : (act_id += 1) {
         self.last_turn_acts = act_id;
         self.tool_seq_this_act = 0;
+        // Per-act, not per-turn: a retry of the same act re-runs its tools and
+        // overwrites this, but a *fresh* act that calls no tool must report no
+        // execution time rather than inheriting the previous act's (RFC 002 D2).
+        self.last_act_exec_ms = 0;
         if (deferred_mode) {
             current_tool_defs = resolveTurnToolDefinitionsInner(self, turn_alloc, user_text, true);
         }

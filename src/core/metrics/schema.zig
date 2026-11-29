@@ -34,11 +34,31 @@ const ddl_v2 =
     \\CREATE INDEX IF NOT EXISTS ix_snap_path_ts ON file_snapshot(path, ts_ms);
 ;
 
-/// Current schema version. Bump together with a new step in `migrate`.
-pub const current_version: i64 = 2;
+/// Schema v3 (Phase 2.A): `act.started_ms` and `plan_event.event_type`.
+///
+/// `act` stored only `ts_ms` (completion), so per-act wall-clock latency — and
+/// therefore the whole thinking profile rendered by `session_diagnostics.detail`
+/// — was unreachable from SQL even though `act_started` is the single most
+/// frequent journal event (2,003 of 8,049 on the reference set). Nullable
+/// because Phase 1/2 rows predate the column and because a crashed act may
+/// never have emitted `act_started`.
+///
+/// `plan_event` had no discriminator, so `plan_phase_changed`,
+/// `plan_step_verified` and `plan_review_outcome` were indistinguishable once
+/// stored — yet `session_diagnostics` counts all three separately. Both
+/// columns ship in one step because neither has been released.
+///
+/// Spelled as plain strings rather than a multiline literal because ALTER TABLE
+/// has no `IF NOT EXISTS`, so each step is applied conditionally (`hasColumn`)
+/// instead of being one batch.
+pub const ddl_v3_act_started = "ALTER TABLE act ADD COLUMN started_ms INTEGER;";
+pub const ddl_v3_plan_event_type = "ALTER TABLE plan_event ADD COLUMN event_type TEXT;";
 
 /// The v1 DDL, exposed only so tests can construct a pre-v2 database.
 pub const ddl_v1_test = ddl_v1;
+
+/// Current schema version. Bump together with a new step in `migrate`.
+pub const current_version: i64 = 3;
 
 pub const ddl_v1 =
     \\CREATE TABLE IF NOT EXISTS session (
@@ -158,6 +178,25 @@ pub fn migrate(db: *db_mod.Db) !void {
         try db.exec("PRAGMA user_version = 2;");
         try db.commit();
     }
+    if (version < 3) {
+        // ALTER TABLE is not `IF NOT EXISTS`-guarded, and re-running after a
+        // crash between the DDL and the version bump would fail on the
+        // duplicate column. A fresh v3 file reaches here too, so the step is
+        // skipped only when the column already exists.
+        try db.begin();
+        errdefer db.rollbackQuiet();
+        if (!try hasColumn(db, "act", "started_ms")) try db.exec(ddl_v3_act_started);
+        if (!try hasColumn(db, "plan_event", "event_type")) try db.exec(ddl_v3_plan_event_type);
+        try db.exec("PRAGMA user_version = 3;");
+        try db.commit();
+    }
+}
+
+/// True when `table` already has `column`. Used to make the v3 step re-runnable.
+fn hasColumn(db: *db_mod.Db, table: []const u8, column: []const u8) !bool {
+    var buf: [256]u8 = undefined;
+    const sql = try std.fmt.bufPrintZ(&buf, "SELECT count(*) FROM pragma_table_info('{s}') WHERE name = '{s}';", .{ table, column });
+    return (try db.queryInt(std.heap.page_allocator, sql)) > 0;
 }
 
 /// Opens the database at `path` and migrates it to `current_version`.

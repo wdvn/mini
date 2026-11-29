@@ -57,6 +57,16 @@ pub const ActEventType = enum {
     post_compact_reinject,
     /// Act generation latency exceeded slow turn threshold.
     act_generation_slow,
+    /// A conversational turn opened: carries the user prompt and its turn index.
+    /// Turns were previously inferred by counting `task_*` events, which does
+    /// not reconcile with `act_id` restarts (see RFC 002 T2).
+    turn_started,
+    /// A conversational turn closed (paired with `turn_started`).
+    turn_ended,
+    /// A tool invocation finished: carries name, ok/dur_ms under `tool`.
+    /// This is the only per-tool source; before it existed the journal could
+    /// not answer "which tool is slowest" at all (RFC 002 G7).
+    tool_completed,
 };
 
 pub const FileSnapshot = struct {
@@ -90,6 +100,10 @@ pub const ErrorDetail = struct {
 pub const DeltaUsage = struct {
     input_tokens: u64 = 0,
     output_tokens: u64 = 0,
+    /// Prompt tokens billed as cache hits (provider-specific; 0 when the wire
+    /// sends none). Without this a cost figure ignores prompt caching entirely,
+    /// which on real traffic can be a ~99 % discount on the input side.
+    cached_tokens: u64 = 0,
     reasoning_tokens: u64 = 0,
 };
 
@@ -108,6 +122,23 @@ pub const StateDelta = struct {
     usage: ?DeltaUsage = null,
     /// Active prompt context size in tokens.
     context_tokens: ?usize = null,
+    /// Wall-clock duration of LLM generation for this act (0 = unknown).
+    /// Recorded explicitly so readers never have to re-derive it by pairing
+    /// act_started -> llm_generation_ended events.
+    gen_ms: u64 = 0,
+    /// Wall-clock duration of tool execution for this act (0 = unknown).
+    exec_ms: u64 = 0,
+};
+
+/// Per-tool-invocation telemetry carried by `tool_completed` events.
+pub const ToolCallRecord = struct {
+    /// 0-based ordinal of this call within its act.
+    seq: usize,
+    name: []const u8,
+    /// False when the tool reported an error result.
+    ok: bool,
+    /// Wall-clock duration measured around the tool dispatch.
+    dur_ms: u64,
 };
 
 pub const ActEvent = struct {
@@ -116,6 +147,25 @@ pub const ActEvent = struct {
     timestamp: i64,
     description: []const u8,
     delta: ?StateDelta = null,
+    /// Session identity, "<pid>@<started_ms>". A PID alone is not a key: PIDs
+    /// are recycled, and MINI_PARENT_JOURNAL mirrors subagent lines into the
+    /// parent file, so two distinct sessions can share one journal file.
+    /// Filled automatically by `appendEvent`; callers leave it null.
+    session_uid: ?[]const u8 = null,
+    /// Process id that produced this event (same convention as the file name).
+    pid: ?u32 = null,
+    /// Fnv1a_64 hash of the working directory, matching `<MINI_HOME>/tasks/<project_hash>/`.
+    project_hash: ?u64 = null,
+    /// 0-based turn ordinal within the session. Present on turn_started /
+    /// turn_ended; act events leave it null and are attributed by position.
+    turn_index: ?usize = null,
+    /// Byte length of the user prompt (turn_started only), so size queries
+    /// never have to read the TEXT payload.
+    prompt_bytes: ?usize = null,
+    /// Number of acts executed in the turn (turn_ended only).
+    act_count: ?usize = null,
+    /// Tool invocation details (tool_completed only).
+    tool: ?ToolCallRecord = null,
     /// Backend error details when event_type is an LLM/provider error.
     /// Null for other events to keep JSONL compact.
     error_detail: ?ErrorDetail = null,
@@ -128,6 +178,14 @@ pub const ActJournal = struct {
     /// MINI_PARENT_JOURNAL env at init. Null if not set / empty / identical to file_path.
     /// Events are mirrored 1-level (direct write, non-recursive appendEvent).
     parent_path: ?[]u8 = null,
+    /// "<pid>@<started_ms>" stamped into every event (see ActEvent.session_uid).
+    session_uid: []u8,
+    /// Fnv1a_64 hash of cwd at journal creation, stamped into every event.
+    project_hash: u64,
+    /// Ordinal of the turn currently open, or null when no turn is open.
+    /// Stamped onto every event so act rows can be attributed to a turn
+    /// without re-deriving turn boundaries from event order.
+    current_turn_index: ?usize = null,
 
     pub fn init(alloc: Allocator, io: std.Io, file_path: []const u8) !ActJournal {
         const path_dup = try alloc.dupe(u8, file_path);
@@ -165,11 +223,28 @@ pub const ActJournal = struct {
             }
         }
 
+        const uid = try std.fmt.allocPrint(alloc, "{d}@{d}", .{ std.c.getpid(), utils.milliTimestamp() });
+        errdefer alloc.free(uid);
+
         return .{
             .alloc = alloc,
             .file_path = path_dup,
             .parent_path = parent_path,
+            .session_uid = uid,
+            .project_hash = currentProjectHash(io),
         };
+    }
+
+    /// Fnv1a_64 hash of the process working directory. Matches the scheme used
+    /// for `<MINI_HOME>/tasks/<project_hash>/` so journal rows and task rows can
+    /// be joined by project.
+    fn currentProjectHash(io: std.Io) u64 {
+        _ = io;
+        // Same call shape as task/manager.zig so both stores hash an identical
+        // string and their project_hash values are actually comparable.
+        var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const cur_cwd = if (std.c.getcwd(&cwd_buf, cwd_buf.len)) |ptr| std.mem.sliceTo(ptr, 0) else ".";
+        return std.hash.Fnv1a_64.hash(cur_cwd);
     }
 
     /// Maximum journal files to retain (default 30, overridden by MINI_JOURNAL_KEEP).
@@ -242,6 +317,7 @@ pub const ActJournal = struct {
     }
 
     pub fn deinit(self: *ActJournal) void {
+        self.alloc.free(self.session_uid);
         self.alloc.free(self.file_path);
         if (self.parent_path) |pp| self.alloc.free(pp);
     }
@@ -254,6 +330,44 @@ pub const ActJournal = struct {
             .timestamp = utils.milliTimestamp(),
             .description = desc,
         });
+    }
+
+    /// Record the start of a conversational turn.
+    /// `turn_index` is 0-based and monotonic per session.
+    pub fn recordTurnStarted(self: *ActJournal, io: std.Io, turn_index: usize, user_prompt: []const u8) void {
+        self.current_turn_index = turn_index;
+        self.appendEvent(io, .{
+            .act_id = 0,
+            .event_type = .turn_started,
+            .timestamp = utils.milliTimestamp(),
+            .description = user_prompt,
+            .turn_index = turn_index,
+            .prompt_bytes = user_prompt.len,
+        }) catch {};
+    }
+
+    /// Record the end of a conversational turn.
+    pub fn recordTurnEnded(self: *ActJournal, io: std.Io, turn_index: usize, act_count: usize) void {
+        self.appendEvent(io, .{
+            .act_id = act_count,
+            .event_type = .turn_ended,
+            .timestamp = utils.milliTimestamp(),
+            .description = "Turn ended",
+            .turn_index = turn_index,
+            .act_count = act_count,
+        }) catch {};
+        self.current_turn_index = null;
+    }
+
+    /// Record a finished tool invocation.
+    pub fn recordToolCompleted(self: *ActJournal, io: std.Io, act_id: usize, rec: ToolCallRecord) void {
+        self.appendEvent(io, .{
+            .act_id = act_id,
+            .event_type = .tool_completed,
+            .timestamp = utils.milliTimestamp(),
+            .description = rec.name,
+            .tool = rec,
+        }) catch {};
     }
 
     /// Record Act completion accompanied by StateDelta.
@@ -337,7 +451,19 @@ pub const ActJournal = struct {
         _ = alloc;
     }
 
-    fn appendEvent(self: *ActJournal, io: std.Io, event: ActEvent) !void {
+    fn appendEvent(self: *ActJournal, io: std.Io, event_in: ActEvent) !void {
+        // Stamp session identity here, not at every call site: there are 30+
+        // recordEvent/recordActComplete/recordError callers and none of them
+        // owns this data. Doing it in the single funnel also covers the parent
+        // mirror below, so a subagent's line stays attributable in the parent
+        // journal.
+        var event = event_in;
+        event.session_uid = self.session_uid;
+        event.pid = @intCast(std.c.getpid());
+        event.project_hash = self.project_hash;
+        // Attribute every event to the open turn unless it sets its own.
+        if (event.turn_index == null) event.turn_index = self.current_turn_index;
+
         var out_buf = std.ArrayList(u8).empty;
         defer out_buf.deinit(self.alloc);
         var aw = std.Io.Writer.Allocating.fromArrayList(self.alloc, &out_buf);
@@ -560,6 +686,7 @@ test "recordActComplete records usage and context_tokens in delta" {
         .usage = .{
             .input_tokens = 1234,
             .output_tokens = 567,
+            .cached_tokens = 1000,
             .reasoning_tokens = 89,
         },
         .context_tokens = 2048,
@@ -568,7 +695,7 @@ test "recordActComplete records usage and context_tokens in delta" {
     const content = try readWholeFile(alloc, io, path);
     defer alloc.free(content);
 
-    try std.testing.expect(std.mem.indexOf(u8, content, "\"usage\":{\"input_tokens\":1234,\"output_tokens\":567,\"reasoning_tokens\":89}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, content, "\"usage\":{\"input_tokens\":1234,\"output_tokens\":567,\"cached_tokens\":1000,\"reasoning_tokens\":89}") != null);
     try std.testing.expect(std.mem.indexOf(u8, content, "\"context_tokens\":2048") != null);
 }
 
@@ -584,3 +711,88 @@ fn readWholeFile(alloc: Allocator, io: std.Io, path: []const u8) ![]u8 {
     return buf[0..n];
 }
 
+
+test "every event carries session_uid, pid and project_hash" {
+    // RFC 002 T4: a PID alone is not a session key (PIDs are recycled), and the
+    // parent-journal mirror copies lines between files without attribution.
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const path = "/tmp/journal_session_stamp_test.jsonl";
+    std.Io.Dir.deleteFileAbsolute(io, path) catch {};
+    defer std.Io.Dir.deleteFileAbsolute(io, path) catch {};
+
+    var j = try ActJournal.init(alloc, io, path);
+    defer j.deinit();
+
+    try j.recordEvent(io, 1, .act_started, "Act started");
+
+    const content = try readWholeFile(alloc, io, path);
+    defer alloc.free(content);
+
+    // session_uid is "<pid>@<ms>" and must match the actual process id.
+    var buf: [64]u8 = undefined;
+    const expected_prefix = try std.fmt.bufPrint(&buf, "\"session_uid\":\"{d}@", .{std.c.getpid()});
+    try std.testing.expect(std.mem.indexOf(u8, content, expected_prefix) != null);
+    try std.testing.expect(std.mem.indexOf(u8, content, "\"pid\":") != null);
+    try std.testing.expect(std.mem.indexOf(u8, content, "\"project_hash\":") != null);
+    // Identity must precede error_detail so existing tail-anchored readers keep working.
+    const uid_at = std.mem.indexOf(u8, content, "\"session_uid\"").?;
+    const err_at = std.mem.indexOf(u8, content, "\"error_detail\"").?;
+    try std.testing.expect(uid_at < err_at);
+}
+
+test "recordTurnStarted stores prompt, turn_index and prompt_bytes" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const path = "/tmp/journal_turn_events_test.jsonl";
+    std.Io.Dir.deleteFileAbsolute(io, path) catch {};
+    defer std.Io.Dir.deleteFileAbsolute(io, path) catch {};
+
+    var j = try ActJournal.init(alloc, io, path);
+    defer j.deinit();
+
+    const prompt = "refactor the journal writer";
+    j.recordTurnStarted(io, 0, prompt);
+    j.recordTurnEnded(io, 0, 7);
+
+    const content = try readWholeFile(alloc, io, path);
+    defer alloc.free(content);
+
+    // The prompt itself must be recoverable — it had no journal source before.
+    try std.testing.expect(std.mem.indexOf(u8, content, "\"event_type\":\"turn_started\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, content, prompt) != null);
+    try std.testing.expect(std.mem.indexOf(u8, content, "\"turn_index\":0") != null);
+
+    var pb_buf: [48]u8 = undefined;
+    const pb_expected = try std.fmt.bufPrint(&pb_buf, "\"prompt_bytes\":{d}", .{prompt.len});
+    try std.testing.expect(std.mem.indexOf(u8, content, pb_expected) != null);
+
+    try std.testing.expect(std.mem.indexOf(u8, content, "\"event_type\":\"turn_ended\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, content, "\"act_count\":7") != null);
+}
+
+test "recordToolCompleted stores name, ok, dur_ms and seq" {
+    // RFC 002 G7: before this event the journal had no per-tool row source at
+    // all, so "which tool is slowest" was unanswerable.
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const path = "/tmp/journal_tool_completed_test.jsonl";
+    std.Io.Dir.deleteFileAbsolute(io, path) catch {};
+    defer std.Io.Dir.deleteFileAbsolute(io, path) catch {};
+
+    var j = try ActJournal.init(alloc, io, path);
+    defer j.deinit();
+
+    j.recordToolCompleted(io, 3, .{ .seq = 0, .name = "bash", .ok = true, .dur_ms = 250 });
+    j.recordToolCompleted(io, 3, .{ .seq = 1, .name = "file_edit", .ok = false, .dur_ms = 7 });
+
+    const content = try readWholeFile(alloc, io, path);
+    defer alloc.free(content);
+
+    try std.testing.expect(std.mem.indexOf(u8, content, "\"event_type\":\"tool_completed\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, content, "\"name\":\"bash\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, content, "\"ok\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, content, "\"ok\":false") != null);
+    try std.testing.expect(std.mem.indexOf(u8, content, "\"dur_ms\":250") != null);
+    try std.testing.expect(std.mem.indexOf(u8, content, "\"seq\":1") != null);
+}

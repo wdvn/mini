@@ -284,6 +284,15 @@ pub const AgentLoop = struct {
     last_failure_reason: ?proto.FailureReason = null,
     last_act_usage: ?journal_mod.DeltaUsage = null,
     last_act_context_tokens: ?usize = null,
+    /// LLM generation wall-clock for the current act (ms). Reported in the
+    /// act_completed delta so latency needs no event-pairing on read.
+    last_act_gen_ms: u64 = 0,
+    /// Tool execution wall-clock for the current act (ms).
+    last_act_exec_ms: u64 = 0,
+    /// 0-based ordinal of the turn currently executing (journal attribution).
+    turn_index: usize = 0,
+    /// Tool invocations already recorded in the current act (tool_completed seq).
+    tool_seq_this_act: usize = 0,
 
     current_user_request: ?[]const u8 = null,
 

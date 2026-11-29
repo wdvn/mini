@@ -274,6 +274,35 @@ const server = http.createServer((req, res) => {
         return;
       }
     }
+    // Responses API (POST /v1/responses): emit the terminal `response.completed`
+    // event carrying a usage object. Without this branch the mock could never
+    // exercise RFC 002 G1 (usage parsed from the Responses protocol), so that
+    // regression had no E2E coverage at all.
+    if (url.pathname === '/v1/responses' || url.pathname === '/responses') {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+      const rb = chosen.sse(parsed);
+      const model = parsed.model || rb.model || 'mock-model';
+      const text = 'Hello from mock responses API!';
+      res.write(`event: response.output_text.delta\ndata: ${JSON.stringify({ type: 'response.output_text.delta', delta: text })}\n\n`);
+      res.write(`event: response.completed\ndata: ${JSON.stringify({
+        type: 'response.completed',
+        response: {
+          id: rb.id,
+          status: 'completed',
+          model,
+          usage: {
+            input_tokens: 112801,
+            output_tokens: 412,
+            total_tokens: 113213,
+            input_tokens_details: { cached_tokens: 112384 },
+            output_tokens_details: { reasoning_tokens: 128 },
+          },
+        },
+      })}\n\n`);
+      res.end();
+      return;
+    }
+
     const sendResponse = () => {
       res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
       if (parsed.stream === false) {

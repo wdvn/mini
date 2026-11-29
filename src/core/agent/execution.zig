@@ -439,6 +439,19 @@ pub fn executeSingleTool(
     const end_tool_ms = utils.milliTimestamp();
     const dur_ms = if (end_tool_ms >= start_tool_ms) @as(u64, @intCast(end_tool_ms - start_tool_ms)) else 0;
     renderToolInvocationFinish(self, tu, result, is_err, dur_ms);
+
+    // Single funnel for per-tool telemetry: both the native path and the
+    // CodeAct path reach here (a codeact act surfaces as one tool_use named
+    // "codeact", its inner mini.* calls are not individually visible).
+    self.tool_seq_this_act += 1;
+    if (self.journal) |*j| {
+        j.recordToolCompleted(self.io, act_id, .{
+            .seq = self.tool_seq_this_act - 1,
+            .name = tu.name,
+            .ok = !is_err,
+            .dur_ms = dur_ms,
+        });
+    }
     return dur_ms;
 }
 

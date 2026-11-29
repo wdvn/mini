@@ -33,6 +33,8 @@ pub const ActTelemetry = struct {
     attempt: usize = 1,
     usage: ?journal_mod.DeltaUsage = null,
     context_tokens: ?usize = null,
+    gen_ms: u64 = 0,
+    exec_ms: u64 = 0,
 };
 
 /// A single file snapshot tracked in the tracker.
@@ -158,6 +160,8 @@ pub const SnapshotTracker = struct {
             .attempt = telemetry.attempt,
             .usage = telemetry.usage,
             .context_tokens = telemetry.context_tokens,
+            .gen_ms = telemetry.gen_ms,
+            .exec_ms = telemetry.exec_ms,
         }) catch {};
     }
 };

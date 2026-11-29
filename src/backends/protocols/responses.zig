@@ -198,6 +198,31 @@ pub fn processLine(ctx: *StreamCtx, line: []const u8) !void {
         ctx.terminal_event_kind = .response_completion;
         ctx.response.stop_reason = .end_turn;
         ctx.response.generation_stop = .natural_end;
+        // The Responses API reports usage on the terminal event, nested either
+        // directly on the payload or under a "response" object. Unlike
+        // chat_completions there is no separate final chunk, so if this is not
+        // parsed here the whole token count for the act is lost.
+        const usage_scope = json.findObject(data, "response") orelse data;
+        if (json.findObject(usage_scope, "usage")) |u| {
+            const in_tok = json.findInt(u, "input_tokens", u64) orelse 0;
+            const out_tok = json.findInt(u, "output_tokens", u64) orelse 0;
+            const total_tok = json.findInt(u, "total_tokens", u64) orelse 0;
+            const cached_tok = if (json.findObject(u, "input_tokens_details")) |d|
+                (json.findInt(d, "cached_tokens", u64) orelse 0)
+            else
+                0;
+            const reasoning_tok = if (json.findObject(u, "output_tokens_details")) |d|
+                (json.findInt(d, "reasoning_tokens", u64) orelse 0)
+            else
+                0;
+            ctx.response.usage = .{
+                .prompt_tokens = in_tok,
+                .completion_tokens = out_tok,
+                .total_tokens = total_tok,
+                .cached_tokens = cached_tok,
+                .reasoning_tokens = reasoning_tok,
+            };
+        }
         try ctx.finalizeToolCalls();
         return;
     }

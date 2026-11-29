@@ -145,3 +145,48 @@ test "responses buildRequestBody nests image blocks inside a message item" {
     // No bare top-level input_image item may be emitted.
     try std.testing.expect(std.mem.indexOf(u8, body, "},{\"type\":\"input_image\"") == null);
 }
+
+test "responses processLine parses usage on response.completed (G1)" {
+    // Regression for RFC 002 G1: the terminal event carried a usage object that
+    // was silently ignored, so every act served by the Responses protocol lost
+    // its token telemetry (225/225 real dumps had usage = 0).
+    const alloc = std.testing.allocator;
+    var ctx = protocols.StreamCtx.init(alloc);
+    defer ctx.deinit();
+
+    try protocols.responses.processLine(&ctx, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}");
+    try protocols.responses.processLine(&ctx, "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":112801,\"output_tokens\":412,\"total_tokens\":113213,\"input_tokens_details\":{\"cached_tokens\":112384},\"output_tokens_details\":{\"reasoning_tokens\":128}}}}");
+
+    try std.testing.expectEqual(true, ctx.terminal_event_received);
+    try std.testing.expectEqual(@as(u64, 112801), ctx.response.usage.prompt_tokens);
+    try std.testing.expectEqual(@as(u64, 412), ctx.response.usage.completion_tokens);
+    try std.testing.expectEqual(@as(u64, 113213), ctx.response.usage.total_tokens);
+    try std.testing.expectEqual(@as(u64, 112384), ctx.response.usage.cached_tokens);
+    try std.testing.expectEqual(@as(u64, 128), ctx.response.usage.reasoning_tokens);
+}
+
+test "responses processLine parses usage when not nested under response" {
+    // Some OpenAI-compatible gateways put usage at the top level of the
+    // terminal event instead of inside a "response" wrapper.
+    const alloc = std.testing.allocator;
+    var ctx = protocols.StreamCtx.init(alloc);
+    defer ctx.deinit();
+
+    try protocols.responses.processLine(&ctx, "data: {\"type\":\"response.completed\",\"usage\":{\"input_tokens\":50,\"output_tokens\":7,\"total_tokens\":57}}");
+
+    try std.testing.expectEqual(@as(u64, 50), ctx.response.usage.prompt_tokens);
+    try std.testing.expectEqual(@as(u64, 7), ctx.response.usage.completion_tokens);
+    try std.testing.expectEqual(@as(u64, 0), ctx.response.usage.cached_tokens);
+}
+
+test "responses terminal event without usage leaves usage zeroed" {
+    const alloc = std.testing.allocator;
+    var ctx = protocols.StreamCtx.init(alloc);
+    defer ctx.deinit();
+
+    try protocols.responses.processLine(&ctx, "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}");
+
+    try std.testing.expectEqual(true, ctx.terminal_event_received);
+    try std.testing.expectEqual(@as(u64, 0), ctx.response.usage.prompt_tokens);
+    try std.testing.expectEqual(@as(u64, 0), ctx.response.usage.total_tokens);
+}

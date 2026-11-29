@@ -93,6 +93,9 @@ fn resetTurnMetrics(self: *AgentLoop, user_text: []const u8) void {
     self.consecutive_dup_tool_count = 0;
     self.consecutive_readonly_count = 0;
     self.action_loop_tripped = false;
+    self.last_act_gen_ms = 0;
+    self.last_act_exec_ms = 0;
+    self.tool_seq_this_act = 0;
     self.plan.resetTurn();
     self.current_user_request = user_text;
     self.plan.tryRestoreFromStore(user_text);
@@ -252,6 +255,8 @@ fn flushSnapshotsAndJournal(self: *AgentLoop, act_id: usize) void {
                 .attempt = self.current_act_attempt,
                 .usage = self.last_act_usage,
                 .context_tokens = self.last_act_context_tokens,
+                .gen_ms = self.last_act_gen_ms,
+                .exec_ms = self.last_act_exec_ms,
             });
             recorded_delta = true;
         }
@@ -270,6 +275,8 @@ fn flushSnapshotsAndJournal(self: *AgentLoop, act_id: usize) void {
                 .attempt = self.current_act_attempt,
                 .usage = self.last_act_usage,
                 .context_tokens = self.last_act_context_tokens,
+                .gen_ms = self.last_act_gen_ms,
+                .exec_ms = self.last_act_exec_ms,
             }) catch {};
         }
     }
@@ -913,10 +920,19 @@ pub fn executeTurnWorker(
     var rate_limit_retries: usize = 0;
     const max_retries = 3;
 
+    // Open the turn explicitly. Turns used to be inferred by counting task_*
+    // events, which does not reconcile with act_id restarts (RFC 002 T2), and
+    // the user prompt had no journal source at all (G8).
+    const turn_index = self.turn_index;
+    self.turn_index +%= 1;
+    if (self.journal) |*j| j.recordTurnStarted(self.io, turn_index, user_text);
+    defer if (self.journal) |*j| j.recordTurnEnded(self.io, turn_index, self.last_turn_acts);
+
     var final_transition: proto.ActTransition = undefined;
 
     while (true) : (act_id += 1) {
         self.last_turn_acts = act_id;
+        self.tool_seq_this_act = 0;
         if (deferred_mode) {
             current_tool_defs = resolveTurnToolDefinitionsInner(self, turn_alloc, user_text, true);
         }

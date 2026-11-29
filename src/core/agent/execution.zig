@@ -248,10 +248,16 @@ pub fn trackPlanToolExecution(self: *AgentLoop, act_id: usize, tu: proto.ToolUse
         return note;
     }
     if (plan.phase == .rejected) return null;
-    if (plan.phase == .approved) {
+    // Without the approval gate the parsed plan is immediately actionable, so
+    // `proposed` must advance here; otherwise the phase stays `proposed` for
+    // the whole turn and no `plan_phase_changed` is ever journaled (1.5).
+    if (plan.phase == .approved or (plan.phase == .proposed and !self.config.plan_approval_gate)) {
+        const from = @tagName(plan.phase);
         plan.phase = .executing;
         if (self.journal) |*j| {
-            j.recordEvent(self.io, act_id, .plan_phase_changed, "approved -> executing") catch {};
+            var desc_buf: [64]u8 = undefined;
+            const desc = std.fmt.bufPrint(&desc_buf, "{s} -> executing", .{from}) catch "proposed -> executing";
+            j.recordEvent(self.io, act_id, .plan_phase_changed, desc) catch {};
         }
     }
 
@@ -486,7 +492,15 @@ pub fn dispatchSingleToolUse(
     const warn_suffix: ?[]u8 = if (loop_check == .warn) getLoopWarningSuffix(self, tu.name) else null;
     defer if (warn_suffix) |w| self.alloc.free(w);
 
-    if (self.plan.plan_active and !AgentLoop.isPlanOnlyRequest(self.current_user_request) and !loop_monitor.isExploratoryToolCall(tu.name, tu.input_json)) {
+    // Legacy-plan cleanup: a plain detected plan commitment is dropped as soon
+    // as a non-exploratory tool runs (the commitment is honoured by acting).
+    // A *structured* plan must survive this — its lifecycle is owned by
+    // `trackPlanToolExecution`, which advances steps and persists at
+    // transitions. Clearing it here made `PlanStore.save()` unreachable (D4).
+    if (self.plan.plan_active and self.plan.current_plan == null and
+        !AgentLoop.isPlanOnlyRequest(self.current_user_request) and
+        !loop_monitor.isExploratoryToolCall(tu.name, tu.input_json))
+    {
         self.plan.clearPlan();
     }
 

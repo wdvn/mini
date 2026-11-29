@@ -151,6 +151,37 @@ const CASES = {
     }),
     finish: 'stop',
   },
+  // Case: emits a structured plan in the parser-accepted wire format (Phase 1),
+  // then a tool call so the plan reaches the executing phase.
+  structured_plan: {
+    match: (b) => {
+      if (!Array.isArray(b.messages)) return false;
+      if (b.messages.some(m => m.role === 'tool')) return false;
+      const lastUser = [...b.messages].reverse().find(m => m.role === 'user');
+      return !!lastUser && typeof lastUser.content === 'string' && lastUser.content.includes('STRUCTURED-PLAN-E2E');
+    },
+    sse: (reqBody) => ({
+      id: 'mock-plan', object: 'chat.completion.chunk', created: Date.now() / 1000 | 0,
+      model: reqBody.model || 'mock-model',
+      choices: [{ index: 0, delta: { role: 'assistant', content:
+        'Here is the plan.\n```json\n' +
+        JSON.stringify({
+          task: 'Verify structured plan round-trip',
+          phase: 'proposed',
+          steps: [
+            { id: 1, description: 'Echo a marker to prove the first step ran', dependencies: [], tool_hint: 'bash' },
+            { id: 2, description: 'Confirm the marker', dependencies: [1], tool_hint: 'bash' },
+          ],
+        }) +
+        '\n```\nExecuting step 1 now.',
+        // Same turn also performs the step's tool, so the plan advances and
+        // `PlanStore.save()` runs on the step transition (D4 path).
+        tool_calls: [{ index: 0, id: 'call_plan_1', type: 'function',
+          function: { name: 'bash', arguments: JSON.stringify({ command: 'echo plan-step-1-ok' }) } }],
+      }, finish_reason: null }],
+    }),
+    finish: 'stop',
+  },
   // Case: o3-mini capability effort echo (Issue #27)
   o3_mini: {
     match: (b) => b.model === 'o3-mini',
@@ -264,7 +295,12 @@ const server = http.createServer((req, res) => {
     if (!chosen) chosen = CASES.simple;
     // Debug logging
     console.error('[mock] ' + req.method + ' ' + req.url + ' case=' + (chosen && Object.keys(CASES).find(k => CASES[k] === chosen) || 'simple'));
-    if (process.env.MOCK_DEBUG) require('fs').writeFileSync('/tmp/mock_last_request.json', body);
+    if (process.env.MOCK_DEBUG) {
+      // Keep the agent's main request, not the async MemAct extraction call.
+      const isExtraction = Array.isArray(parsed.messages) && parsed.messages.some(
+        m => typeof m.content === 'string' && m.content.includes('MemAct memory extractor'));
+      if (!isExtraction) require('fs').writeFileSync(process.env.MOCK_DEBUG_PATH || '/tmp/mock_last_request.json', body);
+    }
 
     if (chosen === CASES.rfc023_act52) {
       rfc023Act52Attempts += 1;

@@ -53,7 +53,7 @@ test "plan_integration: full plan execution and monitoring lifecycle" {
     var cas = try CAS.init(alloc, io, cas_dir);
     defer cas.deinit();
 
-    var store = try PlanStore.init(alloc, io, &cas, plans_dir);
+    var store = try PlanStore.init(alloc, io, cas, plans_dir);
     defer store.deinit();
 
     const llm_response =

@@ -39,6 +39,7 @@ test {
     _ = @import("test_plan_monitor.zig");
     _ = @import("test_plan_store.zig");
     _ = @import("test_plan_integration.zig");
+    _ = @import("test_plan_prompt_format.zig");
     _ = @import("test_plan_rfc024_bench.zig");
     _ = @import("test_parse.zig");
     _ = @import("test_parse2.zig");

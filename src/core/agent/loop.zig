@@ -547,7 +547,7 @@ fn initWatchdog(alloc: Allocator, io: std.Io, coordinator: *act_queue.ActCoordin
         var path_buf: [256]u8 = undefined;
         const home_dir = utils.getEnvSlice("HOME") orelse ".";
         const cas_path = try std.fmt.bufPrint(&path_buf, "{s}/.mini/cas", .{home_dir});
-        var cas = try cas_mod.CAS.init(alloc, io, cas_path);
+        const cas = try cas_mod.CAS.init(alloc, io, cas_path);
 
         var acts_buf: [256]u8 = undefined;
         const acts_path = std.fmt.bufPrint(&acts_buf, "{s}/.mini/acts", .{home_dir}) catch "/tmp/mini_acts";
@@ -556,7 +556,6 @@ fn initWatchdog(alloc: Allocator, io: std.Io, coordinator: *act_queue.ActCoordin
         const memory_store_ptr = initMemoryStore(alloc, io, config, home_dir);
         const coordinator = act_queue.ActCoordinator.init(alloc);
         const watchdog = initWatchdog(alloc, io, coordinator, config);
-        const cas_ptr: *cas_mod.CAS = &cas;
 
         var history = history_mod.History.init(alloc);
         history.drop_thinking = config.drop_thinking_in_history;
@@ -593,7 +592,7 @@ fn initWatchdog(alloc: Allocator, io: std.Io, coordinator: *act_queue.ActCoordin
             .last_turn_outcome = .completed,
             .current_act_attempt = 1,
             .last_recovery_class = null,
-            .plan = plan_integration.PlanState.init(alloc, io, config, cas_ptr),
+            .plan = plan_integration.PlanState.init(alloc, io, config, cas),
         };
     }
 
@@ -1585,6 +1584,20 @@ fn recordSkillLoaded(self: *AgentLoop, tool_name: []const u8, input_json: ?[]con
         return alloc.dupe(u8, current_prompt);
     }
 
+    /// Append the structured-plan wire format to the system prompt when
+    /// structured planning is enabled (D1). Always returns a fresh allocation;
+    /// when planning is off, or the prompt already carries the spec, it is a
+    /// plain copy of `prompt`.
+    fn injectPlanFormat(self: *AgentLoop, alloc: Allocator, prompt: []const u8) ![]u8 {
+        // PSEUDOCODE:
+        // 1. Gate on enable_structured_planning
+        // 2. Skip if the spec is already present (idempotent)
+        // 3. Append the spec
+        if (!self.config.enable_structured_planning) return alloc.dupe(u8, prompt);
+        if (std.mem.indexOf(u8, prompt, "[Structured Planning]") != null) return alloc.dupe(u8, prompt);
+        return std.fmt.allocPrint(alloc, "{s}\n\n{s}\n", .{ prompt, prompts_mod.plan_wire_format_spec });
+    }
+
     pub fn sendToBackend(
         self: *AgentLoop,
         act_id: usize,
@@ -1604,7 +1617,13 @@ fn recordSkillLoaded(self: *AgentLoop, tool_name: []const u8, input_json: ?[]con
 
         const enriched_prompt = self.injectSemanticMemory(self.alloc, system_prompt) catch null;
         defer if (enriched_prompt) |p| self.alloc.free(p);
-        const active_prompt = enriched_prompt orelse system_prompt;
+        const base_prompt = enriched_prompt orelse system_prompt;
+
+        // D1: the plan wire format must reach the model, otherwise
+        // `plan/parser.zig` can never match and structured planning stays dead.
+        const planned_prompt = self.injectPlanFormat(self.alloc, base_prompt) catch null;
+        defer if (planned_prompt) |p| self.alloc.free(p);
+        const active_prompt = planned_prompt orelse base_prompt;
 
         const primary = self.backend.send(active_prompt, msgs, tool_defs, text_cb, think_cb);
         if (primary) |resp| return resp else |e| {

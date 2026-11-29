@@ -46,7 +46,7 @@ test "plan_store: save and restore by request_hash" {
     var cas = try CAS.init(alloc, io, cas_dir);
     defer cas.deinit();
 
-    var store = try PlanStore.init(alloc, io, &cas, plans_dir);
+    var store = try PlanStore.init(alloc, io, cas, plans_dir);
     defer store.deinit();
 
     const request_hash: u64 = 0xcafe_babe_1234_5678;

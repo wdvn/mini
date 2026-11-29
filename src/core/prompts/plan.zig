@@ -4,6 +4,44 @@
 //! step enforcement, and plan dispatch review templates.
 
 // ---------------------------------------------------------------------------
+// Plan wire format (D1)
+// ---------------------------------------------------------------------------
+
+/// Wire format the model must emit for `plan/parser.zig:parsePlanJson()` to
+/// accept a structured plan. Without this the parser can only ever match by
+/// accident, because it requires `task` + `steps[].description` while nothing
+/// in the prompt stack ever asked for them.
+///
+/// Keys below are the exact ones `parseJsonStep()` reads; using `deps`/`tool`
+/// (as older docs did) silently drops dependencies and tool hints.
+pub const plan_wire_format_spec =
+    \\[Structured Planning]
+    \\When a task needs 2 or more steps, open your reply with a plan in exactly this
+    \\form — one fenced json code block holding one object — then execute step 1:
+    \\```json
+    \\{"task":"<the user request>","phase":"proposed","steps":[
+    \\  {"id":1,"description":"<what to do>","dependencies":[],"tool_hint":"file_read"},
+    \\  {"id":2,"description":"<what to do>","dependencies":[1],"tool_hint":"file_edit",
+    \\   "verification":{"kind":"shell","value":"zig build test"}}
+    \\]}
+    \\```
+    \\Rules:
+    \\  - `task` and `steps` are required; `phase` defaults to "proposed".
+    \\  - Each step requires `id` and `description`. The dependency key is
+    \\    `dependencies` (not `deps`) and the tool key is `tool_hint` (not `tool`).
+    \\  - `dependencies` lists other step `id` values and forms the DAG.
+    \\  - `verification` is optional: a string shorthand for a shell command, or an
+    \\    object {"kind":"shell"|"file_exists"|"file_contains","value":"..."}.
+    \\    Omit it entirely for a step that needs no verification.
+    \\  - Do not wrap the JSON in prose. One fenced block, one object.
+;
+
+/// Short reminder re-injected after compaction so the format survives context loss.
+pub const plan_wire_format_reminder =
+    "[Plan Format Reminder] Structured plans must be a fenced ```json object with keys " ++
+    "{\"task\",\"phase\",\"steps\":[{\"id\",\"description\",\"dependencies\",\"tool_hint\"}]}. " ++
+    "`dependencies` and `tool_hint` are the accepted spellings.";
+// ---------------------------------------------------------------------------
 // Plan drift (replan) advisory
 // ---------------------------------------------------------------------------
 

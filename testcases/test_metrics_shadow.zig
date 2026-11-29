@@ -11,6 +11,11 @@ const mini = @import("mini");
 const writer_mod = mini.metrics_mod.writer;
 const db_mod = mini.metrics_mod.db;
 const journal_mod = mini.journal_mod;
+const schema_mod = mini.metrics_mod.schema;
+
+// libc env access, same pattern as journal.zig's own tests.
+extern fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern fn unsetenv(name: [*:0]const u8) c_int;
 
 const uid = "4242@1700000000000";
 
@@ -251,7 +256,19 @@ test "Sink.deinit detaches the mirror and frees an owned Writer" {
     defer j.deinit();
     defer std.Io.Dir.deleteFileAbsolute(io, journal_path) catch {};
 
-    // An owned sink, exactly as AgentLoop builds it.
+    // An owned sink, exactly as AgentLoop builds it. `Sink.init` resolves the
+    // real `~/.mini/metrics.db`, so the test must redirect MINI_HOME: opening
+    // the developer's actual database makes the result depend on its schema
+    // version, and a v3 file fails a v2-mode build with SchemaTooNew.
+    var home_buf: [128]u8 = undefined;
+    const home = try std.fmt.bufPrintZ(&home_buf, "/tmp/mini_metrics_home_{d}", .{std.c.getpid()});
+    // sqlite3_open_v2 will not create missing directories, so the home must
+    // exist before the sink opens `<home>/metrics.db` under it.
+    std.Io.Dir.cwd().createDirPath(io, home) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, home) catch {};
+    _ = setenv("MINI_HOME", home.ptr, 1);
+    defer _ = unsetenv("MINI_HOME");
+
     var sink = mini.metrics_mod.sink.Sink.init(alloc, io) orelse return error.SinkInitFailed;
     sink.journal = &j;
     j.setMirror(sink.handle());
@@ -270,4 +287,74 @@ test "Sink.deinit detaches the mirror and frees an owned Writer" {
         .protocol = "responses",
         .mode = "single_shot",
     });
+}
+
+// Phase 2.0: a database created by Phase 1 must gain `file_snapshot` in place.
+//
+// This is the migration path every existing user takes: their db already says
+// user_version = 1 and contains real rows. Folding the table into ddl_v1 would
+// have skipped them permanently, so v2 is a separate, additive step.
+test "a Phase 1 database migrates to v2 and gains file_snapshot" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var buf: [128]u8 = undefined;
+    const path = try tmpDbPath(&buf);
+    defer std.Io.Dir.deleteFileAbsolute(io, path) catch {};
+
+    // Simulate a Phase 1 file: v1 schema, one real row, no v2 table.
+    {
+        var db = try db_mod.Db.open(path, alloc);
+        defer db.close();
+        try db.exec(schema_mod.ddl_v1_test);
+        try db.exec("PRAGMA user_version = 1;");
+        try db.exec("INSERT INTO session (session_uid, pid, started_ms) VALUES ('1@2', 1, 2);");
+    }
+
+    // Opening it must migrate rather than refuse.
+    var db = try schema_mod.openAndMigrate(path, alloc);
+    defer db.close();
+    try std.testing.expectEqual(schema_mod.current_version, try db.userVersion());
+    // The v1 row survived...
+    try std.testing.expectEqual(@as(i64, 1), try db.queryInt(alloc, "SELECT count(*) FROM session;"));
+    // ...and the new table exists.
+    try std.testing.expectEqual(@as(i64, 0), try db.queryInt(alloc, "SELECT count(*) FROM file_snapshot;"));
+}
+
+
+// Phase 2.0 also supplies the row source, not just the table: a delta carrying
+// file snapshots must write them inside the act's transaction (decision 16).
+test "file snapshots in a delta become rows bound to their act" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var buf: [128]u8 = undefined;
+    const path = try tmpDbPath(&buf);
+    defer std.Io.Dir.deleteFileAbsolute(io, path) catch {};
+
+    var w = writer_mod.Writer.init(alloc, path) orelse return error.WriterInitFailed;
+    defer w.deinit();
+
+    const snaps = [_]journal_mod.FileSnapshot{
+        .{ .path = "/tmp/a.zig", .previous_content_hash = "deadbeef" },
+        // Null hash = file did not exist before (newly created), which is why
+        // the column is nullable rather than defaulted to "".
+        .{ .path = "/tmp/b.zig", .previous_content_hash = null },
+    };
+    w.actCompleted(.{
+        .session_uid = uid,
+        .turn_index = 0,
+        .act_id = 1,
+        .ts_ms = 1000,
+        .delta = .{ .act_id = 1, .file_snapshots = &snaps },
+    });
+
+    var db = try db_mod.Db.open(path, alloc);
+    defer db.close();
+    try std.testing.expectEqual(@as(i64, 2), try db.queryInt(alloc, "SELECT count(*) FROM file_snapshot;"));
+    try std.testing.expectEqual(@as(i64, 1), try db.queryInt(alloc,
+        "SELECT count(*) FROM file_snapshot WHERE path = '/tmp/a.zig' AND previous_hash IS NOT NULL;"));
+    try std.testing.expectEqual(@as(i64, 1), try db.queryInt(alloc,
+        "SELECT count(*) FROM file_snapshot WHERE path = '/tmp/b.zig' AND previous_hash IS NULL;"));
+    // Every snapshot belongs to the act that produced it.
+    try std.testing.expectEqual(@as(i64, 2), try db.queryInt(alloc,
+        "SELECT count(*) FROM file_snapshot WHERE act_id = 1 AND turn_index = 0;"));
 }

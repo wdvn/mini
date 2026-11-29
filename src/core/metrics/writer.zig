@@ -31,6 +31,7 @@ pub const Writer = struct {
     st_usage: ?db_mod.Stmt = null,
     st_tool: ?db_mod.Stmt = null,
     st_err: ?db_mod.Stmt = null,
+    st_snapshot: ?db_mod.Stmt = null,
 
     /// Opens (and migrates) the metrics database.
     /// Returns null when the path cannot be opened — a missing metrics store is
@@ -44,7 +45,7 @@ pub const Writer = struct {
         inline for (.{
             &self.st_session, &self.st_turn, &self.st_turn_end,
             &self.st_act,     &self.st_usage, &self.st_tool,
-            &self.st_err,
+            &self.st_err,     &self.st_snapshot,
         }) |slot| {
             if (slot.*) |s| self.db.finalize(s);
             slot.* = null;
@@ -174,6 +175,25 @@ pub const Writer = struct {
                 0;
             s.bindInt(9, @intCast(total)) catch return;
             s.stepDone() catch return;
+        }
+
+        // Decision 16 closed: `file_snapshot` now has a row source. Snapshots
+        // ride the same transaction as the act so a snapshot can never outlive
+        // the act row it belongs to.
+        for (rec.delta.file_snapshots, 0..) |snap, i| {
+            const s = self.stmt(&self.st_snapshot,
+                "INSERT OR REPLACE INTO file_snapshot " ++
+                "(session_uid, turn_index, act_id, attempt, path, previous_hash, seq, ts_ms) " ++
+                "VALUES (?,?,?,?,?,?,?,?);") orelse break;
+            s.bindText(1, rec.session_uid) catch break;
+            s.bindInt(2, @intCast(rec.turn_index)) catch break;
+            s.bindInt(3, @intCast(rec.act_id)) catch break;
+            s.bindInt(4, @intCast(rec.delta.attempt)) catch break;
+            s.bindText(5, snap.path) catch break;
+            s.bindTextOpt(6, snap.previous_content_hash) catch break;
+            s.bindInt(7, @intCast(i)) catch break;
+            s.bindInt(8, rec.ts_ms) catch break;
+            s.stepDone() catch break;
         }
 
         self.db.commit() catch return;

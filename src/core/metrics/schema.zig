@@ -12,10 +12,35 @@
 const std = @import("std");
 const db_mod = @import("db.zig");
 
-/// Current schema version. Bump together with a new step in `migrate`.
-pub const current_version: i64 = 1;
+/// Schema v2 (Phase 2.0): `file_snapshot`. Kept as a separate step rather than
+/// folded into `ddl_v1` because databases created by Phase 1 already report
+/// `user_version = 1`; editing v1 in place would leave them permanently without
+/// the table.
+///
+/// `previous_content_hash` is null for a newly created file (no CAS entry),
+/// which is why the column is nullable rather than defaulted to "".
+const ddl_v2 =
+    \\CREATE TABLE IF NOT EXISTS file_snapshot (
+    \\  session_uid   TEXT NOT NULL,
+    \\  turn_index    INTEGER NOT NULL,
+    \\  act_id        INTEGER NOT NULL,
+    \\  attempt       INTEGER NOT NULL,
+    \\  path          TEXT NOT NULL,
+    \\  previous_hash TEXT,
+    \\  seq           INTEGER NOT NULL DEFAULT 0,
+    \\  ts_ms         INTEGER NOT NULL,
+    \\  PRIMARY KEY (session_uid, turn_index, act_id, attempt, path)
+    \\);
+    \\CREATE INDEX IF NOT EXISTS ix_snap_path_ts ON file_snapshot(path, ts_ms);
+;
 
-const ddl_v1 =
+/// Current schema version. Bump together with a new step in `migrate`.
+pub const current_version: i64 = 2;
+
+/// The v1 DDL, exposed only so tests can construct a pre-v2 database.
+pub const ddl_v1_test = ddl_v1;
+
+pub const ddl_v1 =
     \\CREATE TABLE IF NOT EXISTS session (
     \\  session_uid  TEXT PRIMARY KEY,
     \\  pid          INTEGER NOT NULL,
@@ -124,6 +149,13 @@ pub fn migrate(db: *db_mod.Db) !void {
         errdefer db.rollbackQuiet();
         try db.exec(ddl_v1);
         try db.exec("PRAGMA user_version = 1;");
+        try db.commit();
+    }
+    if (version < 2) {
+        try db.begin();
+        errdefer db.rollbackQuiet();
+        try db.exec(ddl_v2);
+        try db.exec("PRAGMA user_version = 2;");
         try db.commit();
     }
 }

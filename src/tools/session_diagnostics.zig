@@ -702,13 +702,14 @@ fn parseStatsFilter(alloc: Allocator, input_json: []const u8) metrics_mod.stats.
 /// degradation for an aggregate over a store that is absent is to say so and
 /// point at the store, not to silently scan one journal and print a
 /// single-session number that looks global.
-fn statsReport(alloc: Allocator, io: std.Io, filter: metrics_mod.stats.Filter) ![]u8 {
+pub fn statsReport(alloc: Allocator, io: std.Io, filter: metrics_mod.stats.Filter) ![]u8 {
     var report = metrics_mod.stats.collectSql(alloc, io, filter) catch |err| switch (err) {
-        error.NoStore => return alloc.dupe(u8,
-            "📊 No metrics store yet.\n\n" ++
-                "`metrics.db` is created on the first run that journals an event, and it starts " ++
-                "empty by design (RFC 002 decision 11: no historical backfill). " ++
-                "Run a turn first, then ask again.\n"),
+        // Store absent or unreadable: fall back to the journals, which are still
+        // the source of truth (RFC 002 §3.5). The rendered header names the
+        // source, so a reader can tell the two apart without being told.
+        error.NoStore => metrics_mod.stats.collectJsonl(alloc, io, filter) catch |e|
+            return alloc.dupe(u8, try std.fmt.allocPrint(alloc,
+                "Error: no metrics store and the journal fallback failed ({s}).\n", .{@errorName(e)})),
         else => return std.fmt.allocPrint(alloc,
             "Error: metrics store could not be read ({s}). The database is a shadow copy: " ++
                 "deleting it costs history, not correctness, and the next run recreates it.\n", .{@errorName(err)}),

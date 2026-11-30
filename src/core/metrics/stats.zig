@@ -33,6 +33,7 @@ const std = @import("std");
 const db_mod = @import("db.zig");
 const schema_mod = @import("schema.zig");
 const utils = @import("../utils.zig");
+const json_mod = @import("../json.zig");
 
 pub const Error = error{
     NoStore,
@@ -144,7 +145,10 @@ pub const Report = struct {
             if (l.model) |m| a.free(m);
             if (l.backend) |b| a.free(b);
         }
-        for (self.latency_exec.items) |l| if (l.backend) |b| a.free(b);
+        for (self.latency_exec.items) |l| {
+            if (l.backend) |b| a.free(b);
+            if (l.model) |m| a.free(m);
+        }
         for (self.tools.items) |t| a.free(t.tool_name);
         for (self.errors.items) |e| {
             a.free(e.event_type);
@@ -291,6 +295,431 @@ pub fn collectSql(alloc: std.mem.Allocator, io: std.Io, filter: Filter) !Report 
     try collectTools(&db, alloc, &report);
     try collectErrors(&db, alloc, &report);
     return report;
+}
+
+/// Builds the report by scanning the JSONL journals instead of the store.
+///
+/// This is the documented degraded mode (RFC 002 §3.5): a deleted, corrupt or
+/// unreadable `metrics.db` must leave `/stats` working against the source of
+/// truth rather than failing. It is deliberately the *slow* path — every figure
+/// here walks the files — and it says so in the rendered header.
+///
+/// Two constraints that decide the implementation:
+///
+/// **Aggregate by `session_uid`, never by line count.** `MINI_PARENT_JOURNAL`
+/// copies a subagent's events into the parent journal, so the same act appears
+/// twice on disk. Counting lines would double-count it while keying on
+/// `(session_uid, turn_index, act_id, attempt)` — the same 4-part key the store
+/// uses — collapses it correctly (RFC 002 §4, Phase 2.1 acceptance note).
+///
+/// **Reuse the store's own numbers where they exist.** `act_completed.delta`
+/// carries `gen_ms` / `exec_ms` / `usage` already, because Phase 0 put them
+/// there precisely so both read paths could agree. Nothing here re-derives a
+/// duration by pairing timestamps.
+pub fn collectJsonl(alloc: std.mem.Allocator, io: std.Io, filter: Filter) !Report {
+    // `journalsDir` allocates; `Report.path` takes ownership of exactly that
+    // buffer, so it must not be duplicated again (the first version did, and the
+    // intermediate allocation leaked on every fallback).
+    const path = try journalsDir(alloc, io);
+    errdefer alloc.free(path);
+
+    var report = Report{ .alloc = alloc, .source = .jsonl, .path = path, .filter = filter };
+    errdefer report.deinit();
+    if (filter.model) |m| report.filter_model = try alloc.dupe(u8, m);
+    if (filter.tool) |t| report.filter_tool = try alloc.dupe(u8, t);
+
+    var scanner = JsonlScanner.init(alloc, io, &report);
+    defer scanner.deinit();
+    try scanner.run(path);
+    return report;
+}
+
+/// `<MINI_HOME>/sessions`, else `~/.mini/sessions` — the same precedence the
+/// journal writer uses, resolved here rather than shared because the writer's
+/// helper is private to `journal.zig`.
+fn journalsDir(alloc: std.mem.Allocator, io: std.Io) ![]u8 {
+    _ = io;
+    if (utils.getEnvSlice("MINI_HOME")) |mh| {
+        if (mh.len > 0) return std.fmt.allocPrint(alloc, "{s}/sessions", .{mh});
+    }
+    const home = utils.getEnvSlice("HOME") orelse ".";
+    return std.fmt.allocPrint(alloc, "{s}/.mini/sessions", .{home});
+}
+
+/// Accumulates one report from a directory of journal files.
+///
+/// Kept as a struct rather than free functions so the per-file and per-line
+/// state (the open `session` row, the dedup set) has somewhere to live; the
+/// whole scan is one pass because journals of different sessions are interleaved
+/// on disk by nothing but their filenames.
+const JsonlScanner = struct {
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    report: *Report,
+    /// 4-part keys already counted. Bounded by the number of acts, which is the
+    /// same order as the files this scan already reads.
+    seen_acts: std.StringHashMapUnmanaged(void) = .empty,
+    seen_tools: std.StringHashMapUnmanaged(void) = .empty,
+    /// Generation/execution durations, collected per group so percentiles can be
+    /// computed in Zig. The SQL path uses `ROW_NUMBER()`; this path has every row
+    /// in hand, so a sort is cheaper than a second pass.
+    gen_samples: std.StringHashMapUnmanaged(std.ArrayListUnmanaged(i64)) = .empty,
+    /// Execution durations, grouped by model for the same reason as `gen_samples`:
+    /// the table is rendered per group, and grouping by session would emit one
+    /// row per session instead of one per model.
+    exec_samples: std.StringHashMapUnmanaged(std.ArrayListUnmanaged(i64)) = .empty,
+    tool_samples: std.StringHashMapUnmanaged(ToolSamples) = .empty,
+    /// Sessions whose `session` row matched the filter, so acts are only counted
+    /// for sessions that a filter kept.
+    kept_sessions: std.StringHashMapUnmanaged(void) = .empty,
+    err_groups: std.StringHashMapUnmanaged(i64) = .empty,
+    /// Model label per kept session, used only by the latency table: the
+    /// membership set above answers "is this session in scope", this answers
+    /// "which model was it", and duplicating the string once is cheaper than
+    /// scanning the journals a second time to find out.
+    model_of: std.StringHashMapUnmanaged([]const u8) = .empty,
+
+    const ToolSamples = struct {
+        calls: i64 = 0,
+        failures: i64 = 0,
+        durs: std.ArrayListUnmanaged(i64) = .empty,
+    };
+
+    fn init(alloc: std.mem.Allocator, io: std.Io, report: *Report) JsonlScanner {
+        return .{ .alloc = alloc, .io = io, .report = report };
+    }
+
+    fn deinit(self: *JsonlScanner) void {
+        var it = self.gen_samples.iterator();
+        while (it.next()) |e| {
+            self.alloc.free(e.key_ptr.*);
+            e.value_ptr.deinit(self.alloc);
+        }
+        self.gen_samples.deinit(self.alloc);
+        var it2 = self.tool_samples.iterator();
+        while (it2.next()) |e| {
+            self.alloc.free(e.key_ptr.*);
+            e.value_ptr.durs.deinit(self.alloc);
+        }
+        self.tool_samples.deinit(self.alloc);
+        var it3 = self.err_groups.iterator();
+        while (it3.next()) |e| self.alloc.free(e.key_ptr.*);
+        self.err_groups.deinit(self.alloc);
+        // `StringHashMapUnmanaged` frees neither keys nor values: every entry
+        // below was inserted with a duped key so the scan could drop its line
+        // buffers, and each one has to be freed here.
+        var it5 = self.seen_acts.keyIterator();
+        while (it5.next()) |k| self.alloc.free(k.*);
+        self.seen_acts.deinit(self.alloc);
+        var it6 = self.seen_tools.keyIterator();
+        while (it6.next()) |k| self.alloc.free(k.*);
+        self.seen_tools.deinit(self.alloc);
+        var it4 = self.kept_sessions.keyIterator();
+        while (it4.next()) |k| self.alloc.free(k.*);
+        self.kept_sessions.deinit(self.alloc);
+        // The model map's keys are the *same* buffers as `kept_sessions`' keys,
+        // so only the values are owned here.
+        var it7 = self.model_of.iterator();
+        while (it7.next()) |e| self.alloc.free(e.value_ptr.*);
+        self.model_of.deinit(self.alloc);
+        var it8 = self.exec_samples.iterator();
+        while (it8.next()) |e| {
+            self.alloc.free(e.key_ptr.*);
+            e.value_ptr.deinit(self.alloc);
+        }
+        self.exec_samples.deinit(self.alloc);
+    }
+
+    fn run(self: *JsonlScanner, dir_path: []const u8) !void {
+        // `dir_path` is absolute (it comes from MINI_HOME/HOME), and
+        // `openDir` resolves relative to the handle it is called on, so the
+        // absolute form is required — the relative one silently opened nothing
+        // and the fallback reported an empty store.
+        var dir = std.Io.Dir.openDirAbsolute(self.io, dir_path, .{ .iterate = true }) catch return;
+        defer dir.close(self.io);
+
+        var it = dir.iterate();
+        while (try it.next(self.io)) |entry| {
+            if (entry.kind != .file) continue;
+            if (!std.mem.startsWith(u8, entry.name, "journal_")) continue;
+            if (!std.mem.endsWith(u8, entry.name, ".jsonl")) continue;
+            self.scanFile(dir, entry.name) catch continue;
+        }
+        self.finish();
+    }
+
+    /// Files larger than this are read from the front and the rest is dropped.
+    /// The journals self-prune at 30 files, and a single file beyond this size is
+    /// already a runaway session rather than a statistics candidate; a report
+    /// that skips its tail is still honest, a report that refuses to render is
+    /// not. The cap also bounds the fallback's memory to one file at a time.
+    const max_file_bytes: usize = 16 * 1024 * 1024;
+
+    fn scanFile(self: *JsonlScanner, dir: std.Io.Dir, name: []const u8) !void {
+        const file = try dir.openFile(self.io, name, .{});
+        defer file.close(self.io);
+
+        // Size first, then read exactly that many bytes. `utils.readAll` loops
+        // until the buffer is full and treats `EndOfStream` as an error, so a
+        // buffer larger than the file fails outright — this is the same
+        // stat-then-read the existing journal readers use.
+        const stat = try file.stat(self.io);
+        const size: usize = @intCast(stat.size);
+        if (size == 0) return;
+
+        const to_read = @min(size, max_file_bytes);
+        const buf = try self.alloc.alloc(u8, to_read);
+        defer self.alloc.free(buf);
+
+        const n = try utils.readAll(self.io, file, buf);
+        var it = std.mem.splitScalar(u8, buf[0..n], '\n');
+        while (it.next()) |line| {
+            const trimmed = std.mem.trim(u8, line, " \r\t");
+            if (trimmed.len == 0) continue;
+            self.onLine(trimmed) catch continue;
+        }
+    }
+
+    fn onLine(self: *JsonlScanner, line: []const u8) !void {
+        const ev = json_mod.findString(line, "event_type") orelse return;
+        const uid = json_mod.findString(line, "session_uid") orelse return;
+
+        if (std.mem.eql(u8, ev, "session_started")) {
+            const ts = json_mod.findInt(line, "timestamp", i64) orelse 0;
+            const hash = json_mod.findInt(line, "project_hash", i64);
+            const info = json_mod.findObject(line, "session_info");
+            const model = if (info) |o| json_mod.findString(o, "model") else null;
+
+            if (self.report.filter.since_ms) |since| if (ts < since) return;
+            if (self.report.filter.project_hash) |want| {
+                const got = hash orelse return;
+                if (@as(u64, @bitCast(got)) != want) return;
+            }
+            if (self.report.filter.model) |want| {
+                const got = model orelse return;
+                if (!std.mem.eql(u8, got, want)) return;
+            }
+            // The uid is duplicated: `line` borrows the file buffer, which lives
+            // as long as the scan, but the set outlives the *file*.
+            if (!self.kept_sessions.contains(uid)) {
+                const owned = try self.alloc.dupe(u8, uid);
+                try self.kept_sessions.put(self.alloc, owned, {});
+                if (model) |m| try self.model_of.put(self.alloc, owned, try self.alloc.dupe(u8, m));
+                self.report.totals.sessions += 1;
+            }
+            return;
+        }
+
+        if (!self.kept_sessions.contains(uid)) return;
+
+        if (std.mem.eql(u8, ev, "turn_started")) {
+            self.report.totals.turns += 1;
+            return;
+        }
+
+        if (std.mem.eql(u8, ev, "act_completed") or std.mem.eql(u8, ev, "act_failed") or
+            std.mem.eql(u8, ev, "act_cancelled"))
+        {
+            const turn = json_mod.findInt(line, "turn_index", i64) orelse return;
+            const act_id = json_mod.findInt(line, "act_id", i64) orelse return;
+            const delta = json_mod.findObject(line, "delta");
+            const attempt = if (delta) |d| (json_mod.findInt(d, "attempt", i64) orelse 1) else 1;
+
+            var key_buf: [96]u8 = undefined;
+            const key = try std.fmt.bufPrint(&key_buf, "{s}/{d}/{d}/{d}", .{ uid, turn, act_id, attempt });
+            if (self.seen_acts.contains(key)) return;
+            try self.seen_acts.put(self.alloc, try self.alloc.dupe(u8, key), {});
+
+            self.report.totals.acts += 1;
+            const is_error = !std.mem.eql(u8, ev, "act_completed");
+            if (is_error) self.report.totals.errors += 1;
+
+            if (delta) |d| {
+                if (json_mod.findInt(d, "gen_ms", i64)) |g| {
+                    try self.pushGen(uid, g);
+                }
+                if (json_mod.findInt(d, "exec_ms", i64)) |e| {
+                    try self.pushExec(uid, e);
+                }
+                if (json_mod.findObject(d, "usage")) |u| {
+                    try self.addUsage(u);
+                }
+            }
+            return;
+        }
+
+        if (std.mem.eql(u8, ev, "tool_completed")) {
+            const tool = json_mod.findObject(line, "tool") orelse return;
+            const name = json_mod.findString(tool, "name") orelse return;
+            const ok = json_mod.findBool(tool, "ok");
+            const dur = json_mod.findInt(tool, "dur_ms", i64);
+
+            if (self.report.filter.tool) |want| {
+                if (!std.mem.eql(u8, name, want)) return;
+            }
+
+            // A subagent's tool row appears in both journals; the event carries
+            // its own sequence number, and the uid scopes it to one session.
+            var key_buf: [160]u8 = undefined;
+            const seq = json_mod.findInt(tool, "seq", i64) orelse 0;
+            const act_id = json_mod.findInt(line, "act_id", i64) orelse 0;
+            const turn = json_mod.findInt(line, "turn_index", i64) orelse 0;
+            const key = try std.fmt.bufPrint(&key_buf, "{s}/{d}/{d}/{d}", .{ uid, turn, act_id, seq });
+            if (self.seen_tools.contains(key)) return;
+            try self.seen_tools.put(self.alloc, try self.alloc.dupe(u8, key), {});
+
+            const gop = try self.tool_samples.getOrPut(self.alloc, name);
+            if (!gop.found_existing) {
+                gop.key_ptr.* = try self.alloc.dupe(u8, name);
+                gop.value_ptr.* = .{};
+            }
+            gop.value_ptr.calls += 1;
+            if (!ok) gop.value_ptr.failures += 1;
+            if (dur) |d| try gop.value_ptr.durs.append(self.alloc, d);
+            return;
+        }
+
+        // Everything that is not a success is an error-shaped event, which is
+        // the same rule `sink.dispatch` uses for the `err` table.
+        if (std.mem.eql(u8, ev, "llm_provider_error") or
+            std.mem.eql(u8, ev, "llm_response_invalid") or
+            std.mem.eql(u8, ev, "task_failed"))
+        {
+            const name = json_mod.findString(line, "error_name");
+            const code = json_mod.findInt(line, "http_code", i64);
+            var key_buf: [160]u8 = undefined;
+            const key = try std.fmt.bufPrint(&key_buf, "{s}|{s}|{d}", .{
+                ev,
+                name orelse "",
+                code orelse 0,
+            });
+            const gop = try self.err_groups.getOrPut(self.alloc, key);
+            if (!gop.found_existing) gop.key_ptr.* = try self.alloc.dupe(u8, key);
+            gop.value_ptr.* += 1;
+        }
+    }
+
+    /// Groups generation samples by model name, which is the same grouping the
+    /// SQL path uses (`PARTITION BY model, backend`). Grouping by uid here would
+    /// produce one latency row per session instead of per model.
+    fn pushGen(self: *JsonlScanner, uid: []const u8, ms: i64) !void {
+        const label = self.modelOf(uid) orelse "(unknown)";
+        const gop = try self.gen_samples.getOrPut(self.alloc, label);
+        if (!gop.found_existing) {
+            gop.key_ptr.* = try self.alloc.dupe(u8, label);
+            gop.value_ptr.* = .empty;
+        }
+        try gop.value_ptr.append(self.alloc, ms);
+    }
+
+    fn pushExec(self: *JsonlScanner, uid: []const u8, ms: i64) !void {
+        const label = self.modelOf(uid) orelse "(unknown)";
+        const gop = try self.exec_samples.getOrPut(self.alloc, label);
+        if (!gop.found_existing) {
+            gop.key_ptr.* = try self.alloc.dupe(u8, label);
+            gop.value_ptr.* = .empty;
+        }
+        try gop.value_ptr.append(self.alloc, ms);
+    }
+
+    fn addUsage(self: *JsonlScanner, u: []const u8) !void {
+        const t = &self.report.totals;
+        if (json_mod.findInt(u, "input_tokens", i64)) |v| t.in_tokens = (t.in_tokens orelse 0) + v;
+        if (json_mod.findInt(u, "output_tokens", i64)) |v| t.out_tokens = (t.out_tokens orelse 0) + v;
+        if (json_mod.findInt(u, "cached_tokens", i64)) |v| t.cached_tokens = (t.cached_tokens orelse 0) + v;
+        if (json_mod.findInt(u, "reasoning_tokens", i64)) |v| t.reasoning_tokens = (t.reasoning_tokens orelse 0) + v;
+        if (json_mod.findInt(u, "total_tokens", i64)) |v| t.total_tokens = (t.total_tokens orelse 0) + v;
+    }
+
+    /// Sorts the collected samples and materialises the same structs the SQL
+    /// path produces, so the renderer cannot tell the two sources apart.
+    fn finish(self: *JsonlScanner) void {
+        var it = self.gen_samples.iterator();
+        while (it.next()) |e| {
+            std.mem.sort(i64, e.value_ptr.items, {}, comptime std.sort.asc(i64));
+            self.report.latency.append(self.alloc, .{
+                .model = self.alloc.dupe(u8, e.key_ptr.*) catch null,
+                .backend = null,
+                .n = @intCast(e.value_ptr.items.len),
+                .p50_ms = percentile(e.value_ptr.items, 50),
+                .p95_ms = percentile(e.value_ptr.items, 95),
+                .max_ms = if (e.value_ptr.items.len > 0) e.value_ptr.items[e.value_ptr.items.len - 1] else null,
+            }) catch {};
+        }
+        var ex = self.exec_samples.iterator();
+        while (ex.next()) |e| {
+            const items = e.value_ptr.items;
+            std.mem.sort(i64, items, {}, comptime std.sort.asc(i64));
+            // The label is duped, never borrowed: `deinit` frees it, and aliasing
+            // `filter_model` here made the report free the same buffer twice.
+            self.report.latency_exec.append(self.alloc, .{
+                .model = self.alloc.dupe(u8, e.key_ptr.*) catch null,
+                .n = @intCast(items.len),
+                .p50_ms = percentile(items, 50),
+                .p95_ms = percentile(items, 95),
+                .max_ms = if (items.len > 0) items[items.len - 1] else null,
+            }) catch {};
+        }
+
+        var ts = self.tool_samples.iterator();
+        while (ts.next()) |e| {
+            const durs = e.value_ptr.durs.items;
+            std.mem.sort(i64, durs, {}, comptime std.sort.asc(i64));
+            self.report.tools.append(self.alloc, .{
+                .tool_name = self.alloc.dupe(u8, e.key_ptr.*) catch continue,
+                .calls = e.value_ptr.calls,
+                .failures = e.value_ptr.failures,
+                .n = @intCast(durs.len),
+                .p50_ms = percentile(durs, 50),
+                .p95_ms = percentile(durs, 95),
+                .max_ms = if (durs.len > 0) durs[durs.len - 1] else null,
+            }) catch {};
+        }
+        // Top-N by calls, then by worst case, matching the SQL `ORDER BY`.
+        std.mem.sort(ToolStat, self.report.tools.items, {}, struct {
+            fn lessThan(_: void, a: ToolStat, b: ToolStat) bool {
+                if (a.calls != b.calls) return a.calls > b.calls;
+                return (a.max_ms orelse 0) > (b.max_ms orelse 0);
+            }
+        }.lessThan);
+        if (self.report.tools.items.len > 10) self.report.tools.shrinkRetainingCapacity(10);
+
+        var es = self.err_groups.iterator();
+        while (es.next()) |e| {
+            var parts = std.mem.splitScalar(u8, e.key_ptr.*, '|');
+            const ev = parts.next() orelse "";
+            const name = parts.next() orelse "";
+            const code = std.fmt.parseInt(i64, parts.next() orelse "0", 10) catch 0;
+            self.report.errors.append(self.alloc, .{
+                .event_type = self.alloc.dupe(u8, ev) catch continue,
+                .error_name = if (name.len > 0) self.alloc.dupe(u8, name) catch null else null,
+                .http_code = if (code != 0) code else null,
+                .count = e.value_ptr.*,
+            }) catch {};
+        }
+        std.mem.sort(ProviderError, self.report.errors.items, {}, struct {
+            fn lessThan(_: void, a: ProviderError, b: ProviderError) bool {
+                return a.count > b.count;
+            }
+        }.lessThan);
+        if (self.report.errors.items.len > 20) self.report.errors.shrinkRetainingCapacity(20);
+    }
+
+    fn modelOf(self: *JsonlScanner, uid: []const u8) ?[]const u8 {
+        return self.model_of.get(uid);
+    }
+};
+
+/// The row a `ceil(pct% * n)` order statistic lands on, 1-based, clamped.
+/// Shares its definition with the SQL path on purpose: `(n + 1) / 2` for p50 and
+/// `(n * pct + 99) / 100` for the rest, so a hand check of one source applies to
+/// the other.
+fn percentile(sorted: []const i64, pct: usize) ?i64 {
+    if (sorted.len == 0) return null;
+    const n = sorted.len;
+    const idx = if (pct == 50) (n + 1) / 2 else (n * pct + 99) / 100;
+    const clamped = @min(@max(idx, 1), n);
+    return sorted[clamped - 1];
 }
 
 /// Session / turn / act / token totals.

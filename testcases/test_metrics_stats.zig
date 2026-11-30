@@ -547,12 +547,13 @@ test "session_diagnostics stats operation degrades without a store" {
     const dir = try useTempMiniHome(io, &dir_buf);
     defer removeTempMiniHome(io, dir);
 
-    // No database at all: the tool must explain the empty state, not error, and
-    // must not create the file it failed to find.
+    // No database at all: the tool must fall back to the journals, say which
+    // source it used, and must not create the file it failed to find.
     const out = try mini.session_diagnostics.executeTool(alloc, io,
         "{\"operation\":\"stats\"}");
     defer alloc.free(out);
-    try std.testing.expect(std.mem.indexOf(u8, out, "No metrics store yet") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "JSONL journal fallback") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "No sessions recorded yet") != null);
     try std.testing.expect(!stats_mod.storeExists(alloc, io));
 
     try seed(alloc, dir);
@@ -572,4 +573,126 @@ test "session_diagnostics stats operation degrades without a store" {
     defer alloc.free(with_rows);
     try std.testing.expect(std.mem.indexOf(u8, with_rows, "Totals") != null);
     try std.testing.expect(std.mem.indexOf(u8, with_rows, "model=gpt-5") != null);
+}
+
+/// Writes one journal file under `<dir>/sessions/`, creating the directory.
+/// The lines mirror the real event shape (`Phase 0` fields included), because
+/// the fallback parser reads `delta` / `tool` / `session_info` sub-objects.
+fn writeJournal(io: std.Io, dir: []const u8, name: []const u8, lines: []const []const u8) !void {
+    const alloc = std.testing.allocator;
+    const sessions = try std.fmt.allocPrint(alloc, "{s}/sessions", .{dir});
+    defer alloc.free(sessions);
+    std.Io.Dir.cwd().createDirPath(io, sessions) catch |e| switch (e) {
+        error.PathAlreadyExists => {},
+        else => return e,
+    };
+
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(alloc);
+    for (lines) |l| {
+        try out.appendSlice(alloc, l);
+        try out.append(alloc, '\n');
+    }
+
+    const path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ sessions, name });
+    defer alloc.free(path);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = out.items });
+}
+
+test "journal fallback aggregates by session_uid, not by line count" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var dir_buf: [256]u8 = undefined;
+    const dir = try useTempMiniHome(io, &dir_buf);
+    defer removeTempMiniHome(io, dir);
+
+    // The same act appears in the child's own journal and in the parent's copy
+    // (`MINI_PARENT_JOURNAL`). Counting lines would report 2 acts; keying on
+    // `(session_uid, turn, act, attempt)` must report 1 — this is the RFC 002
+    // Phase 2.1 acceptance condition.
+    const child = [_][]const u8{
+        \\{"event_type":"session_started","session_uid":"100@1700000000000","pid":100,"project_hash":-1,"timestamp":1700000000000,"session_info":{"cwd":"/tmp/p","backend":"adaptive","model":"gpt-5","protocol":"responses","mode":"single_shot"}}
+        ,
+        \\{"event_type":"turn_started","session_uid":"100@1700000000000","pid":100,"timestamp":1700000000100,"turn_index":0,"prompt_bytes":2}
+        ,
+        \\{"event_type":"act_completed","session_uid":"100@1700000000000","pid":100,"timestamp":1700000000500,"turn_index":0,"act_id":1,"delta":{"act_id":1,"attempt":1,"gen_ms":100,"exec_ms":10,"usage":{"input_tokens":50,"output_tokens":5,"cached_tokens":40,"reasoning_tokens":0,"total_tokens":55}}}
+        ,
+        \\{"event_type":"tool_completed","session_uid":"100@1700000000000","pid":100,"timestamp":1700000000400,"turn_index":0,"act_id":1,"tool":{"seq":0,"name":"bash","ok":true,"dur_ms":7}}
+    };
+    try writeJournal(io, dir, "journal_100.jsonl", &child);
+
+    // Parent's file: a different session, plus the copied child act.
+    const parent = [_][]const u8{
+        \\{"event_type":"session_started","session_uid":"200@1700000000000","pid":200,"project_hash":-1,"timestamp":1700000000000,"session_info":{"cwd":"/tmp/p","backend":"adaptive","model":"gpt-5","protocol":"responses","mode":"repl"}}
+        ,
+        \\{"event_type":"turn_started","session_uid":"200@1700000000000","pid":200,"timestamp":1700000000100,"turn_index":0,"prompt_bytes":2}
+        ,
+        \\{"event_type":"act_completed","session_uid":"100@1700000000000","pid":100,"timestamp":1700000000500,"turn_index":0,"act_id":1,"delta":{"act_id":1,"attempt":1,"gen_ms":100,"exec_ms":10,"usage":{"input_tokens":50,"output_tokens":5,"cached_tokens":40,"reasoning_tokens":0,"total_tokens":55}}}
+        ,
+        \\{"event_type":"act_failed","session_uid":"200@1700000000000","pid":200,"timestamp":1700000000600,"turn_index":0,"act_id":2,"delta":null}
+    };
+    try writeJournal(io, dir, "journal_200.jsonl", &parent);
+
+    // No store: the fallback is the only source.
+    try std.testing.expect(!stats_mod.storeExists(alloc, io));
+    var report = try stats_mod.collectJsonl(alloc, io, .{});
+    defer report.deinit();
+
+    try std.testing.expectEqual(stats_mod.Source.jsonl, report.source);
+    try std.testing.expectEqual(@as(i64, 2), report.totals.sessions);
+    try std.testing.expectEqual(@as(i64, 2), report.totals.turns);
+    // Child act 1 counted once (not twice), parent act 2 once: 2 acts, 1 error.
+    try std.testing.expectEqual(@as(i64, 2), report.totals.acts);
+    try std.testing.expectEqual(@as(i64, 1), report.totals.errors);
+    // The duplicated usage row must also be counted once.
+    try std.testing.expectEqual(@as(?i64, 50), report.totals.in_tokens);
+    try std.testing.expectEqual(@as(?i64, 55), report.totals.total_tokens);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.8), report.totals.cacheHitRatio().?, 1e-9);
+
+    // One tool row, deduplicated across the two files.
+    try std.testing.expectEqual(@as(usize, 1), report.tools.items.len);
+    try std.testing.expectEqual(@as(i64, 1), report.tools.items[0].calls);
+    try std.testing.expectEqual(@as(?i64, 7), report.tools.items[0].p50_ms);
+
+    // Generation latency grouped by model, not by session.
+    try std.testing.expectEqual(@as(usize, 1), report.latency.items.len);
+    try std.testing.expectEqualStrings("gpt-5", report.latency.items[0].model.?);
+    try std.testing.expectEqual(@as(i64, 1), report.latency.items[0].n);
+    try std.testing.expectEqual(@as(?i64, 100), report.latency.items[0].p50_ms);
+}
+
+test "journal fallback honours the same filters as the store" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var dir_buf: [256]u8 = undefined;
+    const dir = try useTempMiniHome(io, &dir_buf);
+    defer removeTempMiniHome(io, dir);
+
+    const lines = [_][]const u8{
+        \\{"event_type":"session_started","session_uid":"100@1700000000000","pid":100,"project_hash":-1,"timestamp":1700000000000,"session_info":{"cwd":"/p","backend":"adaptive","model":"gpt-5","protocol":"responses","mode":"repl"}}
+        ,
+        \\{"event_type":"act_completed","session_uid":"100@1700000000000","pid":100,"timestamp":1700000000500,"turn_index":0,"act_id":1,"delta":{"act_id":1,"attempt":1,"gen_ms":100,"exec_ms":10}}
+    };
+    try writeJournal(io, dir, "journal_100.jsonl", &lines);
+
+    // A model that never ran keeps every figure empty rather than borrowing the
+    // rows of the model that did.
+    var wrong = try stats_mod.collectJsonl(alloc, io, .{ .model = "claude-x" });
+    defer wrong.deinit();
+    try std.testing.expectEqual(@as(i64, 0), wrong.totals.sessions);
+    try std.testing.expectEqual(@as(i64, 0), wrong.totals.acts);
+    try std.testing.expectEqual(@as(?i64, null), wrong.totals.in_tokens);
+    try std.testing.expectEqual(@as(usize, 0), wrong.latency.items.len);
+
+    var right = try stats_mod.collectJsonl(alloc, io, .{ .model = "gpt-5" });
+    defer right.deinit();
+    try std.testing.expectEqual(@as(i64, 1), right.totals.sessions);
+    try std.testing.expectEqual(@as(i64, 1), right.totals.acts);
+
+    // `since` excludes the 2023 rows.
+    var recent = try stats_mod.collectJsonl(alloc, io, .{ .since_ms = mini.utils.milliTimestamp() - 86_400_000 });
+    defer recent.deinit();
+    try std.testing.expectEqual(@as(i64, 0), recent.totals.sessions);
 }

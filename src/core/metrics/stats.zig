@@ -525,3 +525,202 @@ fn collectErrors(db: *db_mod.Db, alloc: std.mem.Allocator, report: *Report) !voi
     var ctx = Ctx{ .list = &report.errors, .alloc = alloc };
     try db.queryEach(sql, w.binds(), alloc, &ctx, Ctx.each);
 }
+
+// ---------------------------------------------------------------------------
+// Rendering
+// ---------------------------------------------------------------------------
+
+/// `—` for "no data". A dash is not decoration: every figure in this report is
+/// nullable, and printing `0` where the store simply has no rows would be the
+/// one output that makes a broken store look healthy (RFC 002 §3.5).
+const dash = "—";
+
+fn fmtCount(w: *utils.BufWriter, v: i64) !void {
+    try w.print("{d}", .{v});
+}
+
+fn fmtOptCount(w: *utils.BufWriter, v: ?i64) !void {
+    if (v) |x| try fmtCount(w, x) else try w.writeAll(dash);
+}
+
+/// Milliseconds, switching to seconds past 1 s so a 26,100 ms p95 reads as
+/// `26.10 s` rather than as a five-digit number next to three-digit neighbours.
+fn fmtMs(w: *utils.BufWriter, v: ?i64) !void {
+    const ms = v orelse {
+        try w.writeAll(dash);
+        return;
+    };
+    if (ms < 0) {
+        try w.writeAll(dash);
+        return;
+    }
+    if (ms < 1000) {
+        try w.print("{d} ms", .{ms});
+    } else {
+        try w.print("{d}.{d:0>2} s", .{ @divTrunc(ms, 1000), @divTrunc(@mod(ms, 1000), 10) });
+    }
+}
+
+fn fmtPct(w: *utils.BufWriter, v: ?f64) !void {
+    const ratio = v orelse {
+        try w.writeAll(dash);
+        return;
+    };
+    try w.print("{d:.1} %", .{ratio * 100.0});
+}
+
+fn fmtStr(w: *utils.BufWriter, v: ?[]const u8) !void {
+    if (v) |s| {
+        if (s.len == 0) try w.writeAll(dash) else try w.writeAll(s);
+    } else try w.writeAll(dash);
+}
+
+/// Renders the report as the text `/stats` prints.
+///
+/// The header states the source and the path before any number, because the two
+/// ways this report can lie are "the database is stale" and "the database is not
+/// the one you think"; both are visible from the path and neither is visible
+/// from the figures. Filters are echoed for the same reason: a filtered report
+/// that does not say what it filtered reads like a global one.
+pub fn format(alloc: std.mem.Allocator, report: *const Report) ![]u8 {
+    var w = utils.BufWriter.init(alloc);
+    errdefer w.deinit();
+
+    try w.print("📊 **Metrics report** — source: {s}\n", .{report.source.label()});
+    try w.print("Path: `{s}`\n", .{report.path});
+
+    if (report.filter.project_hash != null or report.filter.model != null or
+        report.filter.tool != null or report.filter.since_ms != null)
+    {
+        try w.writeAll("Filters: ");
+        var first = true;
+        if (report.filter.project_hash) |h| {
+            try w.print("{s}project={d}", .{ if (first) "" else ", ", h });
+            first = false;
+        }
+        if (report.filter_model) |m| {
+            try w.print("{s}model={s}", .{ if (first) "" else ", ", m });
+            first = false;
+        }
+        if (report.filter_tool) |t| {
+            try w.print("{s}tool={s}", .{ if (first) "" else ", ", t });
+            first = false;
+        }
+        if (report.filter.since_ms) |s| {
+            try w.print("{s}since={d}", .{ if (first) "" else ", ", s });
+            first = false;
+        }
+        try w.writeAll("\n");
+    }
+
+    if (report.totals.sessions == 0) {
+        // An empty store is a normal state (no backfill, decision 11): say so
+        // instead of rendering five sections of dashes with no explanation.
+        try w.writeAll("\n_No sessions recorded yet._ A fresh store starts empty by design " ++
+            "(no historical backfill, RFC 002 decision 11), so this fills in as runs happen.\n");
+        return w.list.toOwnedSlice(alloc);
+    }
+
+    try w.writeAll("\n**Totals**\n");
+    try w.print("| sessions | turns | acts | errors |\n", .{});
+    try w.writeAll("|---:|---:|---:|---:|\n");
+    try w.print("| {d} | {d} | {d} | ", .{
+        report.totals.sessions,
+        report.totals.turns,
+        report.totals.acts,
+    });
+    try fmtCount(&w, report.totals.errors);
+    try w.writeAll(" (");
+    try fmtPct(&w, report.totals.errorRate());
+    try w.writeAll(") |\n");
+
+    try w.writeAll("\n**Tokens**\n");
+    try w.writeAll("| in | out | cached | reasoning | total | cache hit |\n");
+    try w.writeAll("|---:|---:|---:|---:|---:|---:|\n");
+    try w.writeAll("| ");
+    try fmtOptCount(&w, report.totals.in_tokens);
+    try w.writeAll(" | ");
+    try fmtOptCount(&w, report.totals.out_tokens);
+    try w.writeAll(" | ");
+    try fmtOptCount(&w, report.totals.cached_tokens);
+    try w.writeAll(" | ");
+    try fmtOptCount(&w, report.totals.reasoning_tokens);
+    try w.writeAll(" | ");
+    try fmtOptCount(&w, report.totals.total_tokens);
+    try w.writeAll(" | ");
+    try fmtPct(&w, report.totals.cacheHitRatio());
+    try w.writeAll(" |\n");
+
+    try w.writeAll("\n**Generation latency** (per model)\n");
+    try renderLatencyTable(&w, report.latency.items, true);
+    try w.writeAll("\n**Execution latency** (per backend)\n");
+    try renderLatencyTable(&w, report.latency_exec.items, false);
+
+    try w.writeAll("\n**Top tools** (by calls)\n");
+    if (report.tools.items.len == 0) {
+        try w.print("{s}\n", .{dash});
+    } else {
+        try w.writeAll("| tool | calls | fails | p50 | p95 | max |\n");
+        try w.writeAll("|---|---:|---:|---:|---:|---:|\n");
+        for (report.tools.items) |t| {
+            try w.print("| {s} | {d} | {d} | ", .{ t.tool_name, t.calls, t.failures });
+            try fmtMs(&w, t.p50_ms);
+            try w.writeAll(" | ");
+            try fmtMs(&w, t.p95_ms);
+            try w.writeAll(" | ");
+            try fmtMs(&w, t.max_ms);
+            try w.writeAll(" |\n");
+        }
+    }
+
+    try w.writeAll("\n**Provider errors**\n");
+    if (report.errors.items.len == 0) {
+        try w.print("{s}\n", .{dash});
+    } else {
+        try w.writeAll("| event | name | http | count |\n");
+        try w.writeAll("|---|---|---:|---:|\n");
+        for (report.errors.items) |e| {
+            try w.print("| {s} | ", .{e.event_type});
+            try fmtStr(&w, e.error_name);
+            try w.writeAll(" | ");
+            if (e.http_code) |c| try w.print("{d}", .{c}) else try w.writeAll(dash);
+            try w.print(" | {d} |\n", .{e.count});
+        }
+    }
+
+    return w.list.toOwnedSlice(alloc);
+}
+
+fn renderLatencyTable(w: *utils.BufWriter, rows: []const Latency, with_model: bool) !void {
+    if (rows.len == 0) {
+        // No timed rows at all is not "0 ms": say nothing rather than a table of
+        // dashes, so an untimed store cannot be mistaken for an instant one.
+        try w.print("{s}\n", .{dash});
+        return;
+    }
+    if (with_model) {
+        try w.writeAll("| model | backend | n | p50 | p95 | max |\n");
+        try w.writeAll("|---|---|---:|---:|---:|---:|\n");
+    } else {
+        try w.writeAll("| backend | n | p50 | p95 | max |\n");
+        try w.writeAll("|---|---:|---:|---:|---:|\n");
+    }
+    for (rows) |l| {
+        if (with_model) {
+            try w.writeAll("| ");
+            try fmtStr(w, l.model);
+            try w.writeAll(" | ");
+            try fmtStr(w, l.backend);
+        } else {
+            try w.writeAll("| ");
+            try fmtStr(w, l.backend);
+        }
+        try w.print(" | {d} | ", .{l.n});
+        try fmtMs(w, l.p50_ms);
+        try w.writeAll(" | ");
+        try fmtMs(w, l.p95_ms);
+        try w.writeAll(" | ");
+        try fmtMs(w, l.max_ms);
+        try w.writeAll(" |\n");
+    }
+}

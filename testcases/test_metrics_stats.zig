@@ -447,3 +447,73 @@ test "an empty store renders no percentiles rather than zeros" {
     try std.testing.expectEqual(@as(usize, 0), report.tools.items.len);
     try std.testing.expectEqual(@as(usize, 0), report.errors.items.len);
 }
+
+test "format renders dashes where the store has no data" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var dir_buf: [256]u8 = undefined;
+    const dir = try useTempMiniHome(io, &dir_buf);
+    defer removeTempMiniHome(io, dir);
+
+    try seed(alloc, dir);
+
+    var report = try stats_mod.collectSql(alloc, io, .{});
+    defer report.deinit();
+
+    const text = try stats_mod.format(alloc, &report);
+    defer alloc.free(text);
+
+    // The header names the source and the path before any figure, so a stale
+    // database is visible even when every number below it is plausible.
+    try std.testing.expect(std.mem.indexOf(u8, text, "SQLite") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "metrics.db") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "Totals") != null);
+
+    // Cache hit is 800/1000 over the seeded usage row, rendered as a percentage.
+    try std.testing.expect(std.mem.indexOf(u8, text, "80.0 %") != null);
+    // 1 of 2 acts failed.
+    try std.testing.expect(std.mem.indexOf(u8, text, "50.0 %") != null);
+    // No tool rows were seeded, so the section must read as missing, not as a
+    // zero-latency table.
+    try std.testing.expect(std.mem.indexOf(u8, text, "Top tools") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "| 0 ms") == null);
+}
+
+test "format says a fresh store is empty instead of printing zeros" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var dir_buf: [256]u8 = undefined;
+    const dir = try useTempMiniHome(io, &dir_buf);
+    defer removeTempMiniHome(io, dir);
+
+    {
+        var buf: [512]u8 = undefined;
+        const path = try std.fmt.bufPrint(&buf, "{s}/metrics.db", .{dir});
+        var w = writer_mod.Writer.init(alloc, path) orelse return error.WriterInitFailed;
+        defer w.deinit();
+        w.sessionStarted(.{
+            .session_uid = uid_a,
+            .pid = 100,
+            .project_hash = project_hash,
+            .cwd = "/tmp/proj",
+            .backend = "openai-compat",
+            .model = "gpt-5",
+            .protocol = "responses",
+            .mode = "single_shot",
+            .started_ms = 1_700_000_000_000,
+        });
+    }
+    // Zero sessions is the interesting case, so point the filter at a project
+    // hash nothing owns: the report then has sessions == 0.
+    var report = try stats_mod.collectSql(alloc, io, .{ .project_hash = 99 });
+    defer report.deinit();
+    try std.testing.expectEqual(@as(i64, 0), report.totals.sessions);
+
+    const text = try stats_mod.format(alloc, &report);
+    defer alloc.free(text);
+    try std.testing.expect(std.mem.indexOf(u8, text, "No sessions recorded yet") != null);
+    // No table at all: an empty store must not render a row of zeros.
+    try std.testing.expect(std.mem.indexOf(u8, text, "| 0 |") == null);
+}

@@ -208,3 +208,242 @@ test "filters constrain every figure through the same session join" {
         try std.testing.expectEqual(@as(?i64, null), report.totals.total_tokens);
     }
 }
+
+/// Adds `n` acts to session A with the given `gen_ms` / `exec_ms`, so the
+/// percentile queries have a group large enough for p50/p95 to differ.
+fn seedLatency(alloc: std.mem.Allocator, dir: []const u8, uid: []const u8, first_act: usize, gen: []const u32, exec_ms: []const u32) !void {
+    var buf: [512]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buf, "{s}/metrics.db", .{dir});
+
+    var w = writer_mod.Writer.init(alloc, path) orelse return error.WriterInitFailed;
+    defer w.deinit();
+
+    try std.testing.expectEqual(gen.len, exec_ms.len);
+    for (gen, exec_ms, 0..) |g, e, i| {
+        w.actCompleted(.{
+            .session_uid = uid,
+            .turn_index = 0,
+            .act_id = first_act + i,
+            .ts_ms = 1_700_000_000_000 + @as(i64, @intCast(i)),
+            .delta = .{
+                .act_id = first_act + i,
+                .file_snapshots = &.{},
+                .attempt = 1,
+                .gen_ms = g,
+                .exec_ms = e,
+                .started_ms = 1_700_000_000_000,
+            },
+        });
+    }
+}
+
+test "percentiles are computed over the group, not over the table" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var dir_buf: [256]u8 = undefined;
+    const dir = try useTempMiniHome(io, &dir_buf);
+    defer removeTempMiniHome(io, dir);
+
+    try seed(alloc, dir);
+
+    // Ten acts with known, strictly increasing durations. `seed` already wrote
+    // acts 1 and 2 for session A with gen 800 / NULL and exec 40 / NULL, so the
+    // nine below start at act 10 to keep the arithmetic readable.
+    const gen = [_]u32{ 10, 20, 30, 40, 50, 60, 70, 80, 90 };
+    const exe = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+    try seedLatency(alloc, dir, uid_a, 10, &gen, &exe);
+
+    var report = try stats_mod.collectSql(alloc, io, .{ .project_hash = project_hash });
+    defer report.deinit();
+
+    // One (model, backend) pair: session A is gpt-5 / openai-compat, and
+    // session B (claude-x) owns no acts, so it must not appear at all.
+    try std.testing.expectEqual(@as(usize, 1), report.latency.items.len);
+    const l = report.latency.items[0];
+    try std.testing.expectEqualStrings("gpt-5", l.model.?);
+    try std.testing.expectEqualStrings("openai-compat", l.backend.?);
+    // 10 participating rows: the nine seeded above plus act 1 (gen_ms = 800).
+    try std.testing.expectEqual(@as(i64, 10), l.n);
+    // Ordered 10..90,800 → p50 is the 5th (rn = (10+1)/2 = 5) = 50,
+    // p95 is rn = (10*95+99)/100 = 10 → 800, max is 800. A p95 that picked the
+    // 9th row (90) instead would mean the ceil arithmetic was wrong.
+    try std.testing.expectEqual(@as(?i64, 50), l.p50_ms);
+    try std.testing.expectEqual(@as(?i64, 800), l.p95_ms);
+    try std.testing.expectEqual(@as(?i64, 800), l.max_ms);
+
+    // Execution latency is keyed on the backend alone, so the same 10 rows
+    // collapse into one backend group.
+    try std.testing.expectEqual(@as(usize, 1), report.latency_exec.items.len);
+    const e = report.latency_exec.items[0];
+    try std.testing.expectEqualStrings("openai-compat", e.backend.?);
+    try std.testing.expect(e.model == null);
+    try std.testing.expectEqual(@as(i64, 10), e.n);
+    try std.testing.expectEqual(@as(?i64, 5), e.p50_ms);
+    try std.testing.expectEqual(@as(?i64, 40), e.max_ms);
+}
+
+test "tools table is top-N by calls and counts failures separately" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var dir_buf: [256]u8 = undefined;
+    const dir = try useTempMiniHome(io, &dir_buf);
+    defer removeTempMiniHome(io, dir);
+
+    try seed(alloc, dir);
+
+    {
+        var buf: [512]u8 = undefined;
+        const path = try std.fmt.bufPrint(&buf, "{s}/metrics.db", .{dir});
+        var w = writer_mod.Writer.init(alloc, path) orelse return error.WriterInitFailed;
+        defer w.deinit();
+
+        // Three calls to `bash`, one of which failed, plus a single `read`.
+        const bash = [_]struct { seq: usize, ok: bool, dur: u64 }{
+            .{ .seq = 1, .ok = true, .dur = 100 },
+            .{ .seq = 2, .ok = true, .dur = 300 },
+            .{ .seq = 3, .ok = false, .dur = 200 },
+        };
+        for (bash) |b| {
+            w.toolCompleted(.{
+                .session_uid = uid_a,
+                .turn_index = 0,
+                .act_id = 1,
+                .attempt = 1,
+                .seq = b.seq,
+                .tool_name = "bash",
+                .ok = b.ok,
+                .dur_ms = b.dur,
+                .ts_ms = 1_700_000_000_000,
+            });
+        }
+        w.toolCompleted(.{
+            .session_uid = uid_a,
+            .turn_index = 0,
+            .act_id = 2,
+            .attempt = 1,
+            .seq = 1,
+            .tool_name = "read",
+            .ok = true,
+            .dur_ms = 5,
+            .ts_ms = 1_700_000_000_000,
+        });
+    }
+
+    var report = try stats_mod.collectSql(alloc, io, .{});
+    defer report.deinit();
+
+    try std.testing.expectEqual(@as(usize, 2), report.tools.items.len);
+    // Ordered by call count: bash (3) before read (1).
+    const bash_stat = report.tools.items[0];
+    try std.testing.expectEqualStrings("bash", bash_stat.tool_name);
+    try std.testing.expectEqual(@as(i64, 3), bash_stat.calls);
+    try std.testing.expectEqual(@as(i64, 1), bash_stat.failures);
+    // Ordered 100,200,300 → p50 = 200 (rn = 2), max = 300.
+    try std.testing.expectEqual(@as(?i64, 200), bash_stat.p50_ms);
+    try std.testing.expectEqual(@as(?i64, 300), bash_stat.max_ms);
+    try std.testing.expectEqualStrings("read", report.tools.items[1].tool_name);
+
+    // The `--tool` filter narrows the table without changing its shape.
+    {
+        var filtered = try stats_mod.collectSql(alloc, io, .{ .tool = "read" });
+        defer filtered.deinit();
+        try std.testing.expectEqual(@as(usize, 1), filtered.tools.items.len);
+        try std.testing.expectEqualStrings("read", filtered.tools.items[0].tool_name);
+    }
+}
+
+test "provider errors are grouped by type and code" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var dir_buf: [256]u8 = undefined;
+    const dir = try useTempMiniHome(io, &dir_buf);
+    defer removeTempMiniHome(io, dir);
+
+    try seed(alloc, dir);
+
+    {
+        var buf: [512]u8 = undefined;
+        const path = try std.fmt.bufPrint(&buf, "{s}/metrics.db", .{dir});
+        var w = writer_mod.Writer.init(alloc, path) orelse return error.WriterInitFailed;
+        defer w.deinit();
+
+        var i: usize = 0;
+        while (i < 3) : (i += 1) {
+            w.errRecorded(.{
+                .session_uid = uid_a,
+                .turn_index = 0,
+                .act_id = 1,
+                .attempt = 1,
+                .ts_ms = 1_700_000_000_000,
+                .event_type = "llm_provider_error",
+                .error_name = "rate_limit_exceeded",
+                .http_code = 429,
+                .server_error = null,
+            });
+        }
+        w.errRecorded(.{
+            .session_uid = uid_a,
+            .turn_index = 0,
+            .act_id = 2,
+            .attempt = 1,
+            .ts_ms = 1_700_000_000_000,
+            .event_type = "llm_response_invalid",
+            .error_name = null,
+            .http_code = null,
+            .server_error = null,
+        });
+    }
+
+    var report = try stats_mod.collectSql(alloc, io, .{});
+    defer report.deinit();
+
+    try std.testing.expectEqual(@as(usize, 2), report.errors.items.len);
+    const top = report.errors.items[0];
+    try std.testing.expectEqualStrings("llm_provider_error", top.event_type);
+    try std.testing.expectEqual(@as(i64, 3), top.count);
+    try std.testing.expectEqual(@as(?i64, 429), top.http_code);
+    try std.testing.expectEqualStrings("rate_limit_exceeded", top.error_name.?);
+}
+
+test "an empty store renders no percentiles rather than zeros" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var dir_buf: [256]u8 = undefined;
+    const dir = try useTempMiniHome(io, &dir_buf);
+    defer removeTempMiniHome(io, dir);
+
+    // Only a session row: no acts, no tools, no errors. Every aggregate list
+    // must be empty and no figure may read as a healthy 0 ms.
+    {
+        var buf: [512]u8 = undefined;
+        const path = try std.fmt.bufPrint(&buf, "{s}/metrics.db", .{dir});
+        var w = writer_mod.Writer.init(alloc, path) orelse return error.WriterInitFailed;
+        defer w.deinit();
+        w.sessionStarted(.{
+            .session_uid = uid_a,
+            .pid = 100,
+            .project_hash = project_hash,
+            .cwd = "/tmp/proj",
+            .backend = "openai-compat",
+            .model = "gpt-5",
+            .protocol = "responses",
+            .mode = "single_shot",
+            .started_ms = 1_700_000_000_000,
+        });
+    }
+
+    var report = try stats_mod.collectSql(alloc, io, .{});
+    defer report.deinit();
+
+    try std.testing.expectEqual(@as(i64, 1), report.totals.sessions);
+    try std.testing.expectEqual(@as(i64, 0), report.totals.acts);
+    try std.testing.expectEqual(@as(?f64, null), report.totals.errorRate());
+    try std.testing.expectEqual(@as(usize, 0), report.latency.items.len);
+    try std.testing.expectEqual(@as(usize, 0), report.latency_exec.items.len);
+    try std.testing.expectEqual(@as(usize, 0), report.tools.items.len);
+    try std.testing.expectEqual(@as(usize, 0), report.errors.items.len);
+}

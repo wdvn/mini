@@ -105,6 +105,9 @@ pub const ToolStat = struct {
     tool_name: []const u8 = "",
     calls: i64 = 0,
     failures: i64 = 0,
+    /// Rows that carried a duration. A tool whose calls were never timed has
+    /// `n = 0` and null percentiles, which is different from being fast.
+    n: i64 = 0,
     p50_ms: ?i64 = null,
     p95_ms: ?i64 = null,
     max_ms: ?i64 = null,
@@ -128,22 +131,27 @@ pub const Report = struct {
     filter_model: ?[]u8 = null,
     filter_tool: ?[]u8 = null,
     totals: Totals = .{},
+    /// Generation latency, one row per `(model, backend)` pair.
     latency: std.ArrayList(Latency) = .empty,
-    latency_backend: std.ArrayList(Latency) = .empty,
+    /// Execution latency per backend (`act.exec_ms`), not generation.
+    latency_exec: std.ArrayList(Latency) = .empty,
     tools: std.ArrayList(ToolStat) = .empty,
     errors: std.ArrayList(ProviderError) = .empty,
 
     pub fn deinit(self: *Report) void {
         const a = self.alloc;
-        for (self.latency.items) |l| if (l.model) |m| a.free(m);
-        for (self.latency_backend.items) |l| if (l.backend) |b| a.free(b);
+        for (self.latency.items) |l| {
+            if (l.model) |m| a.free(m);
+            if (l.backend) |b| a.free(b);
+        }
+        for (self.latency_exec.items) |l| if (l.backend) |b| a.free(b);
         for (self.tools.items) |t| a.free(t.tool_name);
         for (self.errors.items) |e| {
             a.free(e.event_type);
             if (e.error_name) |n| a.free(n);
         }
         self.latency.deinit(a);
-        self.latency_backend.deinit(a);
+        self.latency_exec.deinit(a);
         self.tools.deinit(a);
         self.errors.deinit(a);
         if (self.filter_model) |m| a.free(m);
@@ -250,6 +258,10 @@ pub fn collectSql(alloc: std.mem.Allocator, io: std.Io, filter: Filter) !Report 
     if (filter.tool) |t| report.filter_tool = try alloc.dupe(u8, t);
 
     try collectTotals(&db, alloc, &report);
+    try collectLatency(&db, alloc, &report);
+    try collectExecLatency(&db, alloc, &report);
+    try collectTools(&db, alloc, &report);
+    try collectErrors(&db, alloc, &report);
     return report;
 }
 
@@ -330,4 +342,186 @@ fn collectTotals(db: *db_mod.Db, alloc: std.mem.Allocator, report: *Report) !voi
         report.totals.reasoning_tokens = ctx.v[3];
         report.totals.total_tokens = ctx.v[4];
     }
+}
+
+/// Generation latency per `(model, backend)` and execution latency per backend.
+///
+/// Two tables rather than one, because they answer different questions: "which
+/// model is slow to think" is a `(model, backend)` pair, while "which transport
+/// is slow to execute tools" is a backend property that would otherwise repeat
+/// once per model it served.
+///
+/// Percentiles come from `ROW_NUMBER()` over the ordered group, not from
+/// pulling every row into Zig: the whole point of moving these numbers into
+/// SQLite is that a p95 is an index scan, not a full materialisation. SQLite has
+/// no `PERCENTILE_CONT`, and the RFC forbids FTS5 but says nothing about window
+/// functions — `ROW_NUMBER()` is compiled in by default.
+///
+/// `gen_ms` must be non-NULL to participate: a delta-less failure (D1) has no
+/// generation duration, and folding those rows in as 0 would drag every
+/// percentile toward zero. The `n` column reports the participating rows so a
+/// p50 over 3 samples is visibly different from one over 3,000.
+fn collectLatency(db: *db_mod.Db, alloc: std.mem.Allocator, report: *Report) !void {
+    const w = baseWhere(report.filter);
+
+    var buf: [1536]u8 = undefined;
+    const sql = try std.fmt.bufPrint(&buf,
+        "WITH g AS (" ++
+            "  SELECT s.model AS c0, s.backend AS c1, a.gen_ms AS v " ++
+            "  FROM act a JOIN session s ON s.session_uid = a.session_uid " ++
+            "  WHERE {s} AND a.gen_ms IS NOT NULL" ++
+            "), r AS (" ++
+            "  SELECT c0, c1, v, " ++
+            "         ROW_NUMBER() OVER (PARTITION BY c0, c1 ORDER BY v) AS rn, " ++
+            "         COUNT(*) OVER (PARTITION BY c0, c1) AS n " ++
+            "  FROM g" ++
+            ") " ++
+            "SELECT c0, c1, MAX(n) AS n, " ++
+            "       MAX(CASE WHEN rn = (n + 1) / 2 THEN v END) AS p50, " ++
+            "       MAX(CASE WHEN rn = (n * 95 + 99) / 100 THEN v END) AS p95, " ++
+            "       MAX(v) AS mx " ++
+            "FROM r GROUP BY c0, c1 ORDER BY MAX(n) DESC;", .{w.sql()});
+
+    const Ctx = struct {
+        list: *std.ArrayList(Latency),
+        alloc: std.mem.Allocator,
+        fn each(self: *@This(), r: *db_mod.RowReader) anyerror!void {
+            // Both labels are duplicated out of SQLite's row buffer: they are
+            // dead after the next `step()`, and this list outlives the scan.
+            try self.list.append(self.alloc, .{
+                .model = try r.textDupe(0),
+                .backend = try r.textDupe(1),
+                .n = r.int(2),
+                .p50_ms = r.intOpt(3),
+                .p95_ms = r.intOpt(4),
+                .max_ms = r.intOpt(5),
+            });
+        }
+    };
+    var ctx = Ctx{ .list = &report.latency, .alloc = alloc };
+    try db.queryEach(sql, w.binds(), alloc, &ctx, Ctx.each);
+}
+
+/// Execution latency per backend, which `act.exec_ms` bounds.
+fn collectExecLatency(db: *db_mod.Db, alloc: std.mem.Allocator, report: *Report) !void {
+    const w = baseWhere(report.filter);
+    var buf: [1536]u8 = undefined;
+    const sql = try std.fmt.bufPrint(&buf,
+        "WITH g AS (" ++
+            "  SELECT s.backend AS c0, a.exec_ms AS v " ++
+            "  FROM act a JOIN session s ON s.session_uid = a.session_uid " ++
+            "  WHERE {s} AND a.exec_ms IS NOT NULL" ++
+            "), r AS (" ++
+            "  SELECT c0, v, ROW_NUMBER() OVER (PARTITION BY c0 ORDER BY v) AS rn, " ++
+            "         COUNT(*) OVER (PARTITION BY c0) AS n FROM g" ++
+            ") " ++
+            "SELECT c0, MAX(n), MAX(CASE WHEN rn = (n + 1) / 2 THEN v END), " ++
+            "       MAX(CASE WHEN rn = (n * 95 + 99) / 100 THEN v END), MAX(v) " ++
+            "FROM r GROUP BY c0 ORDER BY MAX(n) DESC;", .{w.sql()});
+
+    const Ctx = struct {
+        list: *std.ArrayList(Latency),
+        alloc: std.mem.Allocator,
+        fn each(self: *@This(), r: *db_mod.RowReader) anyerror!void {
+            try self.list.append(self.alloc, .{
+                .backend = try r.textDupe(0),
+                .n = r.int(1),
+                .p50_ms = r.intOpt(2),
+                .p95_ms = r.intOpt(3),
+                .max_ms = r.intOpt(4),
+            });
+        }
+    };
+    var ctx = Ctx{ .list = &report.latency_exec, .alloc = alloc };
+    try db.queryEach(sql, w.binds(), alloc, &ctx, Ctx.each);
+}
+
+/// Top tools by call count, with their own latency percentiles.
+///
+/// A `--tool` filter is an equality on the tool name, applied here rather than
+/// in `baseWhere` because `tool` is the only table that has the column. It is
+/// still part of the shared filter set, so the totals and latency figures a
+/// filtered report prints stay consistent with the tool table beside them.
+///
+/// `LIMIT 10` is in the SQL, not in the renderer: the table is meant to answer
+/// "which tool is the problem", which is a top-N question by definition, and an
+/// unbounded scan would materialise a row per tool name ever called.
+fn collectTools(db: *db_mod.Db, alloc: std.mem.Allocator, report: *Report) !void {
+    const w = baseWhere(report.filter);
+    var buf: [1536]u8 = undefined;
+
+    var tool_clause: []const u8 = "";
+    var binds_buf: [8]db_mod.Param = undefined;
+    var n_binds: usize = 0;
+    for (w.binds()) |p| {
+        binds_buf[n_binds] = p;
+        n_binds += 1;
+    }
+    if (report.filter.tool) |t| {
+        tool_clause = " AND tl.tool_name = ?";
+        binds_buf[n_binds] = .{ .text = t };
+        n_binds += 1;
+    }
+
+    const sql = try std.fmt.bufPrint(&buf,
+        "WITH g AS (" ++
+            "  SELECT tl.tool_name AS name, tl.dur_ms AS v, tl.ok AS ok " ++
+            "  FROM tool tl JOIN session s ON s.session_uid = tl.session_uid " ++
+            "  WHERE {s}{s}" ++
+            "), r AS (" ++
+            "  SELECT name, v, ok, ROW_NUMBER() OVER (PARTITION BY name ORDER BY v) AS rn, " ++
+            "         COUNT(*) OVER (PARTITION BY name) AS n FROM g" ++
+            ") " ++
+            "SELECT name, COUNT(*) AS calls, SUM(CASE WHEN ok = 0 THEN 1 ELSE 0 END) AS fails, " ++
+            "       MAX(n), MAX(CASE WHEN rn = (n + 1) / 2 THEN v END), " ++
+            "       MAX(CASE WHEN rn = (n * 95 + 99) / 100 THEN v END), MAX(v) " ++
+            "FROM r GROUP BY name ORDER BY calls DESC, max(v) DESC LIMIT 10;", .{ w.sql(), tool_clause });
+
+    const Ctx = struct {
+        list: *std.ArrayList(ToolStat),
+        alloc: std.mem.Allocator,
+        fn each(self: *@This(), r: *db_mod.RowReader) anyerror!void {
+            try self.list.append(self.alloc, .{
+                .tool_name = (try r.textDupe(0)) orelse try self.alloc.dupe(u8, ""),
+                .calls = r.int(1),
+                .failures = r.int(2),
+                .n = r.int(3),
+                .p50_ms = r.intOpt(4),
+                .p95_ms = r.intOpt(5),
+                .max_ms = r.intOpt(6),
+            });
+        }
+    };
+    var ctx = Ctx{ .list = &report.tools, .alloc = alloc };
+    try db.queryEach(sql, binds_buf[0..n_binds], alloc, &ctx, Ctx.each);
+}
+
+/// Provider failures grouped by `(event_type, error_name, http_code)`.
+///
+/// This is the one table fed by `err` alone, so it is the one figure that
+/// survives D1's fix being reverted — which is exactly why the Phase 2.A probe
+/// asserted `act=1 err=1` and not just `err=1`.
+fn collectErrors(db: *db_mod.Db, alloc: std.mem.Allocator, report: *Report) !void {
+    const w = baseWhere(report.filter);
+    var buf: [1536]u8 = undefined;
+    const sql = try std.fmt.bufPrint(&buf,
+        "SELECT e.event_type, e.error_name, e.http_code, COUNT(*) AS c " ++
+            "FROM err e JOIN session s ON s.session_uid = e.session_uid " ++
+            "WHERE {s} GROUP BY e.event_type, e.error_name, e.http_code " ++
+            "ORDER BY c DESC LIMIT 20;", .{w.sql()});
+
+    const Ctx = struct {
+        list: *std.ArrayList(ProviderError),
+        alloc: std.mem.Allocator,
+        fn each(self: *@This(), r: *db_mod.RowReader) anyerror!void {
+            try self.list.append(self.alloc, .{
+                .event_type = (try r.textDupe(0)) orelse try self.alloc.dupe(u8, ""),
+                .error_name = try r.textDupe(1),
+                .http_code = r.intOpt(2),
+                .count = r.int(3),
+            });
+        }
+    };
+    var ctx = Ctx{ .list = &report.errors, .alloc = alloc };
+    try db.queryEach(sql, w.binds(), alloc, &ctx, Ctx.each);
 }

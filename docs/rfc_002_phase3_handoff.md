@@ -1,11 +1,9 @@
-# RFC 002 — handoff note (Phase 2.0 & 2.A done, next is 2.1)
+# RFC 002 — handoff note (Phase 2.1 done, next is 2.2)
 
-Working state as of commit `022a97d` on branch `pr/rfc002-metrics-sqlite`
-(2 commits ahead of `origin/pr/rfc002-metrics-sqlite`, not pushed).
-
-This is a scratch note for resuming work, not part of the RFC. The authoritative
-design lives in `rfc_002_sqlite_metrics_proposal.md`; this file records only what
-was verified, what was surprising, and what to do next.
+Working state as of branch `pr/rfc002-metrics-sqlite`. This is a scratch note for
+resuming work, not part of the RFC. The authoritative design lives in
+`rfc_002_sqlite_metrics_proposal.md`; this file records only what was verified,
+what was surprising, and what to do next.
 
 ## Where things stand
 
@@ -13,69 +11,83 @@ was verified, what was surprising, and what to do next.
 |---|---|
 | Phase 0 (telemetry contract) | merged |
 | Phase 1 (SQLite shadow write) | merged (`eec2ab4`) |
-| Phase 2.0 (`file_snapshot`, schema v2) | **done** (`1b5c96d`) |
-| Phase 2.A (write-path defects, schema v3) | **done** (`022a97d`) |
-| Phase 2.1 (`stats` + `/stats`) | **next — not started** |
-| Phase 2.2 (`list`/`detail` from SQL) | not started |
+| Phase 2.0 (`file_snapshot`, schema v2) | done (`1b5c96d`) |
+| Phase 2.A (write-path defects, schema v3) | done (`022a97d`) |
+| Phase 2.1 (`stats` + `/stats` + JSONL fallback) | **done** — 6 commits |
+| Phase 2.2 (`list`/`detail` from SQL) | **next — not started** |
 | Phase 3 (flip the default) | not started; must stay last |
 
-Suite at `022a97d`: `zig build test` → 53/53 steps, 614/618 tests (4 skipped, 0 failed).
-`zig build test-metrics` → 16/16.
+Suite: `zig build test-metrics` → 29/29, no leaks, no logged errors.
+`zig build test-unit` → 625/631 (4 skipped, 2 failed); **both failures are
+pre-existing on `main`** — `test_skills_lazy_index.issue9` (the compact index
+exceeds its 2560 B budget) and `runtime.process_manager.test.killJob` (needs a
+real background process). Neither touches a file this branch modifies; confirmed
+by running `test-unit` on `main` at the merge base and getting the same two.
 
-## What was fixed in 2.A (do not regress)
+## What landed in 2.1
 
-- **D1** — `act_failed`/`act_cancelled` arrive with `delta = null`; they used to be dropped
-  from *both* `act` and `err`. Now `Writer.actEndedWithoutDelta` writes a sparse `act` row and
-  `err` gets the detail as well.
-- **D2** — `last_act_exec_ms` is reset per act, so a tool-less act stores NULL rather than the
-  previous act's duration.
-- **D3** — `DeltaUsage.total_tokens` carries the wire value; the writer binds it verbatim and
-  only synthesises `in + out` when the provider sends 0.
-- **Schema v3** — `act.started_ms` and `plan_event.event_type`. Migration step is guarded by
-  `hasColumn` because the `ALTER TABLE`s are not idempotent.
-- **`closed_ms`** — now written from `Sink.deinit`.
+- `db.zig`: `Param`, `queryRow`, `queryEach`, `RowReader` (with explicit
+  `intOpt`/`textOpt` so NULL and zero stay distinguishable).
+- `stats.zig`: `collectTotals`, `collectLatency`, `collectExecLatency`,
+  `collectTools`, `collectErrors`, `format`, `parseSince`, `collectJsonl`.
+- `session_diagnostics`: operation `stats`.
+- REPL: `/stats [--project|--model|--tool|--since]`.
+
+Live check on a real run: 9 `gen_ms` samples → SQL returned
+`p50 = 6025 / p95 = 11064 / max = 11064`, exactly matching a hand computation;
+`sum(is_error) = 1`, which is D1's fix holding on a real failed act.
 
 ## Traps that already cost time (read before touching this code)
 
-1. **`act_started` must not become a row.** It is the most frequent event and looks like the
-   obvious source for `started_ms`, but it carries no `attempt`; inserting on it fabricates an
-   attempt-1 row for every retry (the collision class decision 12 exists to prevent). The
-   timestamp rides on `StateDelta.started_ms`, and the sink remembers the last `act_started` so
-   a delta-less failure can still recover its start time.
-2. **`Sink.deinit` must not read `journal.session_uid`.** `AgentLoop.deinit` frees the journal
-   *before* the sink, so that pointer is freed memory and the UPDATE silently matches zero rows.
-   The sink keeps its own copy, captured from the first event. There is a test that drives this
-   exact teardown order.
-3. **A test that opens `~/.mini/metrics.db` is not hermetic.** It makes the result depend on the
-   developer's schema version; a v3 file fails a v2-mode build with `SchemaTooNew`. Redirect
-   `MINI_HOME` (and remember `sqlite3_open_v2` will not create the directory).
-4. **Any `Sink` that receives an event must be `deinit`ed**, or the captured uid shows up as a
-   leak under `testing.allocator`.
-5. **`plan_event == 0` is a valid state** on a run that never produced a plan.
+1. **`act_started` must not become a row** (Phase 2.A). It carries no `attempt`;
+   inserting on it fabricates an attempt-1 row per retry.
+2. **`Sink.deinit` must not read `journal.session_uid`** — `AgentLoop.deinit`
+   frees the journal first. The sink keeps its own copy.
+3. **A test that opens `~/.mini/metrics.db` is not hermetic.** Redirect
+   `MINI_HOME`; `sqlite3_open_v2` will not create the directory.
+4. **`openDir` resolves relative to its handle.** `MINI_HOME` is absolute, so the
+   JSONL fallback must use `openDirAbsolute` or it silently reads nothing.
+5. **`utils.readAll` errors on `EndOfStream`.** Stat the file and size the buffer
+   exactly; a larger buffer fails outright.
+6. **`Report.deinit` owns every text column.** Never alias `filter_model` into a
+   report field — that is a double free.
+7. **`StringHashMapUnmanaged` frees neither keys nor values.** Any map that
+   inserts duped keys must walk `keyIterator()` in `deinit`.
+8. **`since_ms = 0` means "no constraint"**, so `parseSince` returns null on a
+   malformed spec rather than 0 — otherwise a typo widens the report to all
+   history.
+9. **Never compare a SQL aggregate against JSONL line counts.** A subagent's act
+   is on disk twice (`MINI_PARENT_JOURNAL`). Key on `session_uid`.
 
-## What to do next (2.1)
+## What to do next (2.2)
 
-`session_diagnostics.stats` + a `/stats` REPL command. Constraints that are already decided:
+Serve `list` / `detail` from SQL with the current JSONL scan retained as
+fallback. Hard constraints already decided:
 
-- **Acceptance is keyed on `session_uid`, never on JSONL line counts.** A subagent's events
-  appear once in its own journal and again in the parent via `MINI_PARENT_JOURNAL`, so line
-  counts double-count while `session_uid` keys do not.
-- The database starts **empty** (no backfill, decision 11), so a first report will look thin
-  until some real runs accumulate. That is intended, not a bug.
-- `db.zig` has no multi-row read API yet — only `queryInt`/`queryText` (first column of the
-  first row). A `SELECT` that iterates rows has to be added before aggregates can be rendered.
-- `test-metrics` is the right place for the query tests; it runs without Node or a mock server.
+- **`detail`'s thinking profile must keep reading JSONL** until it has a SQL
+  source. `computeThinkingProfile` needs `act_started` +
+  `llm_generation_ended` + `act_completed`; only `act_completed` has a mirror,
+  so a ported `detail` that silently drops the section would be a regression
+  disguised as a port (RFC decision 20).
+- `detail`'s plan section has a SQL source now (`plan_event`, written in 2.A.6),
+  but `plan_event == 0` remains a valid state.
+- `list` maps well to `session` + `turn` + `act` (state can come from the last
+  act's `is_error`/`ts_ms`), but "is the PID alive" is a `kill(pid, 0)` probe, not
+  a database question — keep that from `checkIsAlive`.
 
 Useful checks while working:
 
 ```bash
-zig build test-metrics --summary all      # write-path + schema tests
-zig build test --summary all              # everything (53 steps)
+zig build test-metrics --summary all      # 29/29
+zig build test-unit --summary all         # 625/631, 2 pre-existing failures
 MINI_HOME=/tmp/mh_x ./zig-out/bin/mini -e "run: echo ok"
 python3 -c "import sqlite3;c=sqlite3.connect('/tmp/mh_x/metrics.db');print(c.execute('pragma user_version').fetchone())"
 ```
 
-## Unrelated issue noticed, deliberately not fixed
+Note: the `session_diagnostics` tool is denied by policy inside a nested agent
+run, so end-to-end checks of `stats` are done by querying `metrics.db` directly.
 
-Piping a prompt into the REPL fails with `error: NotATerminal`. It reproduces identically on the
-pre-change baseline, so it is not a Phase 2 regression and was left alone.
+## Unrelated issues noticed, deliberately not fixed
+
+- Piping a prompt into the REPL fails with `error: NotATerminal` (pre-existing).
+- `test_skills_lazy_index.issue9` and `process_manager.killJob` fail on `main`.

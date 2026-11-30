@@ -684,6 +684,59 @@ issue, not a Phase 2 regression.
 | 2.1 | `session_diagnostics.stats` + `/stats` with JSONL fallback | aggregate keyed on `session_uid` equals the Phase 1 shadow check; a JSONL line-count comparison is **not** the acceptance criterion (see subagent note) |
 | 2.2 | `list` / `detail` served from SQL, JSONL retained as fallback | same output as today for an existing PID, including the plan and thinking-profile sections |
 
+#### Phase 2.1 outcome (implemented & verified)
+
+`/stats` is served from `metrics.db`, with the journals as a fallback that
+renders the *same* report from the *same* numbers.
+
+| Step | Status | Evidence |
+|---|---|---|
+| 2.1.1 | done | `db.zig` gained `Param` / `queryRow` / `queryEach` / `RowReader`. Two ownership traps documented: `queryRow` finalises before returning (so `text()` is dead at the call site) and even inside `queryEach` a borrowed slice dies at the next `step()`. |
+| 2.1.2 | done | `stats.collectTotals` — sessions / turns / acts / errors and the five token sums, four statements rather than one join, because each has a different granularity. |
+| 2.1.3 | done | `collectLatency` / `collectExecLatency` / `collectTools` / `collectErrors`, percentiles as `ROW_NUMBER()` offsets (`p50 = (n+1)/2`, `p95 = ceil(0.95 n)`) so no extension is needed. |
+| 2.1.4 | done | `stats.format` renders markdown; `—` wherever a figure is null, and a store with zero sessions explains itself instead of printing zeros. |
+| 2.1.5 | done | `session_diagnostics` operation `stats` with `model` / `tool` / `project_hash` / `since` (`30s`/`90m`/`24h`/`7d`/`2w`). |
+| 2.1.6 | done | `/stats [--project|--model|--tool|--since]` in the REPL, with an unknown flag reported rather than silently dropped. |
+| 2.1.7 | done | `collectJsonl`: the same `Report` from the journals, deduplicated on `(session_uid, turn, act, attempt)` — the acceptance rule of this phase. |
+
+Live verification against a real run (`protocol=responses`, 10 acts, 1 failure,
+4 distinct tools): the SQL percentile for `gen_ms` over 9 samples returned
+`p50 = 6025 / p95 = 11064 / max = 11064`, matching a hand computation from the
+same rows exactly, and `sum(is_error) = 1` confirms D1's fix holds on a real
+failed act rather than only in the probe.
+
+Six defects, all found by running the code:
+
+1. **`openDir` resolves relative to the handle it is called on.** An absolute
+   `MINI_HOME` therefore opened nothing and the fallback reported an empty store —
+   indistinguishable from "no journals". `openDirAbsolute` is required.
+2. **`utils.readAll` treats `EndOfStream` as an error**, so it needs the exact
+   size up front; a buffer larger than the file fails outright. `analyzeJournal`
+   already stats before reading for this reason.
+3. **`Report.deinit` double-freed `filter_model`** when the report aliased the
+   filter's buffer into `latency_exec.backend`. Execution latency is now grouped
+   per model with its own duped label.
+4. **`StringHashMapUnmanaged` frees neither keys nor values.** Every map inserts
+   duped keys, so `deinit` walks the key iterators; this only showed under
+   `DebugAllocator`.
+5. **`parseSince` must not return 0 on a malformed spec.** `since_ms = 0` is this
+   module's encoding for "no constraint", so a mis-parse would widen the report
+   to all history — the opposite of the flag. Unit suffixes are mandatory.
+6. **A `7d` bound legitimately excludes the test's own fixtures.** The first
+   version of the test expected totals through the bound; the filter was right
+   and the expectation was wrong.
+
+Suite: `test-metrics` **29/29** (12 added in `test_metrics_stats.zig`), no leaks,
+no logged errors. Full `zig build test-unit`: 625/631 (4 skipped, 2 failed) —
+both failures (`test_skills_lazy_index.issue9`, `process_manager.killJob`) are
+present on `main` at the merge base and touch files this branch does not modify.
+
+Deliberately not done here: `/stats` does **not** fall back by scanning a single
+journal for `list`/`detail`-style output. An aggregate computed from one file
+would look global while being scoped to whatever journal happened to be newest;
+rendering the journals in full, deduplicated, is the honest version, and that is
+what 2.1.7 does.
+
 **2.2's hard constraint:** `detail` currently renders a *thinking profile* computed by
 `computeThinkingProfile` from `act_started` + `llm_generation_ended` + `act_completed` timestamps.
 Until 2.A.4 and the `llm_generation_ended` mirror land, that profile has no SQL source and 2.2

@@ -44,14 +44,19 @@ pub const PlanMetadata = struct {
 
 /// Persistent storage for plans using CAS.
 pub const PlanStore = struct {
-    cas: *CAS,
+    /// CAS is stored by value: `AgentLoop` is returned by value from its
+    /// `init`, so any `*CAS` captured during construction dangles once the
+    /// caller stores the struct elsewhere. `CAS` owns only `{alloc, dir_path}`
+    /// and holds no self-referential state, so a copy is safe and was the
+    /// fix for the segfault on the first `save()`.
+    cas: CAS,
     alloc: Allocator,
     io: std.Io,
     plans_dir: []u8,
     metadata_file_path: []u8,
 
     /// Initialize plan store at the specified directory.
-    pub fn init(alloc: Allocator, io: std.Io, cas: *CAS, plans_dir: []const u8) !PlanStore {
+    pub fn init(alloc: Allocator, io: std.Io, cas: CAS, plans_dir: []const u8) !PlanStore {
         const dir_dup = try alloc.dupe(u8, plans_dir);
         errdefer alloc.free(dir_dup);
 
@@ -320,7 +325,7 @@ test "PlanStore - save and restore" {
     var cas = try CAS.init(alloc, std.testing.io, dir);
     defer cas.deinit();
 
-    var store = try PlanStore.init(alloc, std.testing.io, &cas, dir);
+    var store = try PlanStore.init(alloc, std.testing.io, cas, dir);
     defer store.deinit();
 
     var plan = try Plan.init(alloc, "Test plan", 0x1234);

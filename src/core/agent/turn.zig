@@ -128,7 +128,33 @@ pub fn resolveTurnToolDefinitionsInner(
     user_text: []const u8,
     deferred: bool,
 ) []const proto.ToolDefinition {
-    const raw_tool_defs = switch (self.config.execution_mode) {
+    var raw_tool_defs = computeRawToolDefs(self, turn_alloc, user_text, deferred);
+
+    if (self.plan.getToolHint()) |hint| {
+        if (deferred) {
+            // Promote the hinted tool, then rebuild the list once. This must
+            // NOT recurse into the resolver: `promoteTool` is a no-op for
+            // essential tools (e.g. `bash`), so `getToolHint()` keeps returning
+            // the hint and the rebuild recursed until stack overflow (the crash
+            // surfaced as a fault inside `std.process.Environ.get`).
+            tools_mod.promoteTool(hint);
+            raw_tool_defs = computeRawToolDefs(self, turn_alloc, user_text, true);
+        }
+        return tools_mod.filterDefinitionsForPlan(turn_alloc, raw_tool_defs, hint);
+    }
+    return raw_tool_defs;
+}
+
+/// Build the unfiltered tool list for this act. Split out of
+/// `resolveTurnToolDefinitionsInner` so the plan-hint path can rebuild the list
+/// after promoting a tool without recursing back through the hint logic.
+fn computeRawToolDefs(
+    self: *AgentLoop,
+    turn_alloc: std.mem.Allocator,
+    user_text: []const u8,
+    deferred: bool,
+) []const proto.ToolDefinition {
+    return switch (self.config.execution_mode) {
         .codeact => blk: {
             var list = std.ArrayListUnmanaged(proto.ToolDefinition).empty;
             for (&tools_mod.definitions) |td| {
@@ -157,15 +183,6 @@ pub fn resolveTurnToolDefinitionsInner(
         else
             tools_mod.getRelevantDefinitions(turn_alloc, user_text),
     };
-
-    if (self.plan.getToolHint()) |hint| {
-        if (deferred) {
-            tools_mod.promoteTool(hint);
-            return resolveTurnToolDefinitionsInner(self, turn_alloc, user_text, true);
-        }
-        return tools_mod.filterDefinitionsForPlan(turn_alloc, raw_tool_defs, hint);
-    }
-    return raw_tool_defs;
 }
 
 fn ensureJournalAndSnapshotTracker(self: *AgentLoop) void {

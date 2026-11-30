@@ -46,6 +46,8 @@ pub const watchdog_supervisor_system_prompt = root.watchdog_supervisor_system_pr
 pub const watchdog_supervisor_decision_prompt_fmt = root.watchdog_supervisor_decision_prompt_fmt;
 
 // plan re-exports
+pub const plan_wire_format_spec = root.plan_wire_format_spec;
+pub const plan_wire_format_reminder = root.plan_wire_format_reminder;
 pub const plan_drift_advisory_prefix = root.plan_drift_advisory_prefix;
 pub const plan_replan_suggestion_fmt = root.plan_replan_suggestion_fmt;
 pub const progress_checkpoint_header_fmt = root.progress_checkpoint_header_fmt;

@@ -48,6 +48,8 @@ pub const watchdog_supervisor_system_prompt = watchdog.watchdog_supervisor_syste
 pub const watchdog_supervisor_decision_prompt_fmt = watchdog.watchdog_supervisor_decision_prompt_fmt;
 
 // plan.zig re-exports
+pub const plan_wire_format_spec = plan.plan_wire_format_spec;
+pub const plan_wire_format_reminder = plan.plan_wire_format_reminder;
 pub const plan_drift_advisory_prefix = plan.plan_drift_advisory_prefix;
 pub const plan_replan_suggestion_fmt = plan.plan_replan_suggestion_fmt;
 pub const progress_checkpoint_header_fmt = plan.progress_checkpoint_header_fmt;

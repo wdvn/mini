@@ -71,6 +71,9 @@ pub const PlanState = struct {
     plan_drift_score: f64 = 0.0,
     /// Enable structured planning (config-gated; default: true, overridable via /plan).
     enable_structured_planning: bool = true,
+    /// Fnv1a_64 hash of the current turn's user request. Plans parsed during
+    /// this turn adopt it so save and restore hash the same string (D3).
+    request_hash: u64 = 0,
 
     // -- Progress tracking --
 
@@ -84,16 +87,26 @@ pub const PlanState = struct {
         alloc: Allocator,
         io: std.Io,
         config: *const config_mod.Config,
-        cas_ptr: *cas_mod.CAS,
+        cas: cas_mod.CAS,
     ) PlanState {
         var plan_store_ptr: ?*plan_store_mod.PlanStore = null;
         if (config.enable_structured_planning) {
             var plans_path_buf: [512]u8 = undefined;
             const home_dir = utils.getEnvSlice("HOME") orelse ".";
-            const plans_dir = config.plans_dir orelse (std.fmt.bufPrint(&plans_path_buf, "{s}/.mini/plans", .{home_dir}) catch ".mini/plans");
+            // Prefer an explicit plans_dir, then MINI_HOME (the config root,
+            // matching the CAS/memory/tasks stores), and only then
+            // "<HOME>/.mini/plans". Resolving straight from HOME ignored
+            // MINI_HOME, so tests and any relocated install wrote plans into
+            // the real user directory instead of the overridden root.
+            const plans_dir = config.plans_dir orelse blk: {
+                if (utils.getEnvSlice("MINI_HOME")) |mh| {
+                    break :blk std.fmt.bufPrint(&plans_path_buf, "{s}/.mini/plans", .{mh}) catch ".mini/plans";
+                }
+                break :blk std.fmt.bufPrint(&plans_path_buf, "{s}/.mini/plans", .{home_dir}) catch ".mini/plans";
+            };
             const store = alloc.create(plan_store_mod.PlanStore) catch null;
             if (store) |st| {
-                if (plan_store_mod.PlanStore.init(alloc, io, cas_ptr, plans_dir)) |val| {
+                if (plan_store_mod.PlanStore.init(alloc, io, cas, plans_dir)) |val| {
                     st.* = val;
                     plan_store_ptr = st;
                     main.stderrPrint("[agent] Plan Store initialized at: {s}\n", .{plans_dir});
@@ -133,6 +146,10 @@ pub const PlanState = struct {
             p.deinit(self.alloc);
         }
         self.current_plan = plan;
+        // D3: `parser.zig` hashed the plan's own `task` field while restore
+        // hashed the user prompt, so a restore could never match. Adopt the
+        // turn's request hash when one is known.
+        if (self.request_hash != 0) self.current_plan.?.request_hash = self.request_hash;
         self.plan_ctx = .{};
         self.plan_drift_score = 0.0;
         self.plan_active = true;
@@ -255,7 +272,7 @@ pub const PlanState = struct {
 
         // If structured planning is enabled, attempt to parse structured plan from summary
         if (self.enable_structured_planning and self.current_plan == null) {
-            if (plan_parser.extractStructuredPlan(summary, self.alloc) catch null) |plan| {
+            if (self.tryExtractPlan(summary, "plan summary")) |plan| {
                 if (plan.stepCount() > 0) {
                     self.setStructuredPlan(plan);
                 } else {
@@ -311,13 +328,30 @@ pub const PlanState = struct {
     // Plan detection in response text
     // -----------------------------------------------------------------------
 
+    /// Parse a structured plan from `text`, surfacing *why* extraction failed
+    /// instead of discarding the error (D2). A reply that simply contains no
+    /// plan yields `null` with no error, so any error here means the model
+    /// emitted something plan-shaped that the parser rejected — worth reporting.
+    fn tryExtractPlan(self: *PlanState, text: []const u8, origin: []const u8) ?plan_mod.Plan {
+        // PSEUDOCODE:
+        // 1. Call the parser, capturing the error
+        // 2. Return the plan on success
+        // 3. Log unexpected errors to stderr with the parser error name
+        return plan_parser.extractStructuredPlan(text, self.alloc) catch |e| {
+            if (!utils.isSubagent()) {
+                main.stderrPrint("[agent] Warning: structured plan extraction failed in {s}: {s}\n", .{ origin, @errorName(e) });
+            }
+            return null;
+        };
+    }
+
     /// Try to detect and activate a structured plan from LLM response text.
     /// Called for each text block in the response.
     pub fn tryDetectPlanInResponse(self: *PlanState, text: []const u8) void {
         if (self.enable_structured_planning) {
             // Canonical structured plan parser
             if (self.current_plan == null) {
-                if (plan_parser.extractStructuredPlan(text, self.alloc) catch null) |plan| {
+                if (self.tryExtractPlan(text, "response text")) |plan| {
                     if (plan.stepCount() > 0) {
                         self.setStructuredPlan(plan);
                         if (!utils.isSubagent()) {
@@ -339,6 +373,9 @@ pub const PlanState = struct {
 
     /// Try to restore a plan from the persistent PlanStore for the given user request.
     pub fn tryRestoreFromStore(self: *PlanState, user_text: []const u8) void {
+        // Always record the turn's request hash (D3) — even when restore cannot
+        // run — so any plan parsed later in this turn is saved under the same key.
+        self.request_hash = std.hash.Fnv1a_64.hash(user_text);
         if (self.enable_structured_planning and self.plan_store != null) {
             // Do not override an active plan currently in memory
             if (self.current_plan != null) return;

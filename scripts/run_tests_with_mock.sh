@@ -103,6 +103,33 @@ echo "=== [E2E] Running test cases (mock LLM) ==="
 run_case "simple text response"   "Say hello"                 "Hello from mock LLM!"
 run_case "long text streaming"    "read long text help me"    "AAAAAAAAAAAAAAAAAAAA"
 run_case "tool call bash"         "please use bash to run echo" "mock-tool-ok"
+run_case "structured plan detected" "STRUCTURED-PLAN-E2E run the plan" "Structured plan detected: 2 steps"
+
+# Phase 1 regression: a detected plan must reach the store and the journal.
+# Guards D4 (save was unreachable) and the plan-hint recursion crash (C1).
+run_structured_plan_check() {
+  local plans_dir="$TEMP_HOME/.mini/plans"
+  local meta="$plans_dir/metadata.jsonl"
+  if [[ -f "$meta" ]] && grep -F -q '"steps_completed":1' "$meta"; then
+    echo "  [PASS] structured plan persisted to PlanStore"
+    PASS=$((PASS+1))
+  else
+    echo "  [FAIL] structured plan persisted to PlanStore (metadata=$meta)"
+    FAIL=$((FAIL+1))
+  fi
+
+  # Each run_case is its own process, so scan every journal rather than one.
+  if find "$TEMP_HOME/sessions" "$TEMP_HOME/.mini/sessions" -maxdepth 1 -type f -name 'journal_*.jsonl' \
+        -exec grep -l '"event_type":"plan_phase_changed"' {} + 2>/dev/null | grep -q .; then
+    echo "  [PASS] plan_phase_changed recorded in journal"
+    PASS=$((PASS+1))
+  else
+    echo "  [FAIL] plan_phase_changed recorded in journal"
+    echo "         searched journals:"; find "$TEMP_HOME/sessions" "$TEMP_HOME/.mini/sessions" -maxdepth 1 -name 'journal_*.jsonl' 2>/dev/null | sed 's/^/         | /'
+    FAIL=$((FAIL+1))
+  fi
+}
+run_structured_plan_check
 
 run_journal_usage_check() {
   local journal

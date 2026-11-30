@@ -15,6 +15,7 @@ pub const db = @import("metrics/db.zig");
 pub const schema = @import("metrics/schema.zig");
 pub const writer = @import("metrics/writer.zig");
 pub const sink = @import("metrics/sink.zig");
+pub const stats = @import("metrics/stats.zig");
 
 test {
     // Zig analyses imported files lazily, so a `pub const sub = @import(...)`

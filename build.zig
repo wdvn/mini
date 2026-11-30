@@ -536,6 +536,17 @@ pub fn build(b: *std.Build) void {
     const metrics_read_tests = b.addTest(.{ .root_module = metrics_read_mod });
     const run_metrics_read_tests = b.addRunArtifact(metrics_read_tests);
     test_metrics_step.dependOn(&run_metrics_read_tests.step);
+    // 3c4. Metrics stats/aggregate testcases (RFC 002 Phase 2.1)
+    const metrics_stats_mod = b.createModule(.{
+        .root_source_file = b.path("testcases/test_metrics_stats.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    metrics_stats_mod.addImport("mini", test_mod);
+    const metrics_stats_tests = b.addTest(.{ .root_module = metrics_stats_mod });
+    const run_metrics_stats_tests = b.addRunArtifact(metrics_stats_tests);
+    test_metrics_step.dependOn(&run_metrics_stats_tests.step);
 
     // test-unit step: run unit tests and testcases only
     const test_unit_step = b.step("test-unit", "Run unit tests & testcases only (without E2E mock)");
@@ -559,6 +570,7 @@ pub fn build(b: *std.Build) void {
     test_unit_step.dependOn(&run_hook_tool_id_tests.step);
     test_unit_step.dependOn(&run_metrics_shadow_tests.step);
     test_unit_step.dependOn(&run_metrics_read_tests.step);
+    test_unit_step.dependOn(&run_metrics_stats_tests.step);
 
     // 3. E2E tests with mock LLM server
     const run_e2e = b.addSystemCommand(&.{

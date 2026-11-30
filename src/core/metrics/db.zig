@@ -28,6 +28,64 @@ pub const Error = error{
     BindFailed,
     StepFailed,
     OutOfMemory,
+    /// Returned by a `queryEach` callback to end the scan early. Consumed by
+    /// `queryEach` itself, never propagated.
+    Stop,
+};
+
+/// One positional bind value. A tagged union rather than a comptime tuple so a
+/// query can be built at runtime from an optional filter set (`--project`,
+/// `--since`) without generating a statement per flag combination.
+pub const Param = union(enum) {
+    int: i64,
+    int_opt: ?i64,
+    text: []const u8,
+    text_opt: ?[]const u8,
+};
+
+/// Reads columns out of the row currently under the cursor.
+///
+/// Nullability is explicit (`*Opt`) because an aggregate over an empty table
+/// yields SQL NULL, not 0, and the read path must be able to tell "no data" from
+/// "zero tokens" — a `/stats` line that silently reports 0 for an empty store
+/// would look like real traffic.
+/// Lifetime: `text`/`textOpt` point into SQLite's row buffer, which is invalid
+/// after the next `step()` **and** after `finalize()`. `queryRow` finalises
+/// before it returns, so a slice taken there is dead on return — a caller that
+/// needs to keep a string must use `textDupe`. This is not a theory: the first
+/// version of these tests compared a borrowed name after `queryRow` returned and
+/// read freed memory instead of the column.
+pub const RowReader = struct {
+    handle: *c.sqlite3_stmt,
+    alloc: std.mem.Allocator,
+
+    pub fn int(self: *RowReader, col: c_int) i64 {
+        return c.sqlite3_column_int64(self.handle, col);
+    }
+
+    /// SQL NULL becomes `null`; anything else is read as an integer, so a
+    /// `SUM` over zero rows does not masquerade as a real zero.
+    pub fn intOpt(self: *RowReader, col: c_int) ?i64 {
+        if (c.sqlite3_column_type(self.handle, col) == c.SQLITE_NULL) return null;
+        return c.sqlite3_column_int64(self.handle, col);
+    }
+
+    /// Borrowed from SQLite's row buffer: valid only until the next `step()`.
+    pub fn textOpt(self: *RowReader, col: c_int) ?[]const u8 {
+        const ptr = c.sqlite3_column_text(self.handle, col) orelse return null;
+        const len: usize = @intCast(c.sqlite3_column_bytes(self.handle, col));
+        return ptr[0..len];
+    }
+
+    pub fn text(self: *RowReader, col: c_int) []const u8 {
+        return self.textOpt(col) orelse "";
+    }
+
+    /// Owned copy of a text column, for values that outlive the row cursor.
+    pub fn textDupe(self: *RowReader, col: c_int) !?[]const u8 {
+        const borrowed = self.textOpt(col) orelse return null;
+        return try self.alloc.dupe(u8, borrowed);
+    }
 };
 
 /// A prepared statement kept alive across calls. The wrapper owns the
@@ -134,6 +192,43 @@ pub const Db = struct {
         }
     }
 
+    /// Runs one row-returning statement that yields a single row and maps it
+    /// with `read`. `queryInt`/`queryText` only handle one column; the read path
+    /// needs several per row (a `SUM` triple, a tool name plus its percentiles),
+    /// and a `RowReader` keeps that mapping next to the SQL that defines it.
+    ///
+    /// Returns null when the statement produced no row, which is a normal state
+    /// for an aggregate over an empty table (`SUM` of nothing is one row of
+    /// NULL, `SELECT ... LIMIT 1` of nothing is no row at all).
+    pub fn queryRow(self: *Db, sql: []const u8, params: []const Param, alloc: std.mem.Allocator, ctx: anytype, comptime read: fn (@TypeOf(ctx), *RowReader) anyerror!void) !bool {
+        const stmt = try self.queryPrepare(sql, params, alloc);
+        defer self.finalize(stmt);
+        const rc = c.sqlite3_step(stmt.handle);
+        if (rc == c.SQLITE_DONE) return false;
+        if (rc != c.SQLITE_ROW) return Error.StepFailed;
+        var reader = RowReader{ .handle = stmt.handle, .alloc = alloc };
+        try read(ctx, &reader);
+        return true;
+    }
+
+    /// Iterates every row of `sql`, calling `each` for each. Returning `error.Stop`
+    /// from `each` ends the scan without propagating — used by `LIMIT`-style
+    /// early exits and by callers that must allocate a bounded list.
+    pub fn queryEach(self: *Db, sql: []const u8, params: []const Param, alloc: std.mem.Allocator, ctx: anytype, comptime each: fn (@TypeOf(ctx), *RowReader) anyerror!void) !void {
+        const stmt = try self.queryPrepare(sql, params, alloc);
+        defer self.finalize(stmt);
+        while (true) {
+            const rc = c.sqlite3_step(stmt.handle);
+            if (rc == c.SQLITE_DONE) return;
+            if (rc != c.SQLITE_ROW) return Error.StepFailed;
+            var reader = RowReader{ .handle = stmt.handle, .alloc = alloc };
+            each(ctx, &reader) catch |e| switch (e) {
+                error.Stop => return,
+                else => return e,
+            };
+        }
+    }
+
     pub fn prepare(self: *Db, sql: []const u8, alloc: std.mem.Allocator) !Stmt {
         const h = self.handle orelse return Error.OpenFailed;
         const sql_z = try alloc.dupeZ(u8, sql);
@@ -168,6 +263,26 @@ pub const Db = struct {
         defer self.finalize(stmt);
         if (c.sqlite3_step(stmt.handle) != c.SQLITE_ROW) return Error.StepFailed;
         return c.sqlite3_column_int64(stmt.handle, 0);
+    }
+
+    /// Prepares `sql` and binds `params` positionally, 1-based.
+    ///
+    /// The bind helpers are typed (`bindInt`/`bindText`) rather than dynamic so
+    /// a caller cannot pass a string to an INTEGER column and get SQLite's
+    /// silent coercion instead of a type error.
+    pub fn queryPrepare(self: *Db, sql: []const u8, params: []const Param, alloc: std.mem.Allocator) !Stmt {
+        const stmt = try self.prepare(sql, alloc);
+        errdefer self.finalize(stmt);
+        for (params, 0..) |p, i| {
+            const idx: c_int = @intCast(i + 1);
+            switch (p) {
+                .int => |v| try stmt.bindInt(idx, v),
+                .int_opt => |v| try stmt.bindIntOpt(idx, v),
+                .text => |v| try stmt.bindText(idx, v),
+                .text_opt => |v| try stmt.bindTextOpt(idx, v),
+            }
+        }
+        return stmt;
     }
 
     /// Runs `sql` and returns the first column of the first row as an integer.

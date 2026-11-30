@@ -209,6 +209,34 @@ fn baseWhere(filter: Filter) Where {
     return w;
 }
 
+/// Parses `--since` shorthand (`7d`, `24h`, `90m`, `30s`) into an absolute
+/// epoch-millisecond cutoff, or null when the spec cannot be understood.
+///
+/// Returns null rather than 0 on a malformed spec: `since = 0` means "no
+/// constraint" everywhere else in this module, so echoing a parse failure as a
+/// zero would silently widen the report to all history — the opposite of what
+/// the flag asks for. The caller drops the filter and says nothing, which is why
+/// the unit suffix is mandatory: `--since 7` would otherwise mean 7 ms ago.
+pub fn parseSince(spec: []const u8) ?i64 {
+    const trimmed = std.mem.trim(u8, spec, " \t");
+    if (trimmed.len < 2) return null;
+
+    const unit = trimmed[trimmed.len - 1];
+    const mult: i64 = switch (unit) {
+        's' => 1000,
+        'm' => 60 * 1000,
+        'h' => 60 * 60 * 1000,
+        'd' => 24 * 60 * 60 * 1000,
+        'w' => 7 * 24 * 60 * 60 * 1000,
+        else => return null,
+    };
+
+    const amount = std.fmt.parseInt(i64, trimmed[0 .. trimmed.len - 1], 10) catch return null;
+    if (amount <= 0) return null;
+    const delta = std.math.mul(i64, amount, mult) catch return null;
+    return utils.milliTimestamp() - delta;
+}
+
 /// Resolves `<MINI_HOME>/metrics.db`, then `~/.mini/metrics.db` — the same
 /// precedence `sink.metricsPath` uses for writing, kept in sync by hand because
 /// the writer's copy is private and a read path that looks somewhere else than

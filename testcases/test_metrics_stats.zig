@@ -517,3 +517,59 @@ test "format says a fresh store is empty instead of printing zeros" {
     // No table at all: an empty store must not render a row of zeros.
     try std.testing.expect(std.mem.indexOf(u8, text, "| 0 |") == null);
 }
+
+test "since shorthand parses to a cutoff, and a bad spec drops the filter" {
+    // Every unit is accepted, and the value lands in the past.
+    const now = mini.utils.milliTimestamp();
+    for ([_][]const u8{ "30s", "90m", "24h", "7d", "2w" }) |spec| {
+        const cutoff = stats_mod.parseSince(spec);
+        try std.testing.expect(cutoff != null);
+        try std.testing.expect(cutoff.? < now);
+    }
+    try std.testing.expectApproxEqAbs(
+        @as(f64, @floatFromInt(now - 7 * 24 * 60 * 60 * 1000)),
+        @as(f64, @floatFromInt(stats_mod.parseSince("7d").?)),
+        2000,
+    );
+
+    // A unitless or reversed spec is rejected, not silently widened to "all
+    // history": `since = 0` is this module's encoding for "no constraint".
+    for ([_][]const u8{ "", "7", "d", "-7d", "0d", "7x", "d7" }) |spec| {
+        try std.testing.expect(stats_mod.parseSince(spec) == null);
+    }
+}
+
+test "session_diagnostics stats operation degrades without a store" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var dir_buf: [256]u8 = undefined;
+    const dir = try useTempMiniHome(io, &dir_buf);
+    defer removeTempMiniHome(io, dir);
+
+    // No database at all: the tool must explain the empty state, not error, and
+    // must not create the file it failed to find.
+    const out = try mini.session_diagnostics.executeTool(alloc, io,
+        "{\"operation\":\"stats\"}");
+    defer alloc.free(out);
+    try std.testing.expect(std.mem.indexOf(u8, out, "No metrics store yet") != null);
+    try std.testing.expect(!stats_mod.storeExists(alloc, io));
+
+    try seed(alloc, dir);
+
+    // Seeded sessions start in 2023, so a `since 7d` bound must exclude them:
+    // that is the filter actually binding, and it lands on the empty state
+    // rather than on a zeroed table.
+    const recent_only = try mini.session_diagnostics.executeTool(alloc, io,
+        "{\"operation\":\"stats\",\"since\":\"7d\"}");
+    defer alloc.free(recent_only);
+    try std.testing.expect(std.mem.indexOf(u8, recent_only, "No sessions recorded yet") != null);
+
+    // Without the bound the same store reports totals, and the model filter is
+    // echoed so a narrowed report cannot read as a global one.
+    const with_rows = try mini.session_diagnostics.executeTool(alloc, io,
+        "{\"operation\":\"stats\",\"model\":\"gpt-5\"}");
+    defer alloc.free(with_rows);
+    try std.testing.expect(std.mem.indexOf(u8, with_rows, "Totals") != null);
+    try std.testing.expect(std.mem.indexOf(u8, with_rows, "model=gpt-5") != null);
+}

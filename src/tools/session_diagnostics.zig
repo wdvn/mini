@@ -3,12 +3,14 @@
 //! Provides system inspection capabilities for LLMs:
 //!   - operation="list": List sessions/subagents, PID, alive status, mode (REPL vs Subagent), state.
 //!   - operation="detail": Inspect journal details, executed acts, current state, error history.
+//!   - operation="stats": Aggregate telemetry from the metrics store (RFC 002 Phase 2.1).
 //!   - operation="kill": Safely or forcefully terminate a hanging process.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const json = @import("../core/json.zig");
 const utils = @import("../core/utils.zig");
+const metrics_mod = @import("../core/metrics.zig");
 
 extern fn kill(pid: std.c.pid_t, sig: c_int) c_int;
 
@@ -675,6 +677,46 @@ pub fn killSession(alloc: Allocator, pid: i32, signal: ?[]const u8) ![]u8 {
     }
 }
 
+/// Parses the optional `stats` filters out of the tool input.
+///
+/// `since` accepts the same shorthand `/stats` does (`7d`, `24h`, `90m`) and is
+/// converted to an absolute epoch-ms bound here, so the SQL layer only ever sees
+/// one representation. Amounts without a unit are rejected rather than guessed:
+/// `since: 7` would otherwise silently mean "7 ms ago", i.e. no rows.
+fn parseStatsFilter(alloc: Allocator, input_json: []const u8) metrics_mod.stats.Filter {
+    _ = alloc;
+    var filter = metrics_mod.stats.Filter{};
+    if (json.findString(input_json, "model")) |m| filter.model = m;
+    if (json.findString(input_json, "tool")) |t| filter.tool = t;
+    if (json.findInt(input_json, "project_hash", i64)) |h| filter.project_hash = @bitCast(h);
+    if (json.findString(input_json, "since")) |spec| {
+        if (metrics_mod.stats.parseSince(spec)) |cutoff| filter.since_ms = cutoff;
+    }
+    return filter;
+}
+
+/// Renders the metrics report, or explains why SQLite could not serve it.
+///
+/// The JSONL fallback of RFC 002 §3.5 is deliberately *not* a second
+/// implementation here: the fallback exists so `/stats` degrades, and the honest
+/// degradation for an aggregate over a store that is absent is to say so and
+/// point at the store, not to silently scan one journal and print a
+/// single-session number that looks global.
+fn statsReport(alloc: Allocator, io: std.Io, filter: metrics_mod.stats.Filter) ![]u8 {
+    var report = metrics_mod.stats.collectSql(alloc, io, filter) catch |err| switch (err) {
+        error.NoStore => return alloc.dupe(u8,
+            "📊 No metrics store yet.\n\n" ++
+                "`metrics.db` is created on the first run that journals an event, and it starts " ++
+                "empty by design (RFC 002 decision 11: no historical backfill). " ++
+                "Run a turn first, then ask again.\n"),
+        else => return std.fmt.allocPrint(alloc,
+            "Error: metrics store could not be read ({s}). The database is a shadow copy: " ++
+                "deleting it costs history, not correctness, and the next run recreates it.\n", .{@errorName(err)}),
+    };
+    defer report.deinit();
+    return metrics_mod.stats.format(alloc, &report);
+}
+
 pub fn executeTool(alloc: Allocator, io: std.Io, input_json: []const u8) ![]u8 {
     const op = (try json.findStringOwned(alloc, input_json, "operation")) orelse "list";
     defer alloc.free(op);
@@ -690,7 +732,9 @@ pub fn executeTool(alloc: Allocator, io: std.Io, input_json: []const u8) ![]u8 {
             return std.fmt.allocPrint(alloc, "Error: operation='kill' requires integer 'pid' parameter.", .{});
         const sig = json.findString(input_json, "signal");
         return killSession(alloc, pid, sig);
+    } else if (std.mem.eql(u8, op, "stats")) {
+        return statsReport(alloc, io, parseStatsFilter(alloc, input_json));
     }
 
-    return std.fmt.allocPrint(alloc, "Error: invalid operation '{s}'. Valid values: list, detail, kill.", .{op});
+    return std.fmt.allocPrint(alloc, "Error: invalid operation '{s}'. Valid values: list, detail, kill, stats.", .{op});
 }

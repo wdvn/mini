@@ -34,6 +34,11 @@ pub const Writer = struct {
     st_err: ?db_mod.Stmt = null,
     st_snapshot: ?db_mod.Stmt = null,
     st_plan: ?db_mod.Stmt = null,
+    st_event: ?db_mod.Stmt = null,
+    /// Rows written to `event_log` since this writer opened. Counted here rather
+    /// than queried so the retention prune can run on a cheap modulus instead of
+    /// a `count(*)` per event.
+    events_logged: usize = 0,
 
     /// Opens (and migrates) the metrics database.
     /// Returns null when the path cannot be opened — a missing metrics store is
@@ -48,7 +53,7 @@ pub const Writer = struct {
             &self.st_session, &self.st_turn,    &self.st_turn_end,
             &self.st_act,     &self.st_act_ended, &self.st_usage,
             &self.st_tool,    &self.st_err,     &self.st_snapshot,
-            &self.st_plan,
+            &self.st_plan,    &self.st_event,
         }) |slot| {
             if (slot.*) |s| self.db.finalize(s);
             slot.* = null;
@@ -292,7 +297,61 @@ pub const Writer = struct {
         s.bindTextOpt(9, rec.server_error) catch return;
         s.stepDone() catch {};
     }
+
+    /// Appends one row to `event_log` (Phase 2.2).
+    ///
+    /// This is the stream mirror: it exists so `list`/`detail` can answer "what
+    /// happened, in what order" from SQL instead of re-reading the journal. It
+    /// is the only writer called for *every* event, so it must stay the cheapest
+    /// one — a single-row insert with no transaction, like `errRecorded`.
+    ///
+    /// Retention. `event_log` is the one table whose row count is proportional
+    /// to acts × ~4 rather than acts, so it is also the one table that would grow
+    /// without bound. Every `event_log_prune_every` inserts the oldest rows above
+    /// `schema.event_log_retention` are dropped. Doing it here, inside the write
+    /// path, means a store that is only ever read never pays for it; a prune
+    /// failure is dropped like every other metrics failure.
+    pub fn eventLogged(self: *Writer, rec: EventRecord) void {
+        const s = self.stmt(&self.st_event,
+            "INSERT INTO event_log (session_uid, ts_ms, act_id, event_type, description, " ++
+            "response_validity, recovery_class, attempt) VALUES (?,?,?,?,?,?,?,?);") orelse return;
+        s.bindText(1, rec.session_uid) catch return;
+        s.bindInt(2, rec.ts_ms) catch return;
+        s.bindIntOpt(3, if (rec.act_id) |a| @as(i64, @intCast(a)) else null) catch return;
+        s.bindText(4, rec.event_type) catch return;
+        s.bindTextOpt(5, rec.description) catch return;
+        s.bindTextOpt(6, rec.response_validity) catch return;
+        s.bindTextOpt(7, rec.recovery_class) catch return;
+        s.bindIntOpt(8, if (rec.attempt) |a| @as(i64, @intCast(a)) else null) catch return;
+        s.stepDone() catch return;
+
+        self.events_logged += 1;
+        if (self.events_logged % event_log_prune_every == 0) self.pruneEventLog(schema.event_log_retention);
+    }
+
+    /// Drops the oldest `event_log` rows above `keep`.
+    ///
+    /// `rowid` is the insertion order, which is the order `detail` reads the tail
+    /// in, so the cap always trims the *oldest* events and never the ones a
+    /// report is about to render.
+    ///
+    /// `keep` is a parameter rather than the constant so the retention rule is
+    /// testable without writing 50,000 rows into a test database.
+    pub fn pruneEventLog(self: *Writer, keep: usize) void {
+        var buf: [160]u8 = undefined;
+        const sql = std.fmt.bufPrint(&buf,
+            "DELETE FROM event_log WHERE rowid <= (SELECT max(rowid) - {d} FROM event_log);",
+            .{keep}) catch return;
+        const s = self.db.prepare(sql, self.alloc) catch return;
+        defer self.db.finalize(s);
+        s.stepDone() catch {};
+    }
 };
+
+/// How many `event_log` inserts pass between retention prunes. Chosen so the
+/// prune is negligible (one indexed delete per 256 writes) while the table never
+/// exceeds the cap by more than a few hundred rows.
+const event_log_prune_every: usize = 256;
 
 pub const SessionRecord = struct {
     session_uid: []const u8,
@@ -371,4 +430,25 @@ pub const ErrRecord = struct {
     error_name: ?[]const u8,
     http_code: ?u32,
     server_error: ?[]const u8,
+};
+
+/// One row of `event_log` (Phase 2.2). Everything the journal's own JSON carries
+/// that `detail` renders into a line or a counter, and nothing else: the raw
+/// `error_detail` object stays in `err`, which is where `err`-shaped queries go.
+pub const EventRecord = struct {
+    session_uid: []const u8,
+    ts_ms: i64,
+    /// Null for the event types that carry no act (`task_*`, `turn_*`,
+    /// `skill_loaded`, `post_compact_reinject`).
+    act_id: ?usize,
+    event_type: []const u8,
+    /// The event's `description`, which is the human-readable line `detail`
+    /// prints — including the plan transitions and the tool name.
+    description: ?[]const u8,
+    /// From `delta`, when the event carries one. Kept as explicit columns so
+    /// the thinking profile is a `GROUP BY` rather than a substring match on
+    /// `description`.
+    response_validity: ?[]const u8 = null,
+    recovery_class: ?[]const u8 = null,
+    attempt: ?usize = null,
 };

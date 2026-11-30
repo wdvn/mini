@@ -1,4 +1,4 @@
-# RFC 002 — handoff note (Phase 2.1 done, next is 2.2)
+# RFC 002 — handoff note (Phase 2.2 done, next is Phase 3)
 
 Working state as of branch `pr/rfc002-metrics-sqlite`. This is a scratch note for
 resuming work, not part of the RFC. The authoritative design lives in
@@ -14,15 +14,13 @@ what was surprising, and what to do next.
 | Phase 2.0 (`file_snapshot`, schema v2) | done (`1b5c96d`) |
 | Phase 2.A (write-path defects, schema v3) | done (`022a97d`) |
 | Phase 2.1 (`stats` + `/stats` + JSONL fallback) | **done** — 6 commits |
-| Phase 2.2 (`list`/`detail` from SQL) | **next — not started** |
+| Phase 2.2 (`list`/`detail` from SQL, schema v4) | **done** — 6 steps |
 | Phase 3 (flip the default) | not started; must stay last |
 
-Suite: `zig build test-metrics` → 29/29, no leaks, no logged errors.
-`zig build test-unit` → 625/631 (4 skipped, 2 failed); **both failures are
-pre-existing on `main`** — `test_skills_lazy_index.issue9` (the compact index
-exceeds its 2560 B budget) and `runtime.process_manager.test.killJob` (needs a
-real background process). Neither touches a file this branch modifies; confirmed
-by running `test-unit` on `main` at the merge base and getting the same two.
+Suite: `zig build test-metrics` → 37/37, no leaks, no logged errors.
+`zig build test-unit` → 635 pass / 0 fail. Full `zig build test` exits 0 with E2E
+11/11. The two failures recorded in the 2.1 note (`test_skills_lazy_index.issue9`,
+`process_manager.killJob`) no longer reproduce.
 
 ## What landed in 2.1
 
@@ -58,34 +56,70 @@ Live check on a real run: 9 `gen_ms` samples → SQL returned
    history.
 9. **Never compare a SQL aggregate against JSONL line counts.** A subagent's act
    is on disk twice (`MINI_PARENT_JOURNAL`). Key on `session_uid`.
+10. **`err` counts only rows with a non-null detail column.** The sink writes
+    *every* error-shaped event into `err`, including terminal `task_failed` /
+    `task_stalled` / `task_interrupted`, which arrive with all three detail
+    columns null (their journal line has `error_detail: null`). An unfiltered
+    read over `err` over-counts errors and reports a blank terminal event as the
+    "most recent error" instead of the provider failure three rows earlier. That
+    is what `sessions.err_detail_present` is for.
+11. **`event_log` order is `rowid`, never `ts_ms`.** Two events can share a
+    millisecond; the journal's order is insertion order, and `detail` renders a
+    tail. Sorting by `ts_ms` re-orders real runs.
+12. **Do not `Db.open` the store just to read it.** `Db.open` passes
+    `SQLITE_OPEN_CREATE`, so a bare open fabricates an empty `metrics.db` in a
+    fresh `MINI_HOME` and the caller reports "no session" instead of falling back
+    to the journal. `sessions.openStore` guards on existence first.
 
-## What to do next (2.2)
+## What landed in 2.2
 
-Serve `list` / `detail` from SQL with the current JSONL scan retained as
-fallback. Hard constraints already decided:
+Schema **v4** adds `event_log`, the mirror of the journal *stream* (not an index):
+`(session_uid, ts_ms, act_id, event_type, description, response_validity,
+recovery_class, attempt)`, no PRIMARY KEY, retention = last 50,000 events pruned
+one delete per 256 writes. Read side is `metrics/sessions.zig`
+(`openStore`/`loadSession`/`loadTail`/`loadProfileRows`), written into
+`testcases/test_metrics_sessions.zig` (8 tests).
 
-- **`detail`'s thinking profile must keep reading JSONL** until it has a SQL
-  source. `computeThinkingProfile` needs `act_started` +
-  `llm_generation_ended` + `act_completed`; only `act_completed` has a mirror,
-  so a ported `detail` that silently drops the section would be a regression
-  disguised as a port (RFC decision 20).
-- `detail`'s plan section has a SQL source now (`plan_event`, written in 2.A.6),
-  but `plan_event == 0` remains a valid state.
-- `list` maps well to `session` + `turn` + `act` (state can come from the last
-  act's `is_error`/`ts_ms`), but "is the PID alive" is a `kill(pid, 0)` probe, not
-  a database question — keep that from `checkIsAlive`.
+`detail` could not be ported onto the Phase 1 schema at all — that is why 2.2 grew
+a new table rather than reusing `session`+`turn`+`act`. It renders the event
+*stream* (10-line tail + thinking profile from `act_started` /
+`llm_generation_ended` / `act_completed`), and only 4 of 29 types had a mirror
+while `act_started` will never get an `act` row (2.A trap 1). Porting on the old
+store would have silently dropped the tail and half the profile.
 
-Useful checks while working:
+Nothing here is a second implementation: `profileFromRows` is the single
+percentile implementation and both sources reduce to `ActEventRow`;
+`summaryFromStore` calls the same `evaluateAliveState`/`evaluateExitedState` as
+the journal scan, so the two cannot disagree about what "between acts" means.
 
-```bash
-zig build test-metrics --summary all      # 29/29
-zig build test-unit --summary all         # 625/631, 2 pre-existing failures
-MINI_HOME=/tmp/mh_x ./zig-out/bin/mini -e "run: echo ok"
-python3 -c "import sqlite3;c=sqlite3.connect('/tmp/mh_x/metrics.db');print(c.execute('pragma user_version').fetchone())"
-```
+Acceptance = byte equality, not an expectation. Verified by moving `metrics.db`
+aside and re-rendering the same PID from JSONL: `diff` reports no difference
+across header + thinking profile + event tail.
 
-Note: the `session_diagnostics` tool is denied by policy inside a nested agent
-run, so end-to-end checks of `stats` are done by querying `metrics.db` directly.
+Two write-path defects surfaced while building the mirror (both fixed):
+`err` lost its row for every failure outside an open turn (the `turn_index orelse
+return` ran before `errRecorded`, and `err.turn_index` is nullable while `act`'s
+is not), and `llm_call_throttled` was absent from the `err` event set, so the
+`/stats` provider-error table counted every failure except rate limits.
+
+## What to do next (Phase 3)
+
+The flip. Read `### Phase 3` in the RFC first: 3.3 is still an open decision, not
+a task — the RFC states plainly that "JSONL becomes the fallback" has **no
+consumer** (nothing reads a journal to make a decision), so the honest options are
+"stop writing it, keep the files 14 days" or "keep writing it for human grep".
+Settle that before writing code.
+
+3.1 (`MINI_LEDGER_BACKEND`, default `sqlite`) is a one-line default change but is
+only safe now that 2.A.1–2.A.6 and 2.2 closed the coverage gaps. Before flipping,
+confirm the gap list in the sequencing note is empty on this branch: `act_started`,
+`task_completed`, `rollback_completed` and every `plan_*` event now have a stream
+mirror, so nothing is discarded by flipping.
+
+Open at the flip: `event_log` retention (50k) stops being a shadow trim and
+becomes a real data-loss bound once JSONL is no longer written. Re-measure, and
+make sure Phase 3's 14-day file retention and the 50k cap cannot delete the same
+events twice over.
 
 ## Unrelated issues noticed, deliberately not fixed
 

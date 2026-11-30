@@ -104,6 +104,34 @@ pub const Sink = struct {
             }
         }
         self.dispatch(event) catch {};
+        // Phase 2.2: the same event also lands in `event_log` as a stream row.
+        // Called for *every* event, not from inside the switch, because the
+        // switch is a row *mapper* (one row per act, per turn, per error) while
+        // `detail` renders the event *sequence*; keeping them separate is what
+        // stops a new event type from silently vanishing from `detail`.
+        self.logEvent(event) catch {};
+    }
+
+    /// Mirrors one event into `event_log` (Phase 2.2).
+    ///
+    /// Cheap by construction: a single-row insert with no transaction and no
+    /// joins, and the only derived values are the three fields `detail` needs to
+    /// make its thinking profile a query (`response_validity`, `recovery_class`,
+    /// `attempt`). Those live on `StateDelta`, so they are null on every event
+    /// that has no delta — which is most of them.
+    fn logEvent(self: *Sink, event: journal_mod.ActEvent) !void {
+        const session_uid = event.session_uid orelse return;
+        const delta = event.delta;
+        self.writer.eventLogged(.{
+            .session_uid = session_uid,
+            .ts_ms = event.timestamp,
+            .act_id = event.act_id,
+            .event_type = @tagName(event.event_type),
+            .description = event.description,
+            .response_validity = if (delta) |d| d.response_validity else null,
+            .recovery_class = if (delta) |d| d.recovery_class else null,
+            .attempt = if (delta) |d| d.attempt else null,
+        });
     }
 
     fn dispatch(self: *Sink, event: journal_mod.ActEvent) !void {
@@ -145,8 +173,42 @@ pub const Sink = struct {
                 self.last_act_started_ms = event.timestamp;
             },
             .act_completed, .act_failed, .act_cancelled => {
-                const turn_index = event.turn_index orelse return;
                 const is_error = event.event_type != .act_completed;
+                // The failure shapes belong in `err` *before* the turn check
+                // below: `err` does not need a turn index (its column is
+                // nullable) while the `act` row does, so recording it after the
+                // `orelse return` dropped the error row of every failure that
+                // happened outside an open turn — which is exactly what
+                // `recordError` does when the journal has no current turn.
+                // Measured symptom: a fixture with two provider failures
+                // mirrored `err = 1` while its journal held two
+                // `error_detail != null` lines, and the `detail` fallback
+                // reported a different error count than the store.
+                if (is_error) {
+                    if (event.error_detail) |d| {
+                        self.writer.errRecorded(.{
+                            .session_uid = session_uid,
+                            .turn_index = event.turn_index,
+                            .act_id = event.act_id,
+                            .attempt = null,
+                            .ts_ms = event.timestamp,
+                            .event_type = @tagName(event.event_type),
+                            .error_name = d.error_name,
+                            .http_code = d.http_code,
+                            .server_error = d.server_error,
+                        });
+                    }
+                }
+                // The `act` row genuinely requires a turn: the primary key is
+                // the 4-part `(session_uid, turn_index, act_id, attempt)` and a
+                // missing turn cannot be invented without fabricating a
+                // collision (decision 12). `last_turn` covers the defensive
+                // case where the event was stamped before the journal opened a
+                // turn; otherwise the row is skipped and only `err` survives.
+                const turn_index = event.turn_index orelse self.last_turn orelse {
+                    self.last_act_started_ms = 0;
+                    return;
+                };
                 // `act_completed` always carries a delta; the two failure
                 // shapes come from `recordError` and never do. Falling through
                 // to `actEndedWithoutDelta` is what keeps failed acts in the
@@ -172,24 +234,6 @@ pub const Sink = struct {
                     });
                 }
                 self.last_act_started_ms = 0;
-                // The failure shapes also belong in `err`: they are the only
-                // record that an act ended badly, and `act.is_error` alone
-                // cannot carry the provider's name/status.
-                if (is_error) {
-                    if (event.error_detail) |d| {
-                        self.writer.errRecorded(.{
-                            .session_uid = session_uid,
-                            .turn_index = turn_index,
-                            .act_id = event.act_id,
-                            .attempt = null,
-                            .ts_ms = event.timestamp,
-                            .event_type = @tagName(event.event_type),
-                            .error_name = d.error_name,
-                            .http_code = d.http_code,
-                            .server_error = d.server_error,
-                        });
-                    }
-                }
             },
             .tool_completed => {
                 const tool = event.tool orelse return;
@@ -221,7 +265,15 @@ pub const Sink = struct {
             },
             // Error-shaped events: recorded immediately as single rows so a
             // crash mid-act preserves them (RFC 002 §3.4).
+            //
+            // `llm_call_throttled` belongs here and was missing until 2.2: it
+            // carries a full `error_detail` (HTTP 429 + the provider's message)
+            // and is the one error shape a user sees most often, so the `/stats`
+            // provider-error table counted every failure except the rate limits.
+            // `recordThrottledJournal` emits it through the same `recordError`
+            // funnel as the rest.
             .llm_provider_error,
+            .llm_call_throttled,
             .llm_response_invalid,
             .llm_output_malformed,
             .llm_context_overflow,

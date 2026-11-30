@@ -809,6 +809,58 @@ Deferred, explicitly out of Phase 2 (documented so it is not rediscovered later)
 - `x86_64-windows` remains a separately tracked baseline failure (§4, Phase 1).
 
 
+#### Phase 2.2 outcome (implemented & verified)
+
+`list` and `detail` are served from `metrics.db`, with the journal scan retained per PID.
+
+The step row above says "same output as today"; that is the acceptance criterion, and it forced
+the scope: **`detail` cannot be ported onto the Phase 1 schema at all.** `list` maps onto
+`session` + `turn` + `act` as expected, but `detail` renders the *event stream* — a 10-line
+journal tail and a thinking profile computed from `act_started` + `llm_generation_ended` +
+`act_completed`. Only 4 of the 29 event types had a mirror, and `act_started` deliberately will
+never get an `act` row (2.A trap 1). Porting `detail` on that store would have dropped its
+Recent Events section outright and silently emptied half its thinking profile — the regression
+decision 20 exists to forbid, disguised as a port.
+
+| Step | Change | Status |
+|---|---|---|
+| 2.2.1 | Schema **v4**: `event_log` — the journal *stream* mirror (`session_uid`, `ts_ms`, `act_id`, `event_type`, `description`, `response_validity`, `recovery_class`, `attempt`), indexed `(session_uid, ts_ms)` and `(session_uid, act_id)`. No PRIMARY KEY: the store is a shadow, so a replayed event is a duplicate debug line, not an error. | done |
+| 2.2.2 | `Writer.eventLogged` + bounded retention (last 50,000 events, pruned one indexed delete per 256 writes; the cap is a parameter so the rule is testable without writing 50k rows). | done |
+| 2.2.3 | `Sink.logEvent` called for **every** event, outside the `dispatch` switch — the switch is a row *mapper* (one row per act/turn/error), the stream is rendered verbatim, and keeping them separate is what stops a new event type from vanishing from `detail`. | done |
+| 2.2.4 | `metrics/sessions.zig`: `openStore`, `loadSession`, `loadTail`, `loadProfileRows`; plus `profileFromRows` extracted in `session_diagnostics` so **one** percentile implementation serves both sources. | done |
+| 2.2.5 | `list`/`detail` prefer the store, fall back to the JSONL scan **per PID** (decision 11 means journal-only and mirrored sessions coexist). Liveness stays `kill(pid, 0)` and mode stays `/proc/<pid>/cmdline` — a stored PID is wrong in both directions under reuse. | done |
+| 2.2.6 | `testcases/test_metrics_sessions.zig`, 8 tests. | done |
+
+**Two write-path defects found while building the mirror**, neither in the plan:
+
+1. **`err` lost the row for every failure outside an open turn.** `act_completed`/`act_failed`
+   began with `event.turn_index orelse return`, so a failure whose journal had no current turn
+   skipped `err` *and* `act`. Measured symptom: a fixture with two provider failures mirrored
+   `err = 1` while its journal held two `error_detail != null` lines — the SQL-backed `detail`
+   then reported a different error count than the JSONL one. `err.turn_index` is nullable and
+   `act`'s is not, so the error row is now written before the turn check, and the act row falls
+   back to the sink's remembered `last_turn` before giving up.
+2. **`llm_call_throttled` was missing from the `err` event set.** It carries a full
+   `error_detail` (HTTP 429 + the provider message) and is the error shape a user hits most
+   often, so `/stats`'s provider-error table counted every failure *except* rate limits.
+
+**Retention rationale.** `event_log` is the only table whose row count is ~4× acts rather than
+~1×. At the measured shape (~9,000 events over 30 sessions) 50,000 rows hold roughly 160
+sessions while staying a few MB — enough that the cap is never hit in normal use, bounded so a
+long-lived install cannot grow the shadow store without limit.
+
+**Verification.** The acceptance criterion is equality, not hand-written expectations:
+
+- Live mock run stores **schema v4** with all 8 events of a single-turn session mirrored.
+- `detail` output for that PID is **byte-identical** between the two paths — confirmed by
+  moving `metrics.db` aside and re-rendering from JSONL: `diff` reports no difference, so the
+  header, thinking profile *and* event tail agree.
+- A session the store never mirrored still renders (JSONL fallback, same bytes).
+
+Suite: `test-metrics` **37/37** (8 added); `test-unit` **635 pass / 0 fail**; full
+`zig build test` exits 0 with E2E **11/11**. The 2 failures recorded in the 2.1 note
+(`test_skills_lazy_index.issue9`, `process_manager.killJob`) no longer reproduce.
+
 ### Phase 3 — SQLite becomes the store
 
 | Step | Change | Verify |
@@ -898,7 +950,7 @@ benefit is that no number in the database is a partially-reconstructed guess.
 | 17 | `tool_completed` rows carry `attempt = 1` | the event is emitted mid-act and therefore carries no `StateDelta`, hence no `attempt`. Retries are keyed distinctly on the **act** rows; a per-attempt tool key would require threading the attempt into the tool funnel, which is out of Phase 1 scope. |
 | 18 | **Schema v3 adds `act.started_ms`; JSONL stops being the only source of act-start time** | measured pre-Phase-2: `act_started` is the most frequent event (2,003 of 8,049) and has no mirror, so per-act wall-clock latency and the whole thinking profile are unreachable from SQL. |
 | 19 | **Phase 2 fixes the writer before porting the reader** | D1 alone would make `/stats` report a 0 % error rate over 12 real failures; a read path on that store is worse than no read path. |
-| 20 | **`detail`'s thinking profile keeps reading JSONL until it has a SQL source** | `computeThinkingProfile` needs `act_started` + `llm_generation_ended` + `act_completed`; accepting a silently truncated `detail` would be a regression disguised as a port. |
+| 20 | ~~`detail`'s thinking profile keeps reading JSONL until it has a SQL source~~ — **closed in Phase 2.2** | `computeThinkingProfile` needs `act_started` + `llm_generation_ended` + `act_completed`; accepting a silently truncated `detail` would be a regression disguised as a port. Phase 2.2 gave it that source (`event_log`, schema v4) and met the condition the only way that keeps one implementation: the profile logic moved into `profileFromRows` over a `ActEventRow`, which both the JSONL scanner and the SQL reader reduce to. |
 
 ## 8. Open questions
 

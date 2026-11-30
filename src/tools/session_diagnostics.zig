@@ -272,6 +272,88 @@ pub fn analyzeJournal(alloc: Allocator, io: std.Io, file_path: []const u8, pid: 
     return summary;
 }
 
+/// Builds a `SessionSummary` from the metrics store instead of the journal.
+///
+/// This is the Phase 2.2 read path for `list`/`detail`. It is a *mapping*, not a
+/// second implementation: every field it fills comes from the same event or the
+/// same `err` row the JSONL scan would have read, and the state/description text
+/// is produced by the very same `evaluateAliveState`/`evaluateExitedState` — so
+/// the two sources cannot disagree about what "between acts" means.
+///
+/// What stays outside the database, deliberately:
+///   - **Liveness.** `kill(pid, 0)` is the only truthful answer and PID reuse
+///     makes a stored one wrong in both directions.
+///   - **Mode.** `/proc/<pid>/cmdline` knows whether this is a REPL, a `-e` run
+///     or a subagent; `session.mode` records what the *backend* was started as
+///     and is stale the moment the process exits.
+fn summaryFromStore(alloc: Allocator, io: std.Io, pid: i32, stored: *const metrics_mod.sessions.StoreSession) SessionSummary {
+    const is_alive = checkIsAlive(pid);
+    const mode: SessionMode = if (is_alive) detectSessionMode(alloc, io, pid) else .unknown;
+
+    var summary = SessionSummary{
+        .pid = pid,
+        .is_alive = is_alive,
+        .mode = mode,
+        .state = .unknown,
+        .description = "",
+        .last_act_id = if (stored.last_act_id) |a| @intCast(@max(a, 0)) else 0,
+        .last_timestamp = stored.last_ts orelse 0,
+        .error_count = @intCast(@max(stored.error_count, 0)),
+        .total_events = @intCast(@max(stored.total_events, 0)),
+        .plan_phase_changed = @intCast(@max(stored.plan_phase_changed, 0)),
+        .plan_step_verified = @intCast(@max(stored.plan_step_verified, 0)),
+        .plan_review_outcome = @intCast(@max(stored.plan_review_outcome, 0)),
+        .skill_loaded = @intCast(@max(stored.skill_loaded, 0)),
+        .post_compact_reinject = @intCast(@max(stored.post_compact_reinject, 0)),
+    };
+    if (stored.last_event) |ev| summary.setLastEvent(ev);
+    if (stored.last_error_name) |n| {
+        const copy_len = @min(n.len, summary.last_error_name_buf.len);
+        @memcpy(summary.last_error_name_buf[0..copy_len], n[0..copy_len]);
+        summary.last_error_name_len = copy_len;
+    }
+    if (stored.last_error_msg) |m| {
+        const copy_len = @min(m.len, summary.last_error_msg_buf.len);
+        @memcpy(summary.last_error_msg_buf[0..copy_len], m[0..copy_len]);
+        summary.last_error_msg_len = copy_len;
+    }
+    if (stored.last_error_http) |code| summary.last_error_code = @intCast(@max(code, 0));
+
+    if (is_alive) {
+        evaluateAliveState(&summary, summary.lastEvent());
+    } else {
+        evaluateExitedState(&summary, summary.lastEvent());
+    }
+    return summary;
+}
+
+/// Loads one session's summary, preferring the metrics store.
+///
+/// Returns null only when *neither* source knows the session, which is the one
+/// case where the caller must render "not found". The fallback is decided per
+/// PID rather than globally because the store is a shadow that started empty
+/// (no backfill, decision 11): a journal-only session from last week and a
+/// mirrored session from today coexist, and `list` must show both.
+///
+/// `store` is opened once by the caller and reused across the whole listing: a
+/// `list` over 30 journals must not open 30 SQLite connections.
+fn loadSummary(
+    alloc: Allocator,
+    io: std.Io,
+    store: ?*metrics_mod.db.Db,
+    journal_path: []const u8,
+    pid: i32,
+) ?SessionSummary {
+    if (store) |db| {
+        var maybe = metrics_mod.sessions.loadSession(db, alloc, pid) catch null;
+        if (maybe) |*stored| {
+            defer stored.deinit();
+            return summaryFromStore(alloc, io, pid, stored);
+        }
+    }
+    return analyzeJournal(alloc, io, journal_path, pid) catch null;
+}
+
 fn formatSessionTableRow(alloc: Allocator, w: *utils.BufWriter, summary: SessionSummary) !void {
     // PSEUDOCODE: Format session properties into a markdown table row.
     const alive_str = if (summary.is_alive) "🟢 **ALIVE**" else "⚪ DEAD";
@@ -311,12 +393,18 @@ fn formatSessionTableRow(alloc: Allocator, w: *utils.BufWriter, summary: Session
     });
 }
 
-/// List all recent sessions
+/// List all recent sessions.
+///
+/// The journal *directory* is still the index: it is what knows which PIDs ever
+/// ran, including the ones the store never mirrored (no backfill, decision 11).
+/// Each row is then filled from the store when that PID has a `session` row and
+/// from the journal otherwise — per PID, not per call, so one historical session
+/// does not force the other 29 rows through the slow path.
 pub fn listSessions(alloc: Allocator, io: std.Io) ![]u8 {
     // PSEUDOCODE:
     // 1. Open ~/.mini/sessions directory.
-    // 2. Iterate journal files and parse PID.
-    // 3. For each session, analyze journal and render table row via formatSessionTableRow.
+    // 2. Open the metrics store once, or null when it is absent.
+    // 3. Iterate journal files, parse PID, load a summary (store first).
     const sessions_dir = try getSessionsDir(alloc);
     defer alloc.free(sessions_dir);
 
@@ -324,6 +412,9 @@ pub fn listSessions(alloc: Allocator, io: std.Io) ![]u8 {
         return std.fmt.allocPrint(alloc, "Could not open sessions directory: {s} ({s})", .{ sessions_dir, @errorName(e) });
     };
     defer dir.close(io);
+
+    var store = metrics_mod.sessions.openStore(alloc, io);
+    defer if (store) |*db| db.close();
 
     var w = utils.BufWriter.init(alloc);
     defer w.deinit();
@@ -342,7 +433,7 @@ pub fn listSessions(alloc: Allocator, io: std.Io) ![]u8 {
         var path_buf: [512]u8 = undefined;
         const full_path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ sessions_dir, entry.name }) catch continue;
 
-        const summary = analyzeJournal(alloc, io, full_path, pid) catch continue;
+        const summary = loadSummary(alloc, io, if (store) |*db| db else null, full_path, pid) orelse continue;
         count += 1;
         try formatSessionTableRow(alloc, &w, summary);
     }
@@ -410,6 +501,51 @@ fn printRecentEventsTail(alloc: Allocator, io: std.Io, w: *utils.BufWriter, full
     }
 }
 
+/// Renders the same tail as `printRecentEventsTail`, from `event_log`.
+///
+/// Ten rows, oldest first, one `formatEventLine`-shaped line each — the format is
+/// duplicated rather than shared with the JSONL renderer on purpose: that one
+/// takes a raw journal line and re-parses it, while these values already arrived
+/// as columns. Forcing one signature on both would mean serialising rows back
+/// into JSON so the other renderer could parse them again.
+fn printTailFromStore(alloc: Allocator, db: *metrics_mod.db.Db, w: *utils.BufWriter, session_uid: []const u8) !void {
+    try w.print("### Recent Events (Journal Tail):\n\n", .{});
+    const rows = metrics_mod.sessions.loadTail(db, alloc, session_uid, 10) catch return;
+    defer {
+        for (rows) |*r| r.deinit(alloc);
+        alloc.free(rows);
+    }
+
+    for (rows) |row| {
+        const ev = row.event_type;
+        const desc = row.description orelse "";
+        // Same icon rules as `formatEventLine`: a completed act or task is a
+        // tick, an interruption is a stop, an act with an HTTP error is a
+        // warning, everything else is a step.
+        const icon = if (std.mem.eql(u8, ev, "act_completed") or std.mem.eql(u8, ev, "task_completed"))
+            "✓"
+        else if (std.mem.eql(u8, ev, "task_interrupted"))
+            "⏹"
+        else if (std.mem.eql(u8, ev, "act_failed"))
+            "⚠️"
+        else
+            "⚡";
+
+        if (row.http_code) |code| {
+            try w.print("- {s} `[Act {d}]` **`{s}`**: {s} *(HTTP {d}: {s})*\n", .{
+                icon,
+                row.act_id,
+                ev,
+                desc,
+                code,
+                row.server_error orelse "",
+            });
+            continue;
+        }
+        try w.print("- {s} `[Act {d}]` **`{s}`**: {s}\n", .{ icon, row.act_id, ev, desc });
+    }
+}
+
 pub const SlowestAct = struct {
     act_id: usize,
     duration_s: f64,
@@ -435,58 +571,57 @@ const ActTrack = struct {
     max_attempt: usize = 1,
 };
 
-pub fn computeThinkingProfile(alloc: Allocator, content: []const u8) !ThinkingProfile {
+/// Aggregates one thinking profile from event rows.
+///
+/// This is the whole profile logic, and it is the *only* place it lives: the
+/// JSONL reader below and the SQL reader (`metrics.sessions.loadProfileRows`)
+/// both reduce their format to `ActEventRow`, so the two paths cannot drift into
+/// two slightly different percentile definitions. RFC 002 decision 20 is what
+/// this shape exists to satisfy — `detail` may not lose its thinking profile at
+/// the cutover, so the profile had to become source-agnostic rather than be
+/// re-implemented against SQLite.
+///
+/// PSEUDOCODE:
+///   1. Fold rows into per-act tracks (first start, last end, thinking-only,
+///      max attempt). Rows must be in journal order: `first_start_ts` is "first
+///      seen", which only means "first" for an ordered scan.
+///   2. Duration = last end - first start, per act.
+///   3. p50/p95/max and the top-5 slowest acts over those durations.
+pub fn profileFromRows(alloc: Allocator, rows: []const metrics_mod.sessions.ActEventRow) !ThinkingProfile {
     var profile = ThinkingProfile{};
     var map = std.AutoHashMap(usize, ActTrack).init(alloc);
     defer map.deinit();
 
-    var it = std.mem.splitScalar(u8, content, '\n');
-    while (it.next()) |line| {
-        const trimmed = std.mem.trim(u8, line, " \r\t");
-        if (trimmed.len == 0) continue;
-
-        const ev = json.findString(trimmed, "event_type") orelse continue;
-        const act_id = json.findInt(trimmed, "act_id", usize) orelse continue;
-        const ts = json.findInt(trimmed, "timestamp", i64) orelse continue;
-
-        if (std.mem.eql(u8, ev, "act_started")) {
-            const entry = try map.getOrPut(act_id);
-            if (!entry.found_existing) {
-                entry.value_ptr.* = .{
-                    .act_id = act_id,
-                    .first_start_ts = ts,
-                };
-            } else {
-                if (entry.value_ptr.first_start_ts == null) {
-                    entry.value_ptr.first_start_ts = ts;
+    for (rows) |row| {
+        switch (row.kind) {
+            .started => {
+                const entry = try map.getOrPut(row.act_id);
+                if (!entry.found_existing) {
+                    entry.value_ptr.* = .{ .act_id = row.act_id, .first_start_ts = row.ts_ms };
+                } else if (entry.value_ptr.first_start_ts == null) {
+                    entry.value_ptr.first_start_ts = row.ts_ms;
                 }
-            }
-        } else if (std.mem.eql(u8, ev, "llm_generation_ended")) {
-            const entry = try map.getOrPut(act_id);
-            if (!entry.found_existing) {
-                entry.value_ptr.* = .{ .act_id = act_id, .last_end_ts = ts };
-            } else {
-                entry.value_ptr.last_end_ts = ts;
-            }
-        } else if (std.mem.eql(u8, ev, "act_completed")) {
-            const entry = try map.getOrPut(act_id);
-            if (!entry.found_existing) {
-                entry.value_ptr.* = .{ .act_id = act_id, .last_end_ts = ts };
-            } else {
-                if (entry.value_ptr.last_end_ts == null) {
-                    entry.value_ptr.last_end_ts = ts;
+            },
+            .generation_ended => {
+                const entry = try map.getOrPut(row.act_id);
+                if (!entry.found_existing) {
+                    entry.value_ptr.* = .{ .act_id = row.act_id, .last_end_ts = row.ts_ms };
+                } else {
+                    entry.value_ptr.last_end_ts = row.ts_ms;
                 }
-            }
-            if (std.mem.indexOf(u8, trimmed, "\"response_validity\":\"thinking_only\"") != null or
-                std.mem.indexOf(u8, trimmed, "\"recovery_class\":\"thinking_loop\"") != null)
-            {
-                entry.value_ptr.is_thinking_only = true;
-            }
-            if (json.findInt(trimmed, "attempt", usize)) |att| {
-                if (att > entry.value_ptr.max_attempt) {
-                    entry.value_ptr.max_attempt = att;
+            },
+            .completed => {
+                const entry = try map.getOrPut(row.act_id);
+                if (!entry.found_existing) {
+                    entry.value_ptr.* = .{ .act_id = row.act_id, .last_end_ts = row.ts_ms };
+                } else if (entry.value_ptr.last_end_ts == null) {
+                    entry.value_ptr.last_end_ts = row.ts_ms;
                 }
-            }
+                if (row.thinking_only) entry.value_ptr.is_thinking_only = true;
+                if (row.attempt) |att| {
+                    if (att > entry.value_ptr.max_attempt) entry.value_ptr.max_attempt = att;
+                }
+            },
         }
     }
 
@@ -548,6 +683,50 @@ pub fn computeThinkingProfile(alloc: Allocator, content: []const u8) !ThinkingPr
     return profile;
 }
 
+/// Parses a whole journal into profile rows and aggregates it.
+///
+/// Kept as the JSONL entry point so `detail`'s fallback path and the existing
+/// tests keep one call site; the arithmetic is `profileFromRows`'.
+pub fn computeThinkingProfile(alloc: Allocator, content: []const u8) !ThinkingProfile {
+    var rows = std.ArrayList(metrics_mod.sessions.ActEventRow).empty;
+    defer rows.deinit(alloc);
+    try parseProfileRows(alloc, content, &rows);
+    return profileFromRows(alloc, rows.items);
+}
+
+/// Extracts the profile inputs from journal JSONL.
+///
+/// The reduction to `ActEventRow` is the whole point: it drops the prose
+/// (`"response_validity":"thinking_only"` as a substring match) into a boolean,
+/// so the same aggregator serves the store without either side re-parsing text.
+fn parseProfileRows(alloc: Allocator, content: []const u8, out: *std.ArrayList(metrics_mod.sessions.ActEventRow)) !void {
+    var it = std.mem.splitScalar(u8, content, '\n');
+    while (it.next()) |line| {
+        const trimmed = std.mem.trim(u8, line, " \r\t");
+        if (trimmed.len == 0) continue;
+
+        const ev = json.findString(trimmed, "event_type") orelse continue;
+        const kind = metrics_mod.sessions.ActEventRow.kindOf(ev) orelse continue;
+        const act_id = json.findInt(trimmed, "act_id", usize) orelse continue;
+        const ts = json.findInt(trimmed, "timestamp", i64) orelse continue;
+
+        var thinking_only = false;
+        var attempt: ?usize = null;
+        if (kind == .completed) {
+            thinking_only = std.mem.indexOf(u8, trimmed, "\"response_validity\":\"thinking_only\"") != null or
+                std.mem.indexOf(u8, trimmed, "\"recovery_class\":\"thinking_loop\"") != null;
+            attempt = json.findInt(trimmed, "attempt", usize);
+        }
+        try out.append(alloc, .{
+            .kind = kind,
+            .act_id = act_id,
+            .ts_ms = ts,
+            .thinking_only = thinking_only,
+            .attempt = attempt,
+        });
+    }
+}
+
 pub fn formatThinkingProfile(w: *utils.BufWriter, profile: ThinkingProfile) !void {
     try w.writeAll("## Thinking Profile\n");
     if (profile.total_acts == 0) {
@@ -596,21 +775,52 @@ fn printThinkingProfile(alloc: Allocator, io: std.Io, w: *utils.BufWriter, full_
     try formatThinkingProfile(w, profile);
 }
 
+/// Renders the thinking profile from `event_log` (Phase 2.2).
+///
+/// This is decision 20's condition met, not bypassed: the profile is *not*
+/// dropped and not re-derived here — `loadProfileRows` supplies the same three
+/// event types the JSONL scan reads, reduced to the same `ActEventRow`, and
+/// `profileFromRows` does the arithmetic for both sources. A session the store
+/// never mirrored still goes through the JSONL path.
+fn printThinkingProfileFromStore(alloc: Allocator, db: *metrics_mod.db.Db, w: *utils.BufWriter, session_uid: []const u8) !void {
+    const rows = metrics_mod.sessions.loadProfileRows(db, alloc, session_uid) catch return;
+    defer alloc.free(rows);
+    const profile = profileFromRows(alloc, rows) catch return;
+    try formatThinkingProfile(w, profile);
+}
+
 /// Inspect detailed session state by PID
 pub fn detailSession(alloc: Allocator, io: std.Io, pid: i32) ![]u8 {
     // PSEUDOCODE:
-    // 1. Locate journal file path and analyze session.
-    // 2. Format session status summary block.
-    // 3. Print recent events tail via printRecentEventsTail.
+    // 1. Locate the journal path (still the fallback and the reported path).
+    // 2. Open the metrics store once; take the summary from it when it knows
+    //    this PID, else scan the journal.
+    // 3. Render the same report from either source: the thinking profile and
+    //    the event tail read the same source as the summary, so a detail view
+    //    never mixes a stale header with a fresh tail.
     const sessions_dir = try getSessionsDir(alloc);
     defer alloc.free(sessions_dir);
 
     var path_buf: [512]u8 = undefined;
     const full_path = std.fmt.bufPrint(&path_buf, "{s}/journal_{d}.jsonl", .{ sessions_dir, pid }) catch return error.BufferTooSmall;
 
-    const summary = analyzeJournal(alloc, io, full_path, pid) catch |e| {
-        return std.fmt.allocPrint(alloc, "Session not found for PID {d} (error: {s}) at {s}", .{ pid, @errorName(e), full_path });
-    };
+    var store = metrics_mod.sessions.openStore(alloc, io);
+    defer if (store) |*db| db.close();
+
+    // Resolved together with the summary: a non-null `stored` means every
+    // section of this report can come from the store.
+    var stored_owned: ?metrics_mod.sessions.StoreSession = null;
+    if (store) |*db| {
+        stored_owned = metrics_mod.sessions.loadSession(db, alloc, pid) catch null;
+    }
+    defer if (stored_owned) |*s| s.deinit();
+
+    const summary: SessionSummary = if (stored_owned) |*stored|
+        summaryFromStore(alloc, io, pid, stored)
+    else
+        analyzeJournal(alloc, io, full_path, pid) catch |e| {
+            return std.fmt.allocPrint(alloc, "Session not found for PID {d} (error: {s}) at {s}", .{ pid, @errorName(e), full_path });
+        };
 
     var w = utils.BufWriter.init(alloc);
     defer w.deinit();
@@ -648,8 +858,16 @@ pub fn detailSession(alloc: Allocator, io: std.Io, pid: i32) ![]u8 {
         try w.print("- **Post-compact reinjections**: {d}\n\n", .{summary.post_compact_reinject});
     }
 
-    try printThinkingProfile(alloc, io, &w, full_path);
-    try printRecentEventsTail(alloc, io, &w, full_path);
+    // Sections 2.2 must not lose (decision 20): the thinking profile and the
+    // event tail. Both take the source the summary came from.
+    if (stored_owned) |*stored| {
+        const db = if (store) |*d| d else unreachable;
+        try printThinkingProfileFromStore(alloc, db, &w, stored.session_uid);
+        try printTailFromStore(alloc, db, &w, stored.session_uid);
+    } else {
+        try printThinkingProfile(alloc, io, &w, full_path);
+        try printRecentEventsTail(alloc, io, &w, full_path);
+    }
     return alloc.dupe(u8, w.list.items);
 }
 

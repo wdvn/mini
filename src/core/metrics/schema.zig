@@ -54,11 +54,59 @@ const ddl_v2 =
 pub const ddl_v3_act_started = "ALTER TABLE act ADD COLUMN started_ms INTEGER;";
 pub const ddl_v3_plan_event_type = "ALTER TABLE plan_event ADD COLUMN event_type TEXT;";
 
+/// Schema v4 (Phase 2.2): `event_log`, the mirror of the journal *stream*.
+///
+/// `list`/`detail` are not aggregates: they answer "what happened most recently,
+/// in what order" and they render the last 10-20 events verbatim. No table above
+/// can serve that. `act` stores one row per act and keeps only the *final*
+/// `agent_decision`; the events that dominate a journal (`act_started`,
+/// `llm_generation_ended`, `agent_decision`, `task_*`, `skill_loaded`,
+/// `rollback_completed`, `post_compact_reinject`) had no mirror at all — 4 of 29
+/// types were mapped. Porting `detail` on that store would have silently dropped
+/// its Recent Events section and half its thinking profile, which is exactly the
+/// regression decision 20 forbids.
+///
+/// Deliberately a **log**, not an index:
+///   - no PRIMARY KEY, so a replayed or duplicated event is a second row rather
+///     than an error. The store is a shadow (decision 1 keeps JSONL
+///     authoritative until Phase 3), and a dropped or doubled debug line costs a
+///     line of `detail` output, not a number.
+///   - `act_id` is nullable because half the event types carry none.
+///   - the derived columns only exist to make the thinking profile a query
+///     (`response_validity` / `recovery_class` / `attempt`) instead of a
+///     re-derivation from prose.
+///   - retention keeps the last `event_log_retention` events (see `writer.zig`),
+///     because this is the only unbounded table in the schema: an act costs one
+///     row in `act` but ~4 rows here.
+pub const ddl_v4_event_log =
+    \\CREATE TABLE IF NOT EXISTS event_log (
+    \\  session_uid       TEXT NOT NULL,
+    \\  ts_ms             INTEGER NOT NULL,
+    \\  act_id            INTEGER,
+    \\  event_type        TEXT NOT NULL,
+    \\  description       TEXT,
+    \\  response_validity TEXT,
+    \\  recovery_class    TEXT,
+    \\  attempt           INTEGER
+    \\);
+    \\CREATE INDEX IF NOT EXISTS ix_event_uid_ts ON event_log(session_uid, ts_ms);
+    \\CREATE INDEX IF NOT EXISTS ix_event_uid_act ON event_log(session_uid, act_id);
+;
+
+/// Rows kept in `event_log` once a write pushes it past the cap.
+///
+/// Sized from the measured shape of a journal: ~9,000 events over 30 sessions
+/// and 47 days, i.e. ~300 events/session. 50,000 rows therefore hold roughly 160
+/// sessions of full event history while the table stays under a few MB — enough
+/// that `list`/`detail` never hit the cap in normal use, bounded so that a long
+/// -lived install cannot grow the shadow store without limit.
+pub const event_log_retention: usize = 50_000;
+
 /// The v1 DDL, exposed only so tests can construct a pre-v2 database.
 pub const ddl_v1_test = ddl_v1;
 
 /// Current schema version. Bump together with a new step in `migrate`.
-pub const current_version: i64 = 3;
+pub const current_version: i64 = 4;
 
 pub const ddl_v1 =
     \\CREATE TABLE IF NOT EXISTS session (
@@ -188,6 +236,13 @@ pub fn migrate(db: *db_mod.Db) !void {
         if (!try hasColumn(db, "act", "started_ms")) try db.exec(ddl_v3_act_started);
         if (!try hasColumn(db, "plan_event", "event_type")) try db.exec(ddl_v3_plan_event_type);
         try db.exec("PRAGMA user_version = 3;");
+        try db.commit();
+    }
+    if (version < 4) {
+        try db.begin();
+        errdefer db.rollbackQuiet();
+        try db.exec(ddl_v4_event_log);
+        try db.exec("PRAGMA user_version = 4;");
         try db.commit();
     }
 }

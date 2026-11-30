@@ -137,6 +137,38 @@ pub fn openStore(alloc: std.mem.Allocator, io: std.Io) ?db_mod.Db {
     return schema_mod.openAndMigrate(path, alloc) catch null;
 }
 
+/// The PIDs the store knows, newest session first.
+///
+/// `list` used the journal *directory* as its index, which worked only while the
+/// store was a shadow of it. Phase 3.1 makes the store authoritative, and Phase
+/// 3.2 deletes journals after 14 days — at which point a directory listing stops
+/// naming sessions that the store still holds in full. This query is that index
+/// instead: one row per PID, positioned by its newest session, so a recycled PID
+/// is listed once (at its latest run), exactly like the journal file it replaces.
+///
+/// PIDs whose only session was evicted by the session-granular retention of
+/// decision 21 are still returned; `loadSession` reports them as null and the
+/// caller falls back to the journal, which is the intent.
+pub fn listPids(db: *db_mod.Db, alloc: std.mem.Allocator) ![]i32 {
+    const Ctx = struct {
+        pids: std.ArrayList(i32) = .empty,
+        alloc: std.mem.Allocator,
+        fn read(ctx: *@This(), r: *db_mod.RowReader) anyerror!void {
+            try ctx.pids.append(ctx.alloc, @intCast(r.int(0)));
+        }
+    };
+    var ctx = Ctx{ .alloc = alloc };
+    errdefer ctx.pids.deinit(alloc);
+    try db.queryEach(
+        "SELECT pid FROM session GROUP BY pid ORDER BY max(started_ms) DESC;",
+        &.{},
+        alloc,
+        &ctx,
+        Ctx.read,
+    );
+    return ctx.pids.toOwnedSlice(alloc);
+}
+
 /// Loads the newest session row for `pid`, or null when this PID was never
 /// mirrored. Null is the signal to fall back to the JSONL scan.
 ///

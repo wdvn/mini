@@ -395,25 +395,34 @@ fn formatSessionTableRow(alloc: Allocator, w: *utils.BufWriter, summary: Session
 
 /// List all recent sessions.
 ///
-/// The journal *directory* is still the index: it is what knows which PIDs ever
-/// ran, including the ones the store never mirrored (no backfill, decision 11).
-/// Each row is then filled from the store when that PID has a `session` row and
-/// from the journal otherwise — per PID, not per call, so one historical session
-/// does not force the other 29 rows through the slow path.
+/// The index is whatever the authoritative backend knows (RFC 002 Phase 3.1):
+/// with `MINI_LEDGER_BACKEND=sqlite` (default) the `session` table names the PIDs
+/// and the store fills every row; with `jsonl` the journal directory does, which
+/// is the pre-Phase-3 behaviour unchanged.
+///
+/// Both are needed, even after the flip. No backfill (decision 11) means the
+/// store starts empty and a journal from last week must still be listed, so the
+/// directory is merged in — but only as a *supplement*, and only for PIDs the
+/// store does not answer for. That ordering is what keeps the listing correct
+/// once Phase 3.2 deletes journals: a deleted journal no longer removes a
+/// session from the list, because the store was already the index.
 pub fn listSessions(alloc: Allocator, io: std.Io) ![]u8 {
     // PSEUDOCODE:
-    // 1. Open ~/.mini/sessions directory.
-    // 2. Open the metrics store once, or null when it is absent.
-    // 3. Iterate journal files, parse PID, load a summary (store first).
+    // 1. Open the store when the active backend is sqlite.
+    // 2. Seed the PID list from the store's `session` table (newest first).
+    // 3. Merge in PIDs that only have a journal on disk (store absent, pre-3.1
+    //    history, or a session whose stream was evicted).
+    // 4. Fill one row per PID through `loadSummary` (store first, journal else).
     const sessions_dir = try getSessionsDir(alloc);
     defer alloc.free(sessions_dir);
 
-    var dir = std.Io.Dir.cwd().openDir(io, sessions_dir, .{ .iterate = true }) catch |e| {
-        return std.fmt.allocPrint(alloc, "Could not open sessions directory: {s} ({s})", .{ sessions_dir, @errorName(e) });
+    var store = switch (metrics_mod.backend.active()) {
+        .sqlite => metrics_mod.sessions.openStore(alloc, io),
+        // The pre-Phase-3 path must not even open the file: on a machine without
+        // one, `openStore` correctly returns null, but the flag is also the way
+        // to prove the two paths differ, so it must not touch the store at all.
+        .jsonl => null,
     };
-    defer dir.close(io);
-
-    var store = metrics_mod.sessions.openStore(alloc, io);
     defer if (store) |*db| db.close();
 
     var w = utils.BufWriter.init(alloc);
@@ -422,16 +431,40 @@ pub fn listSessions(alloc: Allocator, io: std.Io) ![]u8 {
     try w.print("## Sessions & Subprocesses List (~/.mini/sessions)\n\n", .{});
     try w.print("| PID | Alive | Mode | State | Last Act | Errors | Details |\n|---|---|---|---|---|---|---|\n", .{});
 
+    var pids: std.ArrayList(i32) = .empty;
+    defer pids.deinit(alloc);
+
+    if (store) |*db| {
+        const stored_pids = metrics_mod.sessions.listPids(db, alloc) catch &.{};
+        defer alloc.free(stored_pids);
+        try pids.appendSlice(alloc, stored_pids);
+    }
+
+    // Supplement: PIDs with a journal on disk that the store did not name.
+    if (std.Io.Dir.cwd().openDir(io, sessions_dir, .{ .iterate = true })) |dir_value| {
+        var dir = dir_value;
+        defer dir.close(io);
+        var iter = dir.iterate();
+        while (try iter.next(io)) |entry| {
+            if (!std.mem.startsWith(u8, entry.name, "journal_") or !std.mem.endsWith(u8, entry.name, ".jsonl")) continue;
+            const pid = std.fmt.parseInt(i32, entry.name[8 .. entry.name.len - 6], 10) catch continue;
+            // A store-named PID is already listed at its newest session; adding
+            // the file again would print the same PID twice.
+            if (std.mem.indexOfScalar(i32, pids.items, pid) != null) continue;
+            try pids.append(alloc, pid);
+        }
+    } else |err| {
+        // With the store authoritative, an unreadable directory is only the loss
+        // of the legacy supplement, so it stays quiet — that is also the state a
+        // `--vacuum-legacy`'d install is in. Under `jsonl` the directory *is* the
+        // index, so an unreadable one is the same hard error it always was.
+        if (store == null) return std.fmt.allocPrint(alloc, "Could not open sessions directory: {s} ({s})", .{ sessions_dir, @errorName(err) });
+    }
+
     var count: usize = 0;
-    var iter = dir.iterate();
-    while (try iter.next(io)) |entry| {
-        if (!std.mem.startsWith(u8, entry.name, "journal_") or !std.mem.endsWith(u8, entry.name, ".jsonl")) continue;
-
-        const pid_str = entry.name[8 .. entry.name.len - 6];
-        const pid = std.fmt.parseInt(i32, pid_str, 10) catch continue;
-
+    for (pids.items) |pid| {
         var path_buf: [512]u8 = undefined;
-        const full_path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ sessions_dir, entry.name }) catch continue;
+        const full_path = std.fmt.bufPrint(&path_buf, "{s}/journal_{d}.jsonl", .{ sessions_dir, pid }) catch continue;
 
         const summary = loadSummary(alloc, io, if (store) |*db| db else null, full_path, pid) orelse continue;
         count += 1;
@@ -439,7 +472,7 @@ pub fn listSessions(alloc: Allocator, io: std.Io) ![]u8 {
     }
 
     if (count == 0) {
-        try w.writeAll("\n*(No session journals found in directory)*\n");
+        try w.writeAll("\n*(No sessions found in the metrics store or the journals directory)*\n");
     }
 
     return alloc.dupe(u8, w.list.items);
@@ -921,7 +954,18 @@ fn parseStatsFilter(alloc: Allocator, input_json: []const u8) metrics_mod.stats.
 /// point at the store, not to silently scan one journal and print a
 /// single-session number that looks global.
 pub fn statsReport(alloc: Allocator, io: std.Io, filter: metrics_mod.stats.Filter) ![]u8 {
-    var report = metrics_mod.stats.collectSql(alloc, io, filter) catch |err| switch (err) {
+    // The flag governs every read path, not just `list`/`detail`: with
+    // `MINI_LEDGER_BACKEND=jsonl` the aggregate must be computed from the
+    // journals exactly as before Phase 3, or "run it both ways and diff" would
+    // compare a SQL number against a SQL number and prove nothing.
+    var report = switch (metrics_mod.backend.active()) {
+        .jsonl => metrics_mod.stats.collectJsonl(alloc, io, filter) catch |e| return std.fmt.allocPrint(
+            alloc,
+            "Error: journal fallback failed ({s}).\n",
+            .{@errorName(e)},
+        ),
+        .sqlite => metrics_mod.stats.collectSql(alloc, io, filter),
+    } catch |err| switch (err) {
         // Store absent or unreadable: fall back to the journals, which are still
         // the source of truth (RFC 002 §3.5). The rendered header names the
         // source, so a reader can tell the two apart without being told.

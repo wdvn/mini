@@ -828,6 +828,8 @@ fn printAdvancedConfigHelp(io: std.Io) void {
         \\  MINI_SESSION_FILE     Direct path to session JSON file
         \\  MINI_NO_HISTORY       Disable in-memory history saving ("1" to disable)
         \\  MINI_BUDGET_MAX_TOKENS Maximum token budget per session (default: 10000000)
+        \\  MINI_JOURNAL_KEEP     Journal files retained per install (default: 30)
+        \\  MINI_LEDGER_BACKEND   Which store answers list/detail/stats: sqlite|jsonl (default: sqlite)
         \\
         \\Note: Shell environment variables always override .env and config.json values.
         \\

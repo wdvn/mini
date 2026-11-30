@@ -569,6 +569,17 @@ pub fn build(b: *std.Build) void {
     const metrics_retention_tests = b.addTest(.{ .root_module = metrics_retention_mod });
     const run_metrics_retention_tests = b.addRunArtifact(metrics_retention_tests);
     test_metrics_step.dependOn(&run_metrics_retention_tests.step);
+    // 3c7. Metrics cutover: which store answers (RFC 002 Phase 3.1)
+    const metrics_cutover_mod = b.createModule(.{
+        .root_source_file = b.path("testcases/test_metrics_cutover.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    metrics_cutover_mod.addImport("mini", test_mod);
+    const metrics_cutover_tests = b.addTest(.{ .root_module = metrics_cutover_mod });
+    const run_metrics_cutover_tests = b.addRunArtifact(metrics_cutover_tests);
+    test_metrics_step.dependOn(&run_metrics_cutover_tests.step);
 
     // test-unit step: run unit tests and testcases only
     const test_unit_step = b.step("test-unit", "Run unit tests & testcases only (without E2E mock)");

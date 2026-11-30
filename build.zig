@@ -558,6 +558,17 @@ pub fn build(b: *std.Build) void {
     const metrics_sessions_tests = b.addTest(.{ .root_module = metrics_sessions_mod });
     const run_metrics_sessions_tests = b.addRunArtifact(metrics_sessions_tests);
     test_metrics_step.dependOn(&run_metrics_sessions_tests.step);
+    // 3c6. Metrics retention semantics (RFC 002 Phase 3, decision 21)
+    const metrics_retention_mod = b.createModule(.{
+        .root_source_file = b.path("testcases/test_metrics_retention.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    metrics_retention_mod.addImport("mini", test_mod);
+    const metrics_retention_tests = b.addTest(.{ .root_module = metrics_retention_mod });
+    const run_metrics_retention_tests = b.addRunArtifact(metrics_retention_tests);
+    test_metrics_step.dependOn(&run_metrics_retention_tests.step);
 
     // test-unit step: run unit tests and testcases only
     const test_unit_step = b.step("test-unit", "Run unit tests & testcases only (without E2E mock)");
@@ -583,6 +594,7 @@ pub fn build(b: *std.Build) void {
     test_unit_step.dependOn(&run_metrics_read_tests.step);
     test_unit_step.dependOn(&run_metrics_stats_tests.step);
     test_unit_step.dependOn(&run_metrics_sessions_tests.step);
+    test_unit_step.dependOn(&run_metrics_retention_tests.step);
 
     // 3. E2E tests with mock LLM server
     const run_e2e = b.addSystemCommand(&.{

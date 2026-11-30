@@ -436,12 +436,17 @@ test "event_log retention keeps the newest rows" {
     try std.testing.expectEqual(@as(i64, 1), try db.queryInt(alloc, q_new));
 
     // The retention rule itself is only reachable above 50,000 rows, so the
-    // boundary is exercised through the explicit cap: keep the last 10.
+    // boundary is exercised through the explicit cap. Trimming is
+    // **session-granular** (decision 21): all 50,020 rows belong to one session,
+    // and the newest session is never deleted, so a cap of 10 cannot remove
+    // anything here. That is the honest failure — an over-cap table costs disk,
+    // while slicing the session would hand `detail` a report whose first 50,010
+    // events silently vanished. `test_metrics_retention.zig` covers the
+    // multi-session eviction that a well-formed cap actually reaches.
     w.pruneEventLog(10);
-    try std.testing.expectEqual(@as(i64, 10), try db.queryInt(alloc, "SELECT count(*) FROM event_log;"));
+    try std.testing.expectEqual(@as(i64, @intCast(total)), try db.queryInt(alloc, "SELECT count(*) FROM event_log;"));
     try std.testing.expectEqual(@as(i64, 1), try db.queryInt(alloc, q_new));
-    // The oldest rows are the ones dropped, because the trim is on `rowid`.
-    try std.testing.expectEqual(@as(i64, 0), try db.queryInt(alloc,
+    try std.testing.expectEqual(@as(i64, 1), try db.queryInt(alloc,
         "SELECT count(*) FROM event_log WHERE description = 'event-0';"));
 }
 

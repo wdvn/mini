@@ -329,19 +329,51 @@ pub const Writer = struct {
         if (self.events_logged % event_log_prune_every == 0) self.pruneEventLog(schema.event_log_retention);
     }
 
-    /// Drops the oldest `event_log` rows above `keep`.
+    /// Drops whole sessions from `event_log` until the remainder fits `keep`.
     ///
-    /// `rowid` is the insertion order, which is the order `detail` reads the tail
-    /// in, so the cap always trims the *oldest* events and never the ones a
-    /// report is about to render.
+    /// Trimming is **session-granular, never row-granular** (decision 21). A
+    /// rowid cut slices through whichever session straddles the boundary, so
+    /// `detail` then renders a report whose first N events silently vanish —
+    /// indistinguishable, in the output, from a session that simply started
+    /// later. That was tolerable while the journal was authoritative and could
+    /// contradict it; under decision 21 nothing else holds the same events, so a
+    /// silently partial read has no counter-check at all. The invariant this
+    /// guarantees instead is: **a session is either fully present or fully
+    /// absent**, and absence is reported as absence (`sessions.loadSession`
+    /// returns null, which makes the caller fall back to the journal).
+    ///
+    /// The cap is a real bound: sessions are evicted oldest-first until the
+    /// remaining events no longer exceed `keep`. Two deliberate exceptions, both
+    /// preferring a large table over a wrong report:
+    ///   - the **newest** session is never evicted, however large it is, because
+    ///     it is the one a `detail` call actually targets;
+    ///   - a result is therefore allowed to stay over-cap when one session alone
+    ///     exceeds it — disk is cheaper than a truncated history.
+    ///
+    /// Ordering is by the session's newest `rowid`, i.e. insertion order, the
+    /// same order `detail` reads a tail in.
     ///
     /// `keep` is a parameter rather than the constant so the retention rule is
     /// testable without writing 50,000 rows into a test database.
     pub fn pruneEventLog(self: *Writer, keep: usize) void {
-        var buf: [160]u8 = undefined;
+        // PSEUDOCODE:
+        //   1. Per session: row count and newest rowid (one group-by scan).
+        //   2. Running total of rows *newer* than each session, newest-first.
+        //   3. Evict sessions whose before + n exceeds `keep` — that is, every
+        //      session the cap cannot afford to keep, oldest-first.
+        //   4. Never evict the newest session (highest rowid).
+        var buf: [768]u8 = undefined;
         const sql = std.fmt.bufPrint(&buf,
-            "DELETE FROM event_log WHERE rowid <= (SELECT max(rowid) - {d} FROM event_log);",
-            .{keep}) catch return;
+            "DELETE FROM event_log WHERE session_uid IN (" ++
+            "  SELECT session_uid FROM (" ++
+            "    SELECT session_uid, n, max_rid, " ++
+            "           SUM(n) OVER (ORDER BY max_rid DESC ROWS UNBOUNDED PRECEDING) - n AS before " ++
+            "    FROM (SELECT session_uid, count(*) AS n, max(rowid) AS max_rid " ++
+            "          FROM event_log GROUP BY session_uid) " ++
+            "  ) WHERE before + n > {d}" ++
+            ") AND session_uid <> (" ++
+            "  SELECT session_uid FROM event_log ORDER BY rowid DESC LIMIT 1" ++
+            ");", .{keep}) catch return;
         const s = self.db.prepare(sql, self.alloc) catch return;
         defer self.db.finalize(s);
         s.stepDone() catch {};

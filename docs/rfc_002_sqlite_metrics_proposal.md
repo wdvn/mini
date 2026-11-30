@@ -867,7 +867,7 @@ Suite: `test-metrics` **37/37** (8 added); `test-unit` **635 pass / 0 fail**; fu
 |---|---|---|
 | 3.1 | Flip the writer default: SQLite is the source of truth, JSONL becomes the fallback (`MINI_LEDGER_BACKEND`, default `sqlite`) | agent runs with the flag both ways; no behavioural diff in the transcript |
 | 3.2 | Keep JSONL files 14 days; `--vacuum-legacy` is an explicit opt-in that deletes them | DB queries unaffected after vacuum |
-| 3.3 | Decide whether JSONL stays a *write* target at all. It is not read for behaviour anywhere (only `RESUME` reads task history, not journals), so "JSONL becomes the fallback" has no consumer to serve — the honest options are "stop writing it, keep the files 14 days" or "keep writing it for human grep". | measure write cost both ways; confirm no code path reads a journal to make a decision |
+| 3.3 | ~~Decide whether JSONL stays a *write* target~~ — **decided: keep writing (option B)** | Confirmed the premise: no code path reads a journal to make a decision (`--resume`/`--continue` read the RFC-030 durable task manager). Chosen for human `grep`/`tail` value of a plain-text, append-only stream, at the cost of one write per event. Consequence recorded as decision 21. |
 
 **Sequencing note for 3.1.** The flip is a one-line default change, but it is only safe after
 2.A.1–2.A.6 close the coverage gaps: at the moment the JSONL is the *only* record of
@@ -892,6 +892,55 @@ would discard data that nothing else stores. The flip is therefore last, not fir
 `metrics.db` therefore starts **empty** at the flip and accumulates real data from that moment
 on. The cost is that the first interesting `/stats` report needs a few days of usage; the
 benefit is that no number in the database is a partially-reconstructed guess.
+
+#### Phase 3.3 outcome — JSONL retention decided (option B)
+
+3.3 asked whether the journal stays a write target once SQLite is authoritative. **It does.**
+The premise was verified before deciding: nothing reads a journal to make a decision —
+`--resume` / `--continue` read the RFC-030 durable task manager, and `session_diagnostics` is
+the only journal reader left, in a fallback role. A plain-text, append-only, greppable stream is
+worth one write per event for human debugging, which is the only consumer it has left.
+
+That choice is not free, and it turned a latent Phase 2.2 defect into a correctness bug. Once
+the journal is a *retained artifact* rather than the primary read path, `event_log` becomes the
+only thing serving the stream to `list`/`detail` — so a silently partial read there has nothing
+left to contradict it. Phase 2.2 had capped `event_log` by global `rowid`:
+
+```sql
+DELETE FROM event_log WHERE rowid <= (SELECT max(rowid) - 100 FROM event_log);  -- wrong
+```
+
+A rowid cut slices through whichever session straddles the boundary. Measured: three sessions of
+100 events against a cap of 150 left `mid@2` holding **50 of its 100** events and `old@1` gone —
+and a single 300-event session against a cap of 100 was truncated to 50. `detail` then renders
+a report whose first N events simply are not there, which is indistinguishable from a session
+that started later. Under the shadow-write model that was survivable; under decision 21 it is
+the worst available outcome.
+
+Fixed in two places, with the invariant now explicit — **a session is either fully present or
+fully absent**:
+
+1. `Writer.pruneEventLog` evicts **whole sessions, oldest-first by newest `rowid`**, until the
+   remainder fits the cap. The newest session is never evicted (it is what `detail` targets),
+   and a single session larger than the cap therefore leaves the table over-cap. That is the
+   deliberate trade: disk is cheaper than a wrong answer.
+2. `sessions.loadSession` returns **null** when a PID has a `session` row but no `event_log`
+   rows. `logEvent` mirrors every event, so a mirrored session always has at least
+   `session_started`; an empty stream can only mean eviction. Returning a zeroed summary instead
+   would render "0 events, no last event, no profile" for a session with a full journal on
+   disk — a wrong answer shaped exactly like a fact. Null makes the caller fall back to the
+   journal, which is the whole point of keeping it.
+
+Both are encoded in `testcases/test_metrics_retention.zig` (4 tests), and both tests fail on the
+pre-fix code (`rowid` trim restored → 5 build steps fail, 3 retention assertions fail).
+
+**Degradation verified with a deliberately corrupt store.** `metrics.db` overwritten with
+garbage, then a real run: the turn completes normally (`alive_ok`, 22 tokens) and the journal is
+still written (13 events). This is what makes "SQLite is the source of truth" safe to state —
+a corrupt store costs history, never an act.
+
+Suite: `test-metrics` **41/41** (4 added); `test-unit` **639 pass / 0 fail**; full
+`zig build test` exits 0 (61/61 steps).
 
 ---
 
@@ -951,6 +1000,7 @@ benefit is that no number in the database is a partially-reconstructed guess.
 | 18 | **Schema v3 adds `act.started_ms`; JSONL stops being the only source of act-start time** | measured pre-Phase-2: `act_started` is the most frequent event (2,003 of 8,049) and has no mirror, so per-act wall-clock latency and the whole thinking profile are unreachable from SQL. |
 | 19 | **Phase 2 fixes the writer before porting the reader** | D1 alone would make `/stats` report a 0 % error rate over 12 real failures; a read path on that store is worse than no read path. |
 | 20 | ~~`detail`'s thinking profile keeps reading JSONL until it has a SQL source~~ — **closed in Phase 2.2** | `computeThinkingProfile` needs `act_started` + `llm_generation_ended` + `act_completed`; accepting a silently truncated `detail` would be a regression disguised as a port. Phase 2.2 gave it that source (`event_log`, schema v4) and met the condition the only way that keeps one implementation: the profile logic moved into `profileFromRows` over a `ActEventRow`, which both the JSONL scanner and the SQL reader reduce to. |
+| 21 | **JSONL keeps being written (option B), and `event_log` retention is session-granular** | 3.3 resolved in favour of "keep writing it for human grep" rather than "stop writing". Two consequences, both enforced in code: (a) the journal is now a *retained artifact*, so `event_log` is the only consumer of the stream and a silently partial read there has no counter-check — a rowid trim that slices a session is therefore forbidden; a session is either fully present or absent, absence is reported as `null` so the caller falls back to the journal, and the newest session is never evicted. (b) Since nothing reads a journal to make a decision (§3.3, confirmed: `--resume`/`--continue` read the RFC-030 durable task manager, not journals), the journal's degradation path is what makes "SQLite is the source of truth" safe: a corrupt store costs history, never an act — verified with a deliberately garbage `metrics.db`. |
 
 ## 8. Open questions
 

@@ -189,6 +189,19 @@ pub fn loadSession(db: *db_mod.Db, alloc: std.mem.Allocator, pid: i32) !?StoreSe
         self.total_events = ctx.v[0] orelse 0;
     }
 
+    // A session row whose stream is empty means the events were evicted, not
+    // that the session did nothing: `logEvent` mirrors *every* event, so any
+    // mirrored session has at least `session_started` in here. Reporting that as
+    // a zeroed summary would render "0 events, no last event, no profile" for a
+    // session that has a full journal on disk — a wrong answer shaped exactly
+    // like a fact. Null instead, which is the caller's signal to read the
+    // journal (Phase 3 decision 21: retention is session-granular, so absent is
+    // always all-or-nothing).
+    if (self.total_events == 0) {
+        self.deinit();
+        return null;
+    }
+
     {
         // The JSONL scan counts a line as an error when `error_detail` is
         // non-null. `err` is the faithful equivalent for the *provider* shapes,

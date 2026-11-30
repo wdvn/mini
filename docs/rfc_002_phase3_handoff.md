@@ -1,4 +1,4 @@
-# RFC 002 — handoff note (Phase 2.2 done, next is Phase 3)
+# RFC 002 — handoff note (3.3 decided: option B, next is 3.1/3.2)
 
 Working state as of branch `pr/rfc002-metrics-sqlite`. This is a scratch note for
 resuming work, not part of the RFC. The authoritative design lives in
@@ -15,11 +15,12 @@ what was surprising, and what to do next.
 | Phase 2.A (write-path defects, schema v3) | done (`022a97d`) |
 | Phase 2.1 (`stats` + `/stats` + JSONL fallback) | **done** — 6 commits |
 | Phase 2.2 (`list`/`detail` from SQL, schema v4) | **done** — 6 steps |
-| Phase 3 (flip the default) | not started; must stay last |
+| Phase 3.3 (JSONL retention) | **done** — option B, decision 21 |
+| Phase 3.1/3.2 (flip the default, 14-day retention) | next |
 
-Suite: `zig build test-metrics` → 37/37, no leaks, no logged errors.
-`zig build test-unit` → 635 pass / 0 fail. Full `zig build test` exits 0 with E2E
-11/11. The two failures recorded in the 2.1 note (`test_skills_lazy_index.issue9`,
+Suite: `zig build test-metrics` → 41/41, no leaks, no logged errors.
+`zig build test-unit` → 639 pass / 0 fail. Full `zig build test` exits 0 (61/61 steps)
+with E2E 11/11. The two failures recorded in the 2.1 note (`test_skills_lazy_index.issue9`,
 `process_manager.killJob`) no longer reproduce.
 
 ## What landed in 2.1
@@ -70,6 +71,13 @@ Live check on a real run: 9 `gen_ms` samples → SQL returned
     `SQLITE_OPEN_CREATE`, so a bare open fabricates an empty `metrics.db` in a
     fresh `MINI_HOME` and the caller reports "no session" instead of falling back
     to the journal. `sessions.openStore` guards on existence first.
+13. **`&array` is not a `[]const u8` of the written length.** `bufPrint` into a
+    `[400]u8` returns a correctly-sized slice, but passing `&buf` to `Db.open`
+    hands SQLite the path plus ~380 bytes of undefined memory and fails as an
+    opaque `Error.OpenFailed`. Return the slice, never the array.
+14. **Prune by session, not by row.** `event_log` retention is the one place where
+    a row-granular trim silently corrupts a report (decision 21, see above). Any
+    new table that mirrors a *stream* inherits the same rule.
 
 ## What landed in 2.2
 
@@ -102,24 +110,60 @@ return` ran before `errRecorded`, and `err.turn_index` is nullable while `act`'s
 is not), and `llm_call_throttled` was absent from the `err` event set, so the
 `/stats` provider-error table counted every failure except rate limits.
 
-## What to do next (Phase 3)
+## 3.3 decided: JSONL stays (option B)
 
-The flip. Read `### Phase 3` in the RFC first: 3.3 is still an open decision, not
-a task — the RFC states plainly that "JSONL becomes the fallback" has **no
-consumer** (nothing reads a journal to make a decision), so the honest options are
-"stop writing it, keep the files 14 days" or "keep writing it for human grep".
-Settle that before writing code.
+Verified before deciding: nothing reads a journal to make a decision. `--resume` /
+`--continue` read the RFC-030 durable task manager; `session_diagnostics` is the
+only journal reader left, in a fallback role. Option B keeps a plain-text,
+append-only, greppable stream for human debugging, at one write per event.
 
-3.1 (`MINI_LEDGER_BACKEND`, default `sqlite`) is a one-line default change but is
-only safe now that 2.A.1–2.A.6 and 2.2 closed the coverage gaps. Before flipping,
-confirm the gap list in the sequencing note is empty on this branch: `act_started`,
-`task_completed`, `rollback_completed` and every `plan_*` event now have a stream
-mirror, so nothing is discarded by flipping.
+Consequence is decision 21, and it is what forced the `event_log` fix below —
+once the journal is a *retained artifact*, the store is the only stream serving
+`list`/`detail`, so a silently partial read has nothing left to contradict it.
 
-Open at the flip: `event_log` retention (50k) stops being a shadow trim and
-becomes a real data-loss bound once JSONL is no longer written. Re-measure, and
-make sure Phase 3's 14-day file retention and the 50k cap cannot delete the same
-events twice over.
+## Defect found and fixed on the way (`event_log` retention)
+
+Phase 2.2 capped `event_log` by global `rowid`:
+
+```sql
+DELETE FROM event_log WHERE rowid <= (SELECT max(rowid) - N FROM event_log);
+```
+
+That slices through whichever session straddles the boundary. Measured: three
+sessions of 100 events against a cap of 150 left `mid@2` holding **50 of 100**
+events and `old@1` gone; a single 300-event session against a cap of 100 was
+truncated to 50. `detail` then renders a report missing its first N events, which
+looks identical to a session that started later.
+
+Invariant now enforced: **a session is fully present or fully absent.**
+
+- `pruneEventLog` evicts whole sessions, oldest-first by newest `rowid`. The
+  newest session is never evicted, so one session larger than the cap leaves the
+  table over-cap — deliberate: disk is cheaper than a wrong answer.
+- `loadSession` returns **null** (not a zeroed summary) when the `session` row
+  exists but the stream is empty. `logEvent` mirrors every event, so emptiness can
+  only mean eviction; a zeroed summary would render "0 events" for a session with
+  a full journal on disk — a wrong answer shaped like a fact.
+
+Encoded in `testcases/test_metrics_retention.zig` (4 tests). Both fail on the
+pre-fix code: restoring the rowid trim fails 5 build steps.
+
+## What to do next (3.1 / 3.2)
+
+3.3 is closed, so what remains is the flip itself:
+
+- **3.1** — `MINI_LEDGER_BACKEND`, default `sqlite`. One line, but decided by the
+  ordering note, and every coverage gap it named is now closed. Verification is
+  "no behavioural diff in the transcript", run both ways.
+- **3.2** — 14-day journal retention. Today `MINI_JOURNAL_KEEP` counts **files**
+  (default 30, `journal.zig`), not days. Decide whether 3.2 changes that unit or
+  adds a second rule; a file-count cap and a day cap together need to not fight.
+
+Before flipping, note that `event_log` retention stops being a shadow trim and
+becomes a data-loss bound. With decision 21 the journal *does* survive as a
+backstop, which is precisely why the session-granular rule above had to land
+first — but re-measure the 50k cap now that it is load-bearing, and make sure
+3.2's day rule and the 50k cap cannot delete the same events twice over.
 
 ## Unrelated issues noticed, deliberately not fixed
 

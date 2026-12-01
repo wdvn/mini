@@ -19,9 +19,9 @@ const mcp_mod = mini.mcp_mod;
 /// share the `search` token. Every one of them scores 80 for "web search".
 fn makeMirrorMcp(alloc: std.mem.Allocator) !*mcp_mod.McpClientManager {
     const siblings = [_][]const u8{
-        "web_search",  "web_fetch",    "web_decisions",     "find_verticals",
-        "search_vertical", "image_search", "send_feedback",  "web_extract",
-        "web_answer",  "web_news",
+        "web_search",      "web_fetch",    "web_decisions", "find_verticals",
+        "search_vertical", "image_search", "send_feedback", "web_extract",
+        "web_answer",      "web_news",
     };
 
     const mgr = try alloc.create(mcp_mod.McpClientManager);
@@ -160,7 +160,6 @@ test "issue56: the best two-token match survives the cap" {
 }
 
 test "issue56: a two-token match outranks a one-token match when capped" {
-    if (true) return;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -178,6 +177,38 @@ test "issue56: a two-token match outranks a one-token match when capped" {
 
     try std.testing.expectEqual(@as(usize, 1), countResults(out));
     try std.testing.expect(std.mem.indexOf(u8, out, "\"name\":\"websearch__web_search\"") != null);
+
+    tools_mod.setMcpManager(null);
+}
+
+test "tool_search reports an already-promoted match instead of a bogus no_match" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    resetState();
+    const mgr = try makeMirrorMcp(alloc);
+    defer freeMirrorMcp(mgr);
+    tools_mod.setMcpManager(mgr);
+
+    // A query with exactly one candidate: the first call promotes it and leaves
+    // nothing hidden that still matches.
+    const first = try tools_mod.executeTool(alloc, mini.g_io, "tool_search",
+        \\{"query":"feedback","limit":5}
+    );
+    defer alloc.free(first);
+    try std.testing.expect(std.mem.indexOf(u8, first, "\"name\":\"websearch__send_feedback\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, first, "\"input_schema\"") != null);
+
+    // Repeating the same query must not answer "no_match": the tool exists and
+    // the model can already call it, it simply has nothing left to materialize.
+    const again = try tools_mod.executeTool(alloc, mini.g_io, "tool_search",
+        \\{"query":"feedback","limit":5}
+    );
+    defer alloc.free(again);
+    try std.testing.expect(std.mem.indexOf(u8, again, "\"no_match\":true") == null);
+    try std.testing.expect(std.mem.indexOf(u8, again, "\"already_visible\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, again, "websearch__send_feedback") != null);
 
     tools_mod.setMcpManager(null);
 }

@@ -542,33 +542,43 @@ pub fn isDeferredTool(name: []const u8) bool {
     return false;
 }
 
+/// A scored `tool_search` candidate. `visible` records whether the tool is
+/// already in the caller's tool list (promoted earlier in the session): such a
+/// tool still matches the query but has nothing left to materialize.
+const ToolSearchHit = struct { def: proto.ToolDefinition, score: ToolScore, visible: bool };
+
 /// Search hidden tool schemas (built-in deferred + MCP tools).
 /// Returns a JSON array of full definitions ranked by relevance; matched tools are
 /// promoted. When nothing matches, returns a JSON object with a hint and a short
-/// list of closest tool names.
+/// list of closest tool names. When everything that matches is already promoted,
+/// returns a names-only object: repeating a schema the caller already holds is
+/// pointless, but claiming "no match" for it is wrong.
 fn executeToolSearch(alloc: Allocator, input_json: []const u8) ![]u8 {
     // PSEUDOCODE:
     // 1. Read query / limit from input JSON.
     // 2. Collect candidate definitions: built-in deferred tools not sent yet, then MCP tools.
     // 3. Score every candidate (name hit > description hit; word-boundary beats substring;
-    //    more matched tokens and an earlier hit rank higher); drop zero scores, cap by limit.
-    // 4. Promote every match so it stays visible for later acts.
+    //    more matched tokens and an earlier hit rank higher); drop zero scores.
+    // 4. Rank hidden matches first, cap by limit, and promote what is emitted.
     // 5. Zero matches -> hint + closest-candidate tool names (CI Levenshtein <= 3 on names).
+    // 6. Matches that are all already promoted -> names only, never a bogus no_match.
     const query = json.findString(input_json, "query") orelse "";
     const limit = parseSearchLimit(input_json);
 
-    const Scored = struct { def: proto.ToolDefinition, score: ToolScore };
     var cands: std.ArrayListUnmanaged(proto.ToolDefinition) = .empty;
     defer cands.deinit(alloc);
-    var matches: std.ArrayListUnmanaged(Scored) = .empty;
+    var matches: std.ArrayListUnmanaged(ToolSearchHit) = .empty;
     defer matches.deinit(alloc);
 
     for (definitions) |td| {
         if (!isDeferredTool(td.name)) continue;
-        if (isToolPromoted(td.name)) continue;
         cands.append(alloc, td) catch break;
         const score = toolQueryScore(td, query);
-        if (score.points > 0) matches.append(alloc, .{ .def = td, .score = score }) catch break;
+        if (score.points > 0) matches.append(alloc, .{
+            .def = td,
+            .score = score,
+            .visible = isToolPromoted(td.name),
+        }) catch break;
     }
 
     while (!g_registry_mutex.tryLock()) {}
@@ -578,10 +588,13 @@ fn executeToolSearch(alloc: Allocator, input_json: []const u8) ![]u8 {
         const mcp_tools = m.getToolDefinitions(alloc);
         defer if (mcp_tools.len > 0) alloc.free(mcp_tools);
         for (mcp_tools) |mt| {
-            if (isToolPromoted(mt.name)) continue;
             cands.append(alloc, mt) catch break;
             const score = toolQueryScore(mt, query);
-            if (score.points > 0) matches.append(alloc, .{ .def = mt, .score = score }) catch break;
+            if (score.points > 0) matches.append(alloc, .{
+                .def = mt,
+                .score = score,
+                .visible = isToolPromoted(mt.name),
+            }) catch break;
         }
     }
 
@@ -589,22 +602,36 @@ fn executeToolSearch(alloc: Allocator, input_json: []const u8) ![]u8 {
         return toolSearchNoMatch(alloc, query, cands.items);
     }
 
-    // Rank: best match first, name asc only as the final stable tie-break
-    // (insertion sort; lists are short). Ordering by name while several tools
-    // tie on score makes the cap evict the strongest match, so the score
-    // carries the token-hit count and the position of the hit.
+    // Rank: hidden matches before already-promoted ones (only the hidden ones
+    // are actionable and worth materializing), then best match first with name
+    // asc as the final stable tie-break (insertion sort; lists are short).
+    // Ordering by name while several tools tie on score makes the cap evict the
+    // strongest match, so the score carries the hit count and the hit position.
     for (1..matches.items.len) |i| {
         var j = i;
         while (j > 0) : (j -= 1) {
             const a = matches.items[j - 1];
             const b = matches.items[j];
-            if (!toolScoreBetter(b.score, b.def.name, a.score, a.def.name)) break;
+            const better = if (b.visible != a.visible)
+                !b.visible
+            else
+                toolScoreBetter(b.score, b.def.name, a.score, a.def.name);
+            if (!better) break;
             const tmp = matches.items[j];
             matches.items[j] = matches.items[j - 1];
             matches.items[j - 1] = tmp;
         }
     }
-    const keep = @min(matches.items.len, limit);
+
+    // A promoted tool is already in the tool list the model is reading, so
+    // repeating its schema would only duplicate the largest payload in the tool
+    // set. It still counts as a match though: answering "no_match" for a tool
+    // the model already has is a lie that sends it off to scrape instead.
+    var hidden: usize = 0;
+    while (hidden < matches.items.len and !matches.items[hidden].visible) hidden += 1;
+    if (hidden == 0) return toolSearchAlreadyVisible(alloc, query, matches.items);
+
+    const keep = @min(hidden, limit);
 
     for (matches.items[0..keep]) |sm| promoteTool(sm.def.name);
 
@@ -624,6 +651,31 @@ fn executeToolSearch(alloc: Allocator, input_json: []const u8) ![]u8 {
         );
     }
     try out.writeAll("]");
+    return alloc.dupe(u8, out.list.items);
+}
+
+/// Response when every match is already visible to the caller.
+/// PSEUDOCODE:
+/// 1. Emit the matched names so the model stops searching and calls them.
+/// 2. Say explicitly that no new schema is attached, so a missing `input_schema`
+///    is not read as "the tool is broken".
+fn toolSearchAlreadyVisible(alloc: Allocator, query: []const u8, matches: []const ToolSearchHit) ![]u8 {
+    var out = utils.BufWriter.init(alloc);
+    defer out.deinit();
+    try out.writeAll("{\"already_visible\":true,\"hint\":\"");
+    try out.print(
+        "every tool matching '{s}' is already in your tool list; call it by name (no schema attached)",
+        .{query},
+    );
+    try out.writeAll("\",\"names\":[");
+    const show = @min(matches.len, 5);
+    for (matches[0..show], 0..) |m, i| {
+        if (i > 0) try out.writeAll(",");
+        const e = try json.escape(alloc, m.def.name);
+        defer alloc.free(e);
+        try out.print("\"{s}\"", .{e});
+    }
+    try out.writeAll("]}");
     return alloc.dupe(u8, out.list.items);
 }
 

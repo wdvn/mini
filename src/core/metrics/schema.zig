@@ -75,9 +75,9 @@ pub const ddl_v3_plan_event_type = "ALTER TABLE plan_event ADD COLUMN event_type
 ///   - the derived columns only exist to make the thinking profile a query
 ///     (`response_validity` / `recovery_class` / `attempt`) instead of a
 ///     re-derivation from prose.
-///   - retention keeps the last `event_log_retention` events (see `writer.zig`),
-///     because this is the only unbounded table in the schema: an act costs one
-///     row in `act` but ~4 rows here.
+///   - retention keeps the `event_log_retention_sessions` most recent sessions
+///     (see `writer.zig`), because this is the only unbounded table in the
+///     schema: an act costs one row in `act` but ~4 rows here.
 pub const ddl_v4_event_log =
     \\CREATE TABLE IF NOT EXISTS event_log (
     \\  session_uid       TEXT NOT NULL,
@@ -93,14 +93,20 @@ pub const ddl_v4_event_log =
     \\CREATE INDEX IF NOT EXISTS ix_event_uid_act ON event_log(session_uid, act_id);
 ;
 
-/// Rows kept in `event_log` once a write pushes it past the cap.
+/// Sessions whose events `event_log` keeps (RFC 002 decision 22).
 ///
-/// Sized from the measured shape of a journal: ~9,000 events over 30 sessions
-/// and 47 days, i.e. ~300 events/session. 50,000 rows therefore hold roughly 160
-/// sessions of full event history while the table stays under a few MB — enough
-/// that `list`/`detail` never hit the cap in normal use, bounded so that a long
-/// -lived install cannot grow the shadow store without limit.
-pub const event_log_retention: usize = 50_000;
+/// The cap counts **sessions**, not rows and not days. Rows is the wrong unit: it
+/// is proportional to event verbosity, so one chatty session can evict a dozen
+/// quiet ones. Days is worse: it is not monotonic in history size, and a day
+/// cutoff in the journal plus a row cap here could delete the same events twice
+/// over — the exact conflict the Phase 3 handoff told step 3.2 to avoid.
+///
+/// 100 is the same window the journal keeps (`journal.default_max_journal_sessions`,
+/// one file per session), so both stores hold the same sessions and neither can
+/// contradict the other about which history exists. Sized from the measured shape
+/// of a journal — ~300 events/session — so 100 sessions stay well under a few MB
+/// while `list`/`detail` still find everything they are asked about.
+pub const event_log_retention_sessions: usize = 100;
 
 /// The v1 DDL, exposed only so tests can construct a pre-v2 database.
 pub const ddl_v1_test = ddl_v1;

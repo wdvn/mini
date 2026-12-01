@@ -35,10 +35,6 @@ pub const Writer = struct {
     st_snapshot: ?db_mod.Stmt = null,
     st_plan: ?db_mod.Stmt = null,
     st_event: ?db_mod.Stmt = null,
-    /// Rows written to `event_log` since this writer opened. Counted here rather
-    /// than queried so the retention prune can run on a cheap modulus instead of
-    /// a `count(*)` per event.
-    events_logged: usize = 0,
 
     /// Opens (and migrates) the metrics database.
     /// Returns null when the path cannot be opened — a missing metrics store is
@@ -89,6 +85,18 @@ pub const Writer = struct {
         s.bindTextOpt(8, rec.mode) catch return;
         s.bindInt(9, rec.started_ms) catch return;
         s.stepDone() catch {};
+
+        // Retention runs here, once per process launch. The session count is the
+        // one quantity that can push this table past its cap, and it grows by
+        // exactly one here. It cannot be tracked with a per-writer counter: every
+        // process opens its own `Writer`, so a counter would never reach 100 and
+        // the prune would be dead code. Nor does it belong on the event path —
+        // re-running this grouped scan for each of a session's ~300 events would
+        // answer the same question 300 times. One grouped scan over at most
+        // `event_log_retention_sessions` sessions per launch is cheap, and is the
+        // same shape as the task-GC lesson in `core/task/retention.zig`, where
+        // doing the work per event instead of once was a two-minute stall.
+        self.pruneEventLog(schema.event_log_retention_sessions);
     }
 
     /// Closes the session row so "still running" is queryable.
@@ -305,12 +313,12 @@ pub const Writer = struct {
     /// is the only writer called for *every* event, so it must stay the cheapest
     /// one — a single-row insert with no transaction, like `errRecorded`.
     ///
-    /// Retention. `event_log` is the one table whose row count is proportional
-    /// to acts × ~4 rather than acts, so it is also the one table that would grow
-    /// without bound. Every `event_log_prune_every` inserts the oldest rows above
-    /// `schema.event_log_retention` are dropped. Doing it here, inside the write
-    /// path, means a store that is only ever read never pays for it; a prune
-    /// failure is dropped like every other metrics failure.
+    /// Retention. `event_log` is the one table whose row count is proportional to
+    /// acts × ~4 rather than acts, so it is the one table that would grow without
+    /// bound. The cap is a **session count**
+    /// (`schema.event_log_retention_sessions`), enforced once per launch in
+    /// `sessionStarted` — see the note there. A prune failure is dropped like
+    /// every other metrics failure.
     pub fn eventLogged(self: *Writer, rec: EventRecord) void {
         const s = self.stmt(&self.st_event,
             "INSERT INTO event_log (session_uid, ts_ms, act_id, event_type, description, " ++
@@ -325,8 +333,6 @@ pub const Writer = struct {
         s.bindIntOpt(8, if (rec.attempt) |a| @as(i64, @intCast(a)) else null) catch return;
         s.stepDone() catch return;
 
-        self.events_logged += 1;
-        if (self.events_logged % event_log_prune_every == 0) self.pruneEventLog(schema.event_log_retention);
     }
 
     /// Drops whole sessions from `event_log` until the remainder fits `keep`.
@@ -342,48 +348,49 @@ pub const Writer = struct {
     /// absent**, and absence is reported as absence (`sessions.loadSession`
     /// returns null, which makes the caller fall back to the journal).
     ///
-    /// The cap is a real bound: sessions are evicted oldest-first until the
-    /// remaining events no longer exceed `keep`. Two deliberate exceptions, both
-    /// preferring a large table over a wrong report:
+    /// The cap counts **sessions**: the `keep` most recent are retained and every
+    /// older session is evicted whole. Rows was the wrong unit — proportional to
+    /// event verbosity, so one chatty session could evict a dozen quiet ones — and
+    /// days was worse, because a day cutoff and this table could then delete
+    /// overlapping history twice over. Counting sessions gives one window that the
+    /// journal (one file per session) shares, so the two stores always agree about
+    /// which history exists.
+    ///
+    /// Two deliberate properties, both preferring a large table over a wrong
+    /// report:
     ///   - the **newest** session is never evicted, however large it is, because
-    ///     it is the one a `detail` call actually targets;
-    ///   - a result is therefore allowed to stay over-cap when one session alone
-    ///     exceeds it — disk is cheaper than a truncated history.
+    ///     it is the one a `detail` call actually targets — so a single session
+    ///     larger than the whole window stays, and the table stays over-cap;
+    ///   - eviction is whole-session, so a session that survives is never partial.
     ///
     /// Ordering is by the session's newest `rowid`, i.e. insertion order, the
     /// same order `detail` reads a tail in.
     ///
     /// `keep` is a parameter rather than the constant so the retention rule is
-    /// testable without writing 50,000 rows into a test database.
+    /// testable without writing a hundred sessions.
     pub fn pruneEventLog(self: *Writer, keep: usize) void {
         // PSEUDOCODE:
-        //   1. Per session: row count and newest rowid (one group-by scan).
-        //   2. Running total of rows *newer* than each session, newest-first.
-        //   3. Evict sessions whose before + n exceeds `keep` — that is, every
-        //      session the cap cannot afford to keep, oldest-first.
-        //   4. Never evict the newest session (highest rowid).
-        var buf: [768]u8 = undefined;
+        //   1. Rank sessions by newest rowid, newest first (one group-by scan).
+        //   2. Delete every session ranked beyond `keep`.
+        //   3. Ranks start at 1, so `keep = 0` would select the newest session
+        //      too. Clamp to 1: the newest is what `detail` targets and the one
+        //      row of history the table must never be empty of.
+        // Never 0: `rn > 0` matches every session, including the newest.
+        const window = if (keep == 0) 1 else keep;
+        var buf: [512]u8 = undefined;
         const sql = std.fmt.bufPrint(&buf,
             "DELETE FROM event_log WHERE session_uid IN (" ++
             "  SELECT session_uid FROM (" ++
-            "    SELECT session_uid, n, max_rid, " ++
-            "           SUM(n) OVER (ORDER BY max_rid DESC ROWS UNBOUNDED PRECEDING) - n AS before " ++
-            "    FROM (SELECT session_uid, count(*) AS n, max(rowid) AS max_rid " ++
-            "          FROM event_log GROUP BY session_uid) " ++
-            "  ) WHERE before + n > {d}" ++
-            ") AND session_uid <> (" ++
-            "  SELECT session_uid FROM event_log ORDER BY rowid DESC LIMIT 1" ++
-            ");", .{keep}) catch return;
+            "    SELECT session_uid, " ++
+            "           ROW_NUMBER() OVER (ORDER BY max(rowid) DESC) AS rn " ++
+            "    FROM event_log GROUP BY session_uid" ++
+            "  ) WHERE rn > {d}" ++
+            ");", .{window}) catch return;
         const s = self.db.prepare(sql, self.alloc) catch return;
         defer self.db.finalize(s);
         s.stepDone() catch {};
     }
 };
-
-/// How many `event_log` inserts pass between retention prunes. Chosen so the
-/// prune is negligible (one indexed delete per 256 writes) while the table never
-/// exceeds the cap by more than a few hundred rows.
-const event_log_prune_every: usize = 256;
 
 pub const SessionRecord = struct {
     session_uid: []const u8,

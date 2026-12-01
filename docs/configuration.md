@@ -237,7 +237,7 @@ Every key in `config.json` maps 1:1 to an environment variable. The **JSON Key**
 | `MINI_SESSION` | `session_id` | String | — | Session identifier. Automatically loads and saves to `~/.mini/sessions/<id>.json`. |
 | `MINI_SESSION_FILE` | `session_file` | Path | — | Direct path to a specific session JSON file. |
 | `MINI_NO_HISTORY` | `history_enabled` | Boolean | `0` | Set via `history_enabled: false` in JSON; `1` for the env var means history persistence is disabled. |
-| `MINI_JOURNAL_KEEP` | — | Integer | `30` | Maximum historical `journal_*.jsonl` files retained before automatic pruning. |
+| `MINI_JOURNAL_KEEP` | — | Integer | `100` | Number of most recent sessions retained before automatic pruning. One `journal_<pid>.jsonl` file is one session, so this is the file cap as well. |
 | `MINI_ACT_TIMEOUT_SECS` | `act_timeout_secs` | Integer | `120` | Per-act LLM request timeout in seconds. |
 | `MINI_WATCHDOG_TRACKING_S` | `watchdog_tracking_interval_s` | Integer | `10` | Watchdog tracking interval in seconds. |
 | `MINI_WATCHDOG_RECAP_INTERVAL` | `watchdog_recap_interval` | Integer | `10` | Number of acts between watchdog recap summaries. |

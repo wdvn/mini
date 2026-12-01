@@ -14,7 +14,7 @@
 //!     rebuild, and so "no behavioural diff" is testable rather than asserted.
 //!
 //! An unrecognised value resolves to `sqlite` instead of failing, matching how
-//! every other `MINI_*` knob treats a typo (`journal.resolveMaxJournalKeep`): a
+//! every other `MINI_*` knob treats a typo (`journal.resolveMaxJournalSessions`): a
 //! mistyped env var must not cost an act.
 
 const std = @import("std");

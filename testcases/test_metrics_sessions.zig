@@ -388,7 +388,7 @@ test "a session the store never mirrored still renders from its journal" {
     try std.testing.expect(std.mem.indexOf(u8, report, "act_completed") != null);
 }
 
-test "event_log retention keeps the newest rows" {
+test "event_log retention keeps the newest sessions" {
     const alloc = std.testing.allocator;
     var home = TempHome{ .io = std.testing.io };
     try home.init(std.testing.io);
@@ -399,55 +399,50 @@ test "event_log retention keeps the newest rows" {
     var w = writer_mod.Writer.init(alloc, db_path) orelse return error.WriterInitFailed;
     defer w.deinit();
 
-    const schema_mod = mini.metrics_mod.schema;
-    const ret_uid = "ret@1";
-    // Write just past a prune boundary plus one, so the prune has run at least
-    // once and the surviving rows are identifiable by their sequence number.
-    const total = schema_mod.event_log_retention + 20;
+    // Two sessions, written newest-last so insertion order and "most recent"
+    // agree. The cap counts sessions, so a one-session window has to drop the
+    // older one whole.
     var i: usize = 0;
-    while (i < total) : (i += 1) {
+    while (i < 3) : (i += 1) {
         var desc_buf: [32]u8 = undefined;
         const desc = try std.fmt.bufPrint(&desc_buf, "event-{d}", .{i});
         w.eventLogged(.{
-            .session_uid = ret_uid,
+            .session_uid = "older@1",
             .ts_ms = @intCast(i),
             .act_id = null,
             .event_type = "act_started",
             .description = desc,
         });
     }
+    w.eventLogged(.{
+        .session_uid = "newer@2",
+        .ts_ms = 99,
+        .act_id = null,
+        .event_type = "act_started",
+        .description = "event-newest",
+    });
 
     var db = try mini.metrics_mod.db.Db.open(db_path, alloc);
     defer db.close();
 
-    const kept = try db.queryInt(alloc, "SELECT count(*) FROM event_log;");
-    // The cap is enforced within one prune interval, never exceeded by more than
-    // the interval itself, and never trimmed below the retention size.
-    try std.testing.expect(kept <= @as(i64, @intCast(schema_mod.event_log_retention)) + 256);
-    try std.testing.expect(kept >= @as(i64, @intCast(schema_mod.event_log_retention)));
+    // Nothing pruned yet: the cap is 100 *sessions* and only two exist, however
+    // many rows they hold. Row count is not the unit any more (decision 22) — a
+    // chatty session must not be able to evict a dozen quiet ones.
+    try std.testing.expectEqual(@as(i64, 4), try db.queryInt(alloc, "SELECT count(*) FROM event_log;"));
 
-    // Nothing has been deleted yet: the cap is 50,000 and the test wrote
-    // 50,020, so the newest event is present and so is the oldest. This is the
-    // "never trims below the retention size" half of the contract.
-    const newest = try std.fmt.allocPrint(alloc, "event-{d}", .{total - 1});
-    defer alloc.free(newest);
-    var q: [128]u8 = undefined;
-    const q_new = try std.fmt.bufPrint(&q, "SELECT count(*) FROM event_log WHERE description = '{s}';", .{newest});
-    try std.testing.expectEqual(@as(i64, 1), try db.queryInt(alloc, q_new));
-
-    // The retention rule itself is only reachable above 50,000 rows, so the
-    // boundary is exercised through the explicit cap. Trimming is
-    // **session-granular** (decision 21): all 50,020 rows belong to one session,
-    // and the newest session is never deleted, so a cap of 10 cannot remove
-    // anything here. That is the honest failure — an over-cap table costs disk,
-    // while slicing the session would hand `detail` a report whose first 50,010
-    // events silently vanished. `test_metrics_retention.zig` covers the
-    // multi-session eviction that a well-formed cap actually reaches.
-    w.pruneEventLog(10);
-    try std.testing.expectEqual(@as(i64, @intCast(total)), try db.queryInt(alloc, "SELECT count(*) FROM event_log;"));
-    try std.testing.expectEqual(@as(i64, 1), try db.queryInt(alloc, q_new));
+    // A one-session window drops the older one entirely, never a row of it:
+    // whole-session eviction is the invariant (decision 21).
+    w.pruneEventLog(1);
     try std.testing.expectEqual(@as(i64, 1), try db.queryInt(alloc,
-        "SELECT count(*) FROM event_log WHERE description = 'event-0';"));
+        "SELECT count(*) FROM event_log WHERE session_uid = 'newer@2';"));
+    try std.testing.expectEqual(@as(i64, 0), try db.queryInt(alloc,
+        "SELECT count(*) FROM event_log WHERE session_uid = 'older@1';"));
+
+    // A window of zero still keeps the newest session: it is what `detail`
+    // targets, and an empty table would turn a diagnostics call into "no history".
+    w.pruneEventLog(0);
+    try std.testing.expectEqual(@as(i64, 1), try db.queryInt(alloc,
+        "SELECT count(*) FROM event_log WHERE session_uid = 'newer@2';"));
 }
 
 test "loadSession returns null for a PID the store never saw" {

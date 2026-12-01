@@ -2,8 +2,15 @@
 //! Durable Write-Ahead Log (WAL) for Event-Driven Act Architecture.
 //!
 //! Retention: each process generates 1 `journal_<pid>.jsonl` file in the
-//! sessions directory — `init` automatically prunes old files, retaining only the
-//! `max_journal_files` newest files (override via `MINI_JOURNAL_KEEP` env var).
+//! sessions directory, so one file is one session. `init` prunes the directory
+//! down to the `max_journal_sessions` **most recent sessions** (default 100,
+//! override via `MINI_JOURNAL_KEEP`).
+//!
+//! The unit is sessions, not days (RFC 002 decision 22). A day cutoff deletes a
+//! burst of short sessions while keeping a single idle one, and it cannot be
+//! reconciled with the store's own cap without both rules deleting overlapping
+//! history twice over. One session count is a window the journal and `event_log`
+//! can share, so the two stores always agree about which history exists.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -305,15 +312,18 @@ pub const ActJournal = struct {
         return std.hash.Fnv1a_64.hash(cur_cwd);
     }
 
-    /// Maximum journal files to retain (default 30, overridden by MINI_JOURNAL_KEEP).
-    pub const default_max_journal_files: usize = 30;
+    /// Number of most recent sessions to retain (default 100, overridden by
+    /// `MINI_JOURNAL_KEEP`). One journal file per session, so this is also the
+    /// file cap. 100 is the same window `event_log` keeps (decision 22), which is
+    /// what stops the two caps from evicting different histories.
+    pub const default_max_journal_sessions: usize = 100;
 
     const JournalItem = struct { name: []u8, mtime_ns: i96 };
 
-    fn resolveMaxJournalKeep() usize {
-        const s = utils.getEnvSlice("MINI_JOURNAL_KEEP") orelse return default_max_journal_files;
-        const v = std.fmt.parseInt(usize, s, 10) catch return default_max_journal_files;
-        return if (v == 0) default_max_journal_files else v;
+    fn resolveMaxJournalSessions() usize {
+        const s = utils.getEnvSlice("MINI_JOURNAL_KEEP") orelse return default_max_journal_sessions;
+        const v = std.fmt.parseInt(usize, s, 10) catch return default_max_journal_sessions;
+        return if (v == 0) default_max_journal_sessions else v;
     }
 
     fn collectJournalItems(alloc: Allocator, io: std.Io, dir: *std.Io.Dir, items: *std.ArrayList(JournalItem)) void {
@@ -337,9 +347,11 @@ pub const ActJournal = struct {
         }
     }
 
-    /// Prune `journal_*.jsonl` files in SAME directory as `self_path`,
-    /// keeping the `max_journal_files` newest files by mtime.
-    /// Current process's file is always kept (just created/written).
+    /// Prune `journal_*.jsonl` files in SAME directory as `self_path`, keeping
+    /// only the `max_journal_sessions` newest files by mtime — one file is one
+    /// session, so "newest files" and "most recent sessions" are the same set.
+    /// Current process's file is always kept (just created/written), so the
+    /// session being written can never be pruned out from under itself.
     /// Best-effort: silently ignore errors — pruning must never fail the agent.
     pub fn pruneOldJournals(alloc: Allocator, io: std.Io, self_path: []const u8) void {
         // PSEUDOCODE:
@@ -358,7 +370,7 @@ pub const ActJournal = struct {
         }
         collectJournalItems(alloc, io, &dir, &items);
 
-        const max_keep = resolveMaxJournalKeep();
+        const max_keep = resolveMaxJournalSessions();
         if (items.items.len <= max_keep) return;
 
         std.mem.sort(JournalItem, items.items, {}, struct {

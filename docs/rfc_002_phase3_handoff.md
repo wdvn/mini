@@ -1,4 +1,4 @@
-# RFC 002 — handoff note (3.3 decided: option B, next is 3.1/3.2)
+# RFC 002 — handoff note (Phase 3 done: 3.1 flipped, 3.2 as a session count)
 
 Working state as of branch `pr/rfc002-metrics-sqlite`. This is a scratch note for
 resuming work, not part of the RFC. The authoritative design lives in
@@ -16,7 +16,8 @@ what was surprising, and what to do next.
 | Phase 2.1 (`stats` + `/stats` + JSONL fallback) | **done** — 6 commits |
 | Phase 2.2 (`list`/`detail` from SQL, schema v4) | **done** — 6 steps |
 | Phase 3.3 (JSONL retention) | **done** — option B, decision 21 |
-| Phase 3.1/3.2 (flip the default, 14-day retention) | next |
+| Phase 3.2 (retention: 100 most recent sessions) | **done** — decision 22 |
+| Phase 3.1 (flip the default) | done (`75c934c`) |
 
 Suite: `zig build test-metrics` → 41/41, no leaks, no logged errors.
 `zig build test-unit` → 639 pass / 0 fail. Full `zig build test` exits 0 (61/61 steps)
@@ -150,20 +151,28 @@ pre-fix code: restoring the rowid trim fails 5 build steps.
 
 ## What to do next (3.1 / 3.2)
 
-3.3 is closed, so what remains is the flip itself:
+3.3 and 3.2 are closed and 3.1 is flipped; what remains before closing the MR is
+review, not code:
 
 - **3.1** — `MINI_LEDGER_BACKEND`, default `sqlite`. One line, but decided by the
   ordering note, and every coverage gap it named is now closed. Verification is
   "no behavioural diff in the transcript", run both ways.
-- **3.2** — 14-day journal retention. Today `MINI_JOURNAL_KEEP` counts **files**
-  (default 30, `journal.zig`), not days. Decide whether 3.2 changes that unit or
-  adds a second rule; a file-count cap and a day cap together need to not fight.
+- **3.2** — ~~14-day journal retention~~ → **done, as a session count** (decision
+  22). The unit question resolved against days: a day cutoff is not monotonic in
+  history size (a burst of short sessions is deleted while one idle session
+  survives) and two clocks over the same history can delete overlapping events
+  twice over. `MINI_JOURNAL_KEEP` now means "most recent sessions" (default 100,
+  `journal.zig`), and `event_log` keeps the same 100 sessions
+  (`schema.event_log_retention_sessions`), so the two caps name one window.
+  The store-side prune also moved off the per-event modulus: the row counter
+  never reached it because every process opens its own `Writer`, so the prune was
+  dead code. It now runs once per launch in `sessionStarted`.
 
-Before flipping, note that `event_log` retention stops being a shadow trim and
-becomes a data-loss bound. With decision 21 the journal *does* survive as a
-backstop, which is precisely why the session-granular rule above had to land
-first — but re-measure the 50k cap now that it is load-bearing, and make sure
-3.2's day rule and the 50k cap cannot delete the same events twice over.
+`event_log` retention stops being a shadow trim and becomes a data-loss bound
+once the store is authoritative. Decision 21 kept the journal as a backstop, which
+is why the session-granular rule landed first; decision 22 then removed the last
+way the two caps could disagree, by giving both the same unit and the same window
+(100 sessions). A session is fully present or fully absent on both sides.
 
 ## Unrelated issues noticed, deliberately not fixed
 

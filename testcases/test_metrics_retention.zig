@@ -7,6 +7,14 @@
 //! cut *through* a session, leaving `detail` with a plausible-looking but
 //! incomplete history and no way to tell.
 //!
+//! Decision 22 fixed the *unit* as well as the granularity. The cap counts
+//! **sessions** (`schema.event_log_retention_sessions`, default 100), not rows and
+//! not days: rows is proportional to event verbosity, so one chatty session could
+//! evict a dozen quiet ones, and a day cutoff cannot be reconciled with the
+//! journal's own retention without both rules deleting overlapping history twice
+//! over. Sessions is the one unit the journal — one `journal_<pid>.jsonl` file per
+//! session, `journal.default_max_journal_sessions` = 100 — can share.
+//!
 //! That mattered less while JSONL was authoritative; under decision 21 (SQLite is
 //! the source of truth, the journal is retained for humans) a silently partial
 //! read is the worst possible outcome, because nothing else is left to contradict
@@ -97,14 +105,14 @@ test "retention trims whole sessions, never slicing one" {
     var w = try openWriter(alloc, &home, &db_buf);
     defer w.deinit();
 
-    // Three sessions of 100 events each. The explicit cap of 150 cannot be met
-    // at session granularity (it falls mid-session), so the trim must drop the
-    // two oldest *whole* sessions and keep the newest intact.
+    // Three sessions of 100 events each. A two-session window has to drop the
+    // oldest *whole* session and keep the other two intact; the event counts do
+    // not enter into it, because the cap counts sessions.
     seedEvents(&w, "old@1", 100);
     seedEvents(&w, "mid@2", 100);
     seedEvents(&w, "new@3", 100);
 
-    w.pruneEventLog(150);
+    w.pruneEventLog(2);
 
     var db = try mini.metrics_mod.db.Db.open(try dbPath(&home, &db_buf), alloc);
     defer db.close();
@@ -117,9 +125,10 @@ test "retention trims whole sessions, never slicing one" {
     try std.testing.expectEqual(@as(i64, 100), try db.queryInt(alloc,
         "SELECT count(DISTINCT act_id) FROM event_log WHERE session_uid = 'new@3';"));
 
-    // The older sessions are gone entirely — absent, not truncated. This is the
-    // property that lets `loadSession` report "no stream" instead of guessing.
-    for ([_][]const u8{ "old@1", "mid@2" }) |uid| {
+    // The older session is gone entirely — absent, not truncated.
+    try std.testing.expectEqual(@as(i64, 100), try db.queryInt(alloc,
+        "SELECT count(*) FROM event_log WHERE session_uid = 'mid@2';"));
+    for ([_][]const u8{"old@1"}) |uid| {
         var q: [128]u8 = undefined;
         const sql = try std.fmt.bufPrint(&q, "SELECT count(*) FROM event_log WHERE session_uid = '{s}';", .{uid});
         try std.testing.expectEqual(@as(i64, 0), try db.queryInt(alloc, sql));
@@ -136,14 +145,13 @@ test "a session larger than the cap is kept intact rather than corrupted" {
     var w = try openWriter(alloc, &home, &db_buf);
     defer w.deinit();
 
-    // One session of 300 events against a cap of 100, and it is the *oldest*.
-    // Trimming it to fit would mean handing `detail` a report whose first 200
-    // events silently vanished, indistinguishable from a short session. It is
-    // evicted whole instead.
+    // A 300-event session outside a one-session window. It cannot be made to
+    // "fit" — eviction is whole-session — so it is dropped entirely rather than
+    // handed to `detail` minus its first 200 events.
     seedEvents(&w, "giant@1", 300);
     seedEvents(&w, "newer@2", 50);
 
-    w.pruneEventLog(100);
+    w.pruneEventLog(1);
 
     var db = try mini.metrics_mod.db.Db.open(try dbPath(&home, &db_buf), alloc);
     defer db.close();
@@ -166,12 +174,12 @@ test "the newest session survives even when it alone exceeds the cap" {
     defer w.deinit();
 
     // The newest session is what a `detail` call actually targets, so it is not
-    // eligible for eviction: staying over-cap costs disk, while dropping or
-    // slicing it costs the answer the caller asked for.
+    // eligible for eviction — not even against a window of zero. Staying over-cap
+    // costs disk; dropping or slicing it costs the answer the caller asked for.
     seedEvents(&w, "old@1", 50);
     seedEvents(&w, "current@2", 300);
 
-    w.pruneEventLog(100);
+    w.pruneEventLog(0);
 
     var db = try mini.metrics_mod.db.Db.open(try dbPath(&home, &db_buf), alloc);
     defer db.close();

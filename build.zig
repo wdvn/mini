@@ -221,6 +221,21 @@ pub fn build(b: *std.Build) void {
     const test_deferred_step = b.step("test-deferred", "Run deferred tool loading tests only");
     test_deferred_step.dependOn(&run_deferred_tests.step);
 
+    // 3c2. tool_search ranking + limit testcases (issues #56, #57)
+    const tool_search_mod = b.createModule(.{
+        .root_source_file = b.path("testcases/test_tool_search_ranking.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    tool_search_mod.addImport("mini", test_mod);
+    tool_search_mod.addIncludePath(qjs_path);
+    tool_search_mod.linkLibrary(qjs_lib);
+    const tool_search_tests = b.addTest(.{ .root_module = tool_search_mod });
+    const run_tool_search_tests = b.addRunArtifact(tool_search_tests);
+    const test_tool_search_step = b.step("test-tool-search", "Run tool_search ranking/limit tests only (issues #56, #57)");
+    test_tool_search_step.dependOn(&run_tool_search_tests.step);
+
     // 3c1b. Lazy skill index testcases (issue #9)
     const skills_lazy_mod = b.createModule(.{
         .root_source_file = b.path("testcases/test_skills_lazy_index.zig"),
@@ -469,6 +484,7 @@ pub fn build(b: *std.Build) void {
     test_unit_step.dependOn(&run_testcase_tests.step);
     test_unit_step.dependOn(&run_ws_ctx_tests.step);
     test_unit_step.dependOn(&run_deferred_tests.step);
+    test_unit_step.dependOn(&run_tool_search_tests.step);
     test_unit_step.dependOn(&run_skills_lazy_tests.step);
     test_unit_step.dependOn(&run_connect_tests.step);
     test_unit_step.dependOn(&run_leak_tests.step);

@@ -542,36 +542,43 @@ pub fn isDeferredTool(name: []const u8) bool {
     return false;
 }
 
+/// A scored `tool_search` candidate. `visible` records whether the tool is
+/// already in the caller's tool list (promoted earlier in the session): such a
+/// tool still matches the query but has nothing left to materialize.
+const ToolSearchHit = struct { def: proto.ToolDefinition, score: ToolScore, visible: bool };
+
 /// Search hidden tool schemas (built-in deferred + MCP tools).
 /// Returns a JSON array of full definitions ranked by relevance; matched tools are
 /// promoted. When nothing matches, returns a JSON object with a hint and a short
-/// list of closest tool names.
+/// list of closest tool names. When everything that matches is already promoted,
+/// returns a names-only object: repeating a schema the caller already holds is
+/// pointless, but claiming "no match" for it is wrong.
 fn executeToolSearch(alloc: Allocator, input_json: []const u8) ![]u8 {
     // PSEUDOCODE:
     // 1. Read query / limit from input JSON.
     // 2. Collect candidate definitions: built-in deferred tools not sent yet, then MCP tools.
-    // 3. Score every candidate (name hit > description hit; word-boundary beats substring);
-    //    drop zero scores, sort by score desc, cap by limit.
-    // 4. Promote every match so it stays visible for later acts.
+    // 3. Score every candidate (name hit > description hit; word-boundary beats substring;
+    //    more matched tokens and an earlier hit rank higher); drop zero scores.
+    // 4. Rank hidden matches first, cap by limit, and promote what is emitted.
     // 5. Zero matches -> hint + closest-candidate tool names (CI Levenshtein <= 3 on names).
+    // 6. Matches that are all already promoted -> names only, never a bogus no_match.
     const query = json.findString(input_json, "query") orelse "";
-    const limit: usize = blk: {
-        const raw = json.findString(input_json, "limit") orelse "10";
-        break :blk std.fmt.parseInt(usize, raw, 10) catch 10;
-    };
+    const limit = parseSearchLimit(input_json);
 
-    const Scored = struct { def: proto.ToolDefinition, score: usize };
     var cands: std.ArrayListUnmanaged(proto.ToolDefinition) = .empty;
     defer cands.deinit(alloc);
-    var matches: std.ArrayListUnmanaged(Scored) = .empty;
+    var matches: std.ArrayListUnmanaged(ToolSearchHit) = .empty;
     defer matches.deinit(alloc);
 
     for (definitions) |td| {
         if (!isDeferredTool(td.name)) continue;
-        if (isToolPromoted(td.name)) continue;
         cands.append(alloc, td) catch break;
         const score = toolQueryScore(td, query);
-        if (score > 0) matches.append(alloc, .{ .def = td, .score = score }) catch break;
+        if (score.points > 0) matches.append(alloc, .{
+            .def = td,
+            .score = score,
+            .visible = isToolPromoted(td.name),
+        }) catch break;
     }
 
     while (!g_registry_mutex.tryLock()) {}
@@ -581,10 +588,13 @@ fn executeToolSearch(alloc: Allocator, input_json: []const u8) ![]u8 {
         const mcp_tools = m.getToolDefinitions(alloc);
         defer if (mcp_tools.len > 0) alloc.free(mcp_tools);
         for (mcp_tools) |mt| {
-            if (isToolPromoted(mt.name)) continue;
             cands.append(alloc, mt) catch break;
             const score = toolQueryScore(mt, query);
-            if (score > 0) matches.append(alloc, .{ .def = mt, .score = score }) catch break;
+            if (score.points > 0) matches.append(alloc, .{
+                .def = mt,
+                .score = score,
+                .visible = isToolPromoted(mt.name),
+            }) catch break;
         }
     }
 
@@ -592,21 +602,36 @@ fn executeToolSearch(alloc: Allocator, input_json: []const u8) ![]u8 {
         return toolSearchNoMatch(alloc, query, cands.items);
     }
 
-    // Rank: score desc, name asc as tie-break (insertion sort; lists are short).
+    // Rank: hidden matches before already-promoted ones (only the hidden ones
+    // are actionable and worth materializing), then best match first with name
+    // asc as the final stable tie-break (insertion sort; lists are short).
+    // Ordering by name while several tools tie on score makes the cap evict the
+    // strongest match, so the score carries the hit count and the hit position.
     for (1..matches.items.len) |i| {
         var j = i;
         while (j > 0) : (j -= 1) {
             const a = matches.items[j - 1];
             const b = matches.items[j];
-            const reorder = b.score > a.score or
-                (b.score == a.score and std.mem.lessThan(u8, b.def.name, a.def.name));
-            if (!reorder) break;
+            const better = if (b.visible != a.visible)
+                !b.visible
+            else
+                toolScoreBetter(b.score, b.def.name, a.score, a.def.name);
+            if (!better) break;
             const tmp = matches.items[j];
             matches.items[j] = matches.items[j - 1];
             matches.items[j - 1] = tmp;
         }
     }
-    const keep = @min(matches.items.len, limit);
+
+    // A promoted tool is already in the tool list the model is reading, so
+    // repeating its schema would only duplicate the largest payload in the tool
+    // set. It still counts as a match though: answering "no_match" for a tool
+    // the model already has is a lie that sends it off to scrape instead.
+    var hidden: usize = 0;
+    while (hidden < matches.items.len and !matches.items[hidden].visible) hidden += 1;
+    if (hidden == 0) return toolSearchAlreadyVisible(alloc, query, matches.items);
+
+    const keep = @min(hidden, limit);
 
     for (matches.items[0..keep]) |sm| promoteTool(sm.def.name);
 
@@ -629,29 +654,165 @@ fn executeToolSearch(alloc: Allocator, input_json: []const u8) ![]u8 {
     return alloc.dupe(u8, out.list.items);
 }
 
-/// Relevance score of a tool for the query (0 = no match).
+/// Response when every match is already visible to the caller.
 /// PSEUDOCODE:
-/// 1. Whole query case-insensitive substring: name hit (100) beats description hit (30).
-/// 2. Otherwise split the query into tokens and take the strongest token signal:
-///    name word-boundary (80) > name substring (60) > description substring (20).
-/// 3. Token word-boundary = token appears at a non-alphanumeric boundary in the name,
-///    approximated by checking the token and its underscore/hyphen variants.
-fn toolQueryScore(td: proto.ToolDefinition, query: []const u8) usize {
-    if (query.len == 0) return 0;
-    if (containsCI(td.name, query)) return 100;
-    var best: usize = 0;
+/// 1. Emit the matched names so the model stops searching and calls them.
+/// 2. Say explicitly that no new schema is attached, so a missing `input_schema`
+///    is not read as "the tool is broken".
+fn toolSearchAlreadyVisible(alloc: Allocator, query: []const u8, matches: []const ToolSearchHit) ![]u8 {
+    var out = utils.BufWriter.init(alloc);
+    defer out.deinit();
+    try out.writeAll("{\"already_visible\":true,\"hint\":\"");
+    try out.print(
+        "every tool matching '{s}' is already in your tool list; call it by name (no schema attached)",
+        .{query},
+    );
+    try out.writeAll("\",\"names\":[");
+    const show = @min(matches.len, 5);
+    for (matches[0..show], 0..) |m, i| {
+        if (i > 0) try out.writeAll(",");
+        const e = try json.escape(alloc, m.def.name);
+        defer alloc.free(e);
+        try out.print("\"{s}\"", .{e});
+    }
+    try out.writeAll("]}");
+    return alloc.dupe(u8, out.list.items);
+}
+
+/// Default and ceiling for the `limit` argument of the search sub-tools.
+const default_search_limit: usize = 10;
+/// Cap kept low on purpose: one match materializes a full tool schema, so an
+/// unbounded `limit` would let a single call blow up the caller's context.
+const max_search_limit: usize = 50;
+
+/// Read the `limit` argument shared by `tool_search` and the skills search.
+/// PSEUDOCODE:
+/// 1. Read the value as an integer: both schemas declare `"type":"integer"`,
+///    and a quoted-string reader would silently drop every value the caller
+///    sends because a JSON number is not a quoted string.
+/// 2. Missing/garbage -> default.
+/// 3. Clamp to the ceiling so a large request cannot dump unlimited schemas.
+fn parseSearchLimit(input_json: []const u8) usize {
+    const requested = json.findInt(input_json, "limit", usize) orelse default_search_limit;
+    return @min(requested, max_search_limit);
+}
+
+/// Quality of a query match. `points` alone cannot order two tools that score
+/// the same, which is the whole bug: `web_search` and `web_fetch` both score 80
+/// for the query "web search" even though only one matches both tokens.
+const ToolScore = struct {
+    /// 100 = whole query inside the name, 80 = token on a name word boundary,
+    /// 60 = token inside a name word, 20 = token only in the description.
+    points: usize = 0,
+    /// Distinct query tokens matched in the name: "web search" hits both
+    /// tokens of `web_search`, only one of `web_fetch`.
+    name_hits: usize = 0,
+    /// Byte offset of the first name hit relative to the name body (the
+    /// `server__` prefix stripped), so a leading intent word outranks a
+    /// trailing one: `web_search` (0) before `search_vertical` (7).
+    name_offset: usize = std.math.maxInt(usize),
+};
+
+/// True when candidate `b` ranks before candidate `a`.
+/// PSEUDOCODE:
+/// 1. Higher points first.
+/// 2. Then more distinct name tokens matched.
+/// 3. Then an earlier hit in the name body.
+/// 4. Then the shorter name (fewer noise segments).
+/// 5. Then alphabetical, so the order stays deterministic between runs.
+fn toolScoreBetter(b: ToolScore, b_name: []const u8, a: ToolScore, a_name: []const u8) bool {
+    if (b.points != a.points) return b.points > a.points;
+    if (b.name_hits != a.name_hits) return b.name_hits > a.name_hits;
+    if (b.name_offset != a.name_offset) return b.name_offset < a.name_offset;
+    if (b_name.len != a_name.len) return b_name.len < a_name.len;
+    return std.mem.lessThan(u8, b_name, a_name);
+}
+
+/// Relevance of a tool for the query (`points == 0` means no match).
+/// PSEUDOCODE:
+/// 1. Whole query case-insensitive substring in the name -> points 100.
+/// 2. Otherwise split the query into tokens and score each token against the
+///    name (word boundary 80 > substring 60) or the description (20); the
+///    strongest token becomes `points`.
+/// 3. Count the distinct tokens that hit the name and keep the offset of the
+///    earliest hit so ranking can separate a two-token match from a one-token
+///    match that merely shares a suffix.
+fn toolQueryScore(td: proto.ToolDefinition, query: []const u8) ToolScore {
+    var result = ToolScore{};
+    if (query.len == 0) return result;
+
+    if (containsCI(td.name, query)) {
+        result.points = 100;
+        result.name_hits = 1;
+        result.name_offset = nameOffset(td.name, query);
+        return result;
+    }
+
+    // Counting needs "have I already seen this token?", and the token list comes
+    // from the caller's own JSON string (tiny). A fixed-size stack set keeps the
+    // scorer free of allocator plumbing; more tokens than this simply stop
+    // counting extras, which only affects over-long queries.
+    var seen: [16][]const u8 = undefined;
+    var seen_len: usize = 0;
+
+    // Token hits are measured on the name body, never on the `server__` prefix:
+    // "web search" would otherwise match both tokens on every sibling of the
+    // `websearch` server (the prefix itself contains `search`), which is the
+    // exact tie that let the cap evict the best match.
+    const body = toolNameBody(td.name);
+
     var tok_it = std.mem.tokenizeAny(u8, query, " \t_");
     while (tok_it.next()) |tok| {
         if (tok.len == 0) continue;
         var s: usize = 0;
-        if (containsCI(td.name, tok)) {
-            s = if (tokenAtWordBoundaryCI(td.name, tok)) 80 else 60;
+        if (containsCI(body, tok)) {
+            s = if (tokenAtWordBoundaryCI(body, tok)) 80 else 60;
+            var counted = false;
+            for (seen[0..seen_len]) |prev| {
+                if (std.ascii.eqlIgnoreCase(prev, tok)) counted = true;
+            }
+            if (!counted) {
+                if (seen_len < seen.len) {
+                    seen[seen_len] = tok;
+                    seen_len += 1;
+                }
+                result.name_hits += 1;
+            }
+            const off = nameOffset(td.name, tok);
+            if (off < result.name_offset) result.name_offset = off;
+        } else if (containsCI(td.name, tok)) {
+            // Only the server prefix matched (e.g. tool "websearch", query
+            // "search"): keep it findable, but rank it below any tool whose own
+            // name carries the word.
+            s = 40;
         } else if (containsCI(td.description, tok)) {
             s = 20;
         }
-        if (s > best) best = s;
+        if (s > result.points) result.points = s;
     }
-    return best;
+    return result;
+}
+
+/// Name with the `server__` MCP prefix removed, so an MCP tool and a built-in
+/// tool are scored on the same intent string.
+fn toolNameBody(name: []const u8) []const u8 {
+    const sep = std.mem.indexOf(u8, name, "__") orelse return name;
+    return name[sep + 2 ..];
+}
+
+/// Byte offset of the first case-insensitive `needle` in the name body, else
+/// maxInt. Falls back to the full name when the body does not contain it.
+fn nameOffset(name: []const u8, needle: []const u8) usize {
+    const body = toolNameBody(name);
+    var i: usize = 0;
+    while (i + needle.len <= body.len) : (i += 1) {
+        if (containsCI(body[i .. i + needle.len], needle)) return i;
+    }
+    i = 0;
+    while (i + needle.len <= name.len) : (i += 1) {
+        if (containsCI(name[i .. i + needle.len], needle)) return i;
+    }
+    return std.math.maxInt(usize);
 }
 
 /// True when the token starts at a word boundary inside text (case-insensitive).
@@ -1145,10 +1306,7 @@ fn executeSkillSearch(alloc: Allocator, input_json: []const u8) ![]u8 {
     // 3. Insertion sort by score desc; cap by limit.
     // 4. Emit JSON array [{name, description, path}]; zero matches -> no_match hint object.
     const query = json.findString(input_json, "query") orelse "";
-    const limit: usize = blk: {
-        const raw = json.findString(input_json, "limit") orelse "10";
-        break :blk std.fmt.parseInt(usize, raw, 10) catch 10;
-    };
+    const limit = parseSearchLimit(input_json);
 
     const Scored = struct { name: []const u8, desc: []const u8, path: []const u8, score: usize };
     var matches = std.ArrayListUnmanaged(Scored).empty;

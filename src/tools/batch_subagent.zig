@@ -20,30 +20,31 @@ const WorkerContext = struct {
 fn drainPipe(io: std.Io, alloc: Allocator, pipe_opt: ?std.Io.File, buf: *std.ArrayListUnmanaged(u8)) void {
     // PSEUDOCODE: Read streaming chunks from pipe into unmanaged buffer.
     const pipe = pipe_opt orelse return;
-    var chunk: [4096]u8 = undefined;
-    while (true) {
-        const n = pipe.readStreaming(io, &.{&chunk}) catch break;
-        if (n == 0) break;
-        buf.appendSlice(alloc, chunk[0..n]) catch break;
-    }
+    subagent.drainInto(io, alloc, pipe, buf, 0);
 }
 
 fn evaluateChildTerm(ctx: *WorkerContext, term: std.process.Child.Term, stdout_buf: []const u8, stderr_buf: []const u8) void {
     // PSEUDOCODE: Assign ctx.result on zero exit code, or format ctx.error_msg.
+    const rendered = subagent.formatChildResult(
+        ctx.alloc,
+        term,
+        stdout_buf,
+        stderr_buf,
+        "Batch subagent",
+    ) catch {
+        ctx.error_msg = null;
+        return;
+    };
     switch (term) {
         .exited => |code| {
-            if (code != 0) {
-                const err_detail = if (stderr_buf.len > 0) stderr_buf else stdout_buf;
-                ctx.error_msg = std.fmt.allocPrint(ctx.alloc, "Error exit code {d}: {s}", .{ code, err_detail }) catch null;
-            } else {
-                ctx.result = ctx.alloc.dupe(u8, stdout_buf) catch null;
+            if (code == 0) {
+                ctx.result = rendered;
+                return;
             }
         },
-        else => {
-            const err_detail = if (stderr_buf.len > 0) stderr_buf else stdout_buf;
-            ctx.error_msg = std.fmt.allocPrint(ctx.alloc, "Crashed or killed. Details: {s}", .{err_detail}) catch null;
-        },
+        else => {},
     }
+    ctx.error_msg = rendered;
 }
 
 fn runSubAgentThread(ctx: *WorkerContext) void {
@@ -147,11 +148,7 @@ pub fn executeTool(alloc: Allocator, io: std.Io, input_json: []const u8) ![]u8 {
     // 3. Set depth environment variable.
     // 4. Launch workers via spawnWorkerThreads and join.
     // 5. Aggregate results via aggregateWorkerResults.
-    const current_depth = subagent.getCurrentDepth();
-    const max_depth = subagent.getMaxDepth();
-    if (current_depth >= max_depth) {
-        return std.fmt.allocPrint(alloc, "Error: Maximum subagent depth limit reached (depth={d}/{d}). Cannot spawn further batch subagents.", .{ current_depth, max_depth });
-    }
+    if (try subagent.depthGuardMessage(alloc, "batch")) |guard| return guard;
 
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, input_json, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
@@ -165,14 +162,8 @@ pub fn executeTool(alloc: Allocator, io: std.Io, input_json: []const u8) ![]u8 {
         return std.fmt.allocPrint(alloc, "Error: 'tasks' array is empty.", .{});
     }
 
-    var depth_buf: [16]u8 = undefined;
-    const next_depth_str = std.fmt.bufPrintZ(&depth_buf, "{d}", .{current_depth + 1}) catch "1";
-    const env_map = main.getEnvironMap();
-    const prev_depth = if (env_map) |em| em.get("MINI_SUBAGENT_DEPTH") else null;
-    if (env_map) |em| em.put("MINI_SUBAGENT_DEPTH", next_depth_str) catch {};
-    defer {
-        if (env_map) |em| em.put("MINI_SUBAGENT_DEPTH", prev_depth orelse "0") catch {};
-    }
+    const depth = subagent.bumpDepth();
+    defer subagent.restoreDepth(depth);
 
     const contexts = try alloc.alloc(WorkerContext, tasks_arr.items.len);
     const threads = try alloc.alloc(?std.Thread, tasks_arr.items.len);

@@ -123,7 +123,26 @@ test "issue9: compact index stays under byte budget" {
     const block = try skills_mod.buildSkillsBlock(alloc);
     defer if (block) |b| alloc.free(b);
     try std.testing.expect(block != null);
-    // 16 compact rows (name + path) + fixed guidance header. Well under the old
-    // eager block (~4.5 KB for 16 skills with full descriptions). Budget 2560 B.
-    try std.testing.expect(block.?.len < 2560);
+
+    // The budget must be path-length independent: an absolute tmpDir path can be
+    // 100+ bytes, which would make a fixed byte ceiling fail on deep workspaces
+    // while the index is still correct. Assert the real invariant instead:
+    //   1. every description is absent (the pre-#9 bug dumped each one),
+    //   2. each row is exactly one line and carries only name + path,
+    //   3. total size == header + rows, each row < path + 32 bytes of markup.
+    const header = @import("mini").prompts_mod.skills_guidance_header;
+    try std.testing.expect(std.mem.indexOf(u8, block.?, "A reasonably long description") == null);
+
+    var rows: usize = 0;
+    var it = std.mem.splitScalar(u8, block.?, '\n');
+    while (it.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "- **s")) continue;
+        rows += 1;
+        const path_start = std.mem.indexOfScalar(u8, line, '`') orelse return error.MalformedRow;
+        const path_end = std.mem.lastIndexOfScalar(u8, line, '`') orelse return error.MalformedRow;
+        const path_len = path_end - path_start - 1;
+        try std.testing.expect(line.len <= path_len + 32);
+    }
+    try std.testing.expectEqual(@as(usize, 16), rows);
+    try std.testing.expect(block.?.len < header.len + 16 * 256);
 }

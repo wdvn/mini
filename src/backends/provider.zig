@@ -116,40 +116,21 @@ pub const ProviderProfile = struct {
 
 pub const providers = @import("providers/mod.zig");
 
-/// Built-in provider profiles.
-/// Keyed by provider slug (matched from config or auto-detected from URL).
-pub const profiles = [_]struct { key: []const u8, profile: ProviderProfile }{
-    .{ .key = providers.openai.key, .profile = providers.openai.profile },
-    .{ .key = providers.deepseek.key, .profile = providers.deepseek.profile },
-    .{ .key = providers.qwen.key, .profile = providers.qwen.profile },
-    .{ .key = providers.minimax.key, .profile = providers.minimax.profile },
-    .{ .key = providers.glm.key, .profile = providers.glm.profile },
-    .{ .key = providers.kimi.key, .profile = providers.kimi.profile },
-    .{ .key = providers.xai.key, .profile = providers.xai.profile },
-    .{ .key = providers.vllm.key, .profile = providers.vllm.profile },
-    .{ .key = providers.generic.key, .profile = providers.generic.profile },
-    .{ .key = providers.agnes.key, .profile = providers.agnes.profile },
-};
-
 /// Lookup profile by key. Returns generic if not found.
 pub fn getProfile(key: []const u8) ProviderProfile {
-    for (profiles) |entry| {
+    for (providers.all) |entry| {
         if (std.mem.eql(u8, entry.key, key)) return entry.profile;
     }
-    return getProfile(providers.generic.key);
+    return providers.generic.profile;
 }
 
-/// Auto-detect provider from base URL.
+/// Auto-detect provider from base URL (first match in priority order wins).
 pub fn detectFromUrl(url: []const u8) []const u8 {
-    if (providers.deepseek.matchesUrl(url)) return providers.deepseek.key;
-    if (providers.qwen.matchesUrl(url)) return providers.qwen.key;
-    if (providers.minimax.matchesUrl(url)) return providers.minimax.key;
-    if (providers.glm.matchesUrl(url)) return providers.glm.key;
-    if (providers.kimi.matchesUrl(url)) return providers.kimi.key;
-    if (providers.xai.matchesUrl(url)) return providers.xai.key;
-    if (providers.openai.matchesUrl(url)) return providers.openai.key;
-    if (providers.vllm.matchesUrl(url)) return providers.vllm.key;
-    if (providers.agnes.matchesUrl(url)) return providers.agnes.key;
+    for (providers.all) |entry| {
+        for (entry.needles) |needle| {
+            if (std.mem.indexOf(u8, url, needle) != null) return entry.key;
+        }
+    }
     return providers.generic.key;
 }
 

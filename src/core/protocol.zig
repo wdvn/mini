@@ -8,59 +8,53 @@
 //!
 //! This file maintains 100% backward compatibility for all existing imports.
 
-const root = @import("protocol/root.zig");
-
-pub const types = root.types;
-pub const response = root.response;
-pub const decision = root.decision;
-pub const tools = root.tools;
-pub const media = root.media;
+pub const types = @import("protocol/types.zig");
+pub const response = @import("protocol/response.zig");
+pub const decision = @import("protocol/decision.zig");
+pub const tools = @import("protocol/tools.zig");
+pub const media = @import("media_protocol.zig");
 
 // Types
-pub const Role = root.Role;
-pub const ToolUse = root.ToolUse;
-pub const ToolResultBlock = root.ToolResultBlock;
-pub const ImageBlock = root.ImageBlock;
-pub const ThinkingBlock = root.ThinkingBlock;
-pub const ContentBlock = root.ContentBlock;
-pub const Tier = root.Tier;
-pub const Message = root.Message;
-pub const Usage = root.Usage;
+pub const Role = types.Role;
+pub const ToolUse = types.ToolUse;
+pub const ToolResultBlock = types.ToolResultBlock;
+pub const ImageBlock = types.ImageBlock;
+pub const ThinkingBlock = types.ThinkingBlock;
+pub const ContentBlock = types.ContentBlock;
+pub const Tier = types.Tier;
+pub const Message = types.Message;
+pub const Usage = types.Usage;
 
 // Response
-pub const GenerationStop = root.GenerationStop;
-pub const StopReason = root.StopReason;
-pub const MAX_RESPONSE_SNIPPET_LEN = root.MAX_RESPONSE_SNIPPET_LEN;
-pub const boundedResponseSnippet = root.boundedResponseSnippet;
-pub const toGenerationStop = root.toGenerationStop;
-pub const ResponseValidity = root.ResponseValidity;
-pub const ResponseDiagnostics = root.ResponseDiagnostics;
-pub const ModelResponse = root.ModelResponse;
-pub const Response = root.Response;
-pub const stripThinkingTags = root.stripThinkingTags;
+pub const GenerationStop = response.GenerationStop;
+pub const StopReason = response.StopReason;
+pub const MAX_RESPONSE_SNIPPET_LEN = response.MAX_RESPONSE_SNIPPET_LEN;
+pub const boundedResponseSnippet = response.boundedResponseSnippet;
+pub const toGenerationStop = response.toGenerationStop;
+pub const ResponseValidity = response.ResponseValidity;
+pub const ResponseDiagnostics = response.ResponseDiagnostics;
+pub const ModelResponse = response.ModelResponse;
+pub const Response = response.Response;
+pub const stripThinkingTags = response.stripThinkingTags;
 
 // Decision
-pub const StepOutcome = root.StepOutcome;
-pub const TurnOutcome = root.TurnOutcome;
-pub const TurnResult = root.TurnResult;
-pub const AgentDecision = root.AgentDecision;
-pub const RecoveryClass = root.RecoveryClass;
-pub const RecoveryDecision = root.RecoveryDecision;
-pub const StallReason = root.StallReason;
-pub const FailureReason = root.FailureReason;
-pub const ActTransition = root.ActTransition;
-pub const ResponseRecoveryBudget = root.ResponseRecoveryBudget;
-pub const isExecutableToolUse = root.isExecutableToolUse;
-pub const isValidJsonObject = root.isValidJsonObject;
-pub const responseRecoveryClass = root.responseRecoveryClass;
-pub const classifyResponse = root.classifyResponse;
-pub const decideAgentAction = root.decideAgentAction;
-pub const decideAgentActionFromStopReason = root.decideAgentActionFromStopReason;
+pub const StepOutcome = decision.StepOutcome;
+pub const TurnOutcome = decision.TurnOutcome;
+pub const TurnResult = decision.TurnResult;
+pub const AgentDecision = decision.AgentDecision;
+pub const RecoveryClass = decision.RecoveryClass;
+pub const RecoveryDecision = decision.RecoveryDecision;
+pub const StallReason = decision.StallReason;
+pub const FailureReason = decision.FailureReason;
+pub const ActTransition = decision.ActTransition;
+pub const ResponseRecoveryBudget = decision.ResponseRecoveryBudget;
+pub const isExecutableToolUse = decision.isExecutableToolUse;
+pub const isValidJsonObject = decision.isValidJsonObject;
+pub const responseRecoveryClass = decision.responseRecoveryClass;
+pub const classifyResponse = decision.classifyResponse;
+pub const decideAgentAction = decision.decideAgentAction;
+pub const decideAgentActionFromStopReason = decision.decideAgentActionFromStopReason;
 
 // Tools
-pub const ToolDefinition = root.ToolDefinition;
-pub const ToolResult = root.ToolResult;
-
-test {
-    _ = root;
-}
+pub const ToolDefinition = tools.ToolDefinition;
+pub const ToolResult = tools.ToolResult;

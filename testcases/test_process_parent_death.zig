@@ -38,7 +38,9 @@ pub fn main(init: std.process.Init) !void {
     const parent_pid = parent.id orelse return error.MissingParentPid;
     errdefer {
         std.posix.kill(parent_pid, .KILL) catch {};
-        _ = parent.wait(io) catch {};
+        // `wait` asserts the child is still owned, so only reap when the main
+        // flow has not already done so.
+        if (parent.id != null) _ = parent.wait(io) catch {};
     }
 
     var descendant_pid: ?std.posix.pid_t = null;
@@ -66,9 +68,11 @@ pub fn main(init: std.process.Init) !void {
     try std.posix.kill(parent_pid, .KILL);
     _ = parent.wait(io) catch {};
 
+    // A SIGKILLed descendant that nobody reaps stays visible to kill(pid, 0)
+    // as a zombie, so liveness must consult the process state.
     var result: Status = .failed;
     for (0..100) |_| {
-        if (kill(pid, 0) != 0) {
+        if (!procStillRuns(io, pid)) {
             result = .passed;
             break;
         }
@@ -84,6 +88,21 @@ pub fn main(init: std.process.Init) !void {
             return error.ManagedDescendantLeaked;
         },
     }
+}
+
+/// True while /proc/<pid> reports a state that can still execute code.
+/// Falls back to a signal probe when /proc is unavailable.
+fn procStillRuns(io: std.Io, pid: std.posix.pid_t) bool {
+    var path_buf: [64]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "/proc/{d}/stat", .{pid}) catch return kill(pid, 0) == 0;
+    const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return kill(pid, 0) == 0;
+    defer file.close(io);
+    var buf: [256]u8 = undefined;
+    const n = file.readPositionalAll(io, &buf, 0) catch return kill(pid, 0) == 0;
+    const close = std.mem.lastIndexOfScalar(u8, buf[0..n], ')') orelse return kill(pid, 0) == 0;
+    if (close + 2 >= n) return kill(pid, 0) == 0;
+    const state = buf[close + 2];
+    return state != 'Z' and state != 'X' and state != 'x';
 }
 
 fn writeLine(io: std.Io, bytes: []const u8) !void {

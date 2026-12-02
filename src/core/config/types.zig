@@ -129,6 +129,18 @@ pub const Config = struct {
     /// Automatically learn and persist frequent tool transitions (N >= 3).
     memact_pg_auto_populate: bool = true,
 
+    // History
+    /// Layer 1 proactive tool-result clearing (off by default; opt-in).
+    clearing_enabled: bool = false,
+    /// Measured input tokens that arm clearing.
+    clearing_trigger_tokens: u64 = 100_000,
+    /// Most-recent tool results that always survive a clearing pass.
+    clearing_keep_tool_uses: usize = 3,
+    /// Minimum tokens a single clearing pass must free, else it is a no-op.
+    clearing_clear_at_least: u64 = 5_000,
+    /// Comma-separated tool names whose results are never cleared.
+    clearing_exclude_tools: []const u8 = "memory_write,plan_update,compact",
+
     // Budget Limits
     budget_max_tokens: usize,
 
@@ -315,6 +327,12 @@ pub const JsonConfig = struct {
     memact_pg_h: ?u32 = null,
     memact_pg_w: ?u32 = null,
     memact_pg_auto_populate: ?bool = null,
+    // History clearing
+    clearing_enabled: ?bool = null,
+    clearing_trigger_tokens: ?u64 = null,
+    clearing_keep_tool_uses: ?usize = null,
+    clearing_clear_at_least: ?u64 = null,
+    clearing_exclude_tools: ?[]const u8 = null,
     // Budget Limits
     budget_max_tokens: ?usize = null,
     // Execution & Action Loop Limits

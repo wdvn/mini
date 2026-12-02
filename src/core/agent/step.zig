@@ -1120,6 +1120,12 @@ fn prepareStepInputMessages(
     temp_msgs: *std.ArrayListUnmanaged(proto.Message),
     input_msgs_count: *usize,
 ) !GuidanceProgressContext {
+    // Layer 1 clearing runs BEFORE the sanitizers and before the request is
+    // built: it rewrites tool-result content in place, so doing it after
+    // `input_msgs_count` is captured would leave the count stale and doing it
+    // after the array copy would edit the copy, not the working set.
+    self.runProactiveClearing(act_id);
+
     _ = self.backend.sanitizeHistory(&self.history);
     input_msgs_count.* = self.history.len();
     const input_msgs = self.history.messages()[0..input_msgs_count.*];
@@ -1265,6 +1271,10 @@ pub fn executeStep(
         .total_tokens = response.usage.total_tokens,
     } else null;
     self.last_act_context_tokens = @as(usize, self.token_estimator.estimateMessages(temp_input_msgs.items));
+    // Measured input tokens are the only trustworthy clearing trigger (§5.1):
+    // an estimator over a message array answers a different question than the
+    // provider's own count of what it actually billed.
+    if (response.usage.prompt_tokens > 0) self.last_measured_input_tokens = response.usage.prompt_tokens;
     if (self.journal) |*j| j.recordEvent(self.io, act_id, .llm_generation_ended, "LLM generation ended") catch {};
 
     if (response.http_code >= 400) {

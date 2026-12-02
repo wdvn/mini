@@ -735,6 +735,7 @@ test {
     _ = @import("core/history/types.zig");
     _ = @import("core/history/append.zig");
     _ = @import("core/history/compact.zig");
+    _ = @import("core/history/clearing.zig");
     _ = @import("core/history/compat.zig");
     _ = @import("backends/adaptive.zig");
     _ = @import("backends/protocols/mod.zig");

@@ -157,6 +157,12 @@ pub const LoopAndExecutionSettings = struct {
     action_loop_macro_cycle_cap: usize,
     action_loop_orbit_cap: usize,
     action_loop_display: bool,
+    // Layer 1 clearing
+    clearing_enabled: bool,
+    clearing_trigger_tokens: u64,
+    clearing_keep_tool_uses: usize,
+    clearing_clear_at_least: u64,
+    clearing_exclude_tools: []const u8,
 };
 
 pub fn resolveLoopAndExecutionSettings(env_map: *const std.process.Environ.Map) LoopAndExecutionSettings {
@@ -170,6 +176,11 @@ pub fn resolveLoopAndExecutionSettings(env_map: *const std.process.Environ.Map) 
     };
 
     return .{
+        .clearing_enabled = if (env_map.get("MINI_CLEARING_ENABLED")) |v| std.mem.eql(u8, v, "1") or std.mem.eql(u8, v, "true") else false,
+        .clearing_trigger_tokens = if (env_map.get("MINI_CLEARING_TRIGGER_TOKENS")) |s| std.fmt.parseInt(u64, s, 10) catch 100_000 else 100_000,
+        .clearing_keep_tool_uses = if (env_map.get("MINI_CLEARING_KEEP_TOOL_USES")) |s| std.fmt.parseInt(usize, s, 10) catch 3 else 3,
+        .clearing_clear_at_least = if (env_map.get("MINI_CLEARING_CLEAR_AT_LEAST")) |s| std.fmt.parseInt(u64, s, 10) catch 5_000 else 5_000,
+        .clearing_exclude_tools = env_map.get("MINI_CLEARING_EXCLUDE_TOOLS") orelse "memory_write,plan_update,compact",
         .max_tokens = if (env_map.get("MINI_MAX_TOKENS")) |s| std.fmt.parseInt(u32, s, 10) catch 24000 else 24000,
         .budget_max_tokens = if (env_map.get("MINI_BUDGET_MAX_TOKENS")) |s| std.fmt.parseInt(usize, s, 10) catch 10_000_000 else 10_000_000,
         .history_enabled = hist_en,
@@ -409,6 +420,11 @@ pub fn applyLoopAndSessionToConfig(
     cfg.action_loop_macro_cycle_cap = l.action_loop_macro_cycle_cap;
     cfg.action_loop_orbit_cap = l.action_loop_orbit_cap;
     cfg.action_loop_display = l.action_loop_display;
+    cfg.clearing_enabled = l.clearing_enabled;
+    cfg.clearing_trigger_tokens = l.clearing_trigger_tokens;
+    cfg.clearing_keep_tool_uses = l.clearing_keep_tool_uses;
+    cfg.clearing_clear_at_least = l.clearing_clear_at_least;
+    cfg.clearing_exclude_tools = l.clearing_exclude_tools;
     cfg.mcp_config_path = env_map.get("MINI_MCP_CONFIG");
     cfg.hook_command = env_map.get("MINI_HOOK_COMMAND") orelse env_map.get("MINI_PREHOOK") orelse env_map.get("MINI_HOOK_CMD");
     cfg.hooks_config_path = env_map.get("MINI_HOOKS_CONFIG");

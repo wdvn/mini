@@ -287,6 +287,14 @@ pub const AgentLoop = struct {
     last_failure_reason: ?proto.FailureReason = null,
     last_act_usage: ?journal_mod.DeltaUsage = null,
     last_act_context_tokens: ?usize = null,
+    /// Measured `usage.input_tokens` of the most recent backend response. The
+    /// Layer 1 clearing trigger reads this instead of estimating, because the
+    /// provider already told us the exact size of the working set (§5.1).
+    last_measured_input_tokens: u64 = 0,
+    /// Cumulative tokens Layer 1 clearing has freed in this session (for /context).
+    clearing_tokens_freed: u64 = 0,
+    /// Number of clearing passes that actually rewrote the working set.
+    clearing_passes: usize = 0,
     /// LLM generation wall-clock for the current act (ms). Reported in the
     /// act_completed delta so latency needs no event-pairing on read.
     last_act_gen_ms: u64 = 0,
@@ -1777,6 +1785,60 @@ fn recordSkillLoaded(self: *AgentLoop, tool_name: []const u8, input_json: ?[]con
         if (self.config.post_compact_reinject and self.config.enable_structured_planning) {
             self.reinjectPostCompactContext(act_id);
         }
+    }
+
+    /// Layer 1 (proposal §5): clear old tool-result contents when the measured
+    /// working set crosses `MINI_CLEARING_TRIGGER_TOKENS`.
+    ///
+    /// Runs before the request is built, so the model never pays for the tool
+    /// output it already consumed in an earlier turn. The `tool_use` record and
+    /// the pairing id stay intact; only the result text becomes a placeholder.
+    /// No-op unless `clearing_enabled` (opt-in) or the trigger is not reached.
+    pub fn runProactiveClearing(self: *AgentLoop, act_id: usize) void {
+        if (!self.config.clearing_enabled) return;
+        if (self.last_measured_input_tokens == 0) return;
+
+        // PSEUDOCODE:
+        // 1. Build the clearing config from the resolved settings.
+        // 2. Bridge the MemAct TokenEstimator into the module's callback form.
+        // 3. Run the pass; if it freed nothing, stop here (cache untouched).
+        // 4. Accumulate session totals and journal the event so `/context` and
+        //    the metrics mirror can prove what was freed.
+        const clearing_mod = history_mod.clearing;
+        const cfg = clearing_mod.Config{
+            .enabled = self.config.clearing_enabled,
+            .trigger_tokens = self.config.clearing_trigger_tokens,
+            .keep_tool_uses = self.config.clearing_keep_tool_uses,
+            .clear_at_least = self.config.clearing_clear_at_least,
+            .exclude_tools = self.config.clearing_exclude_tools,
+        };
+        const Est = struct {
+            fn estimate(ctx: *anyopaque, text: []const u8) u64 {
+                const est: *tokens_mod.TokenEstimator = @ptrCast(@alignCast(ctx));
+                return @intCast(est.estimate(text));
+            }
+        };
+        const freed = clearing_mod.clearOldToolResults(
+            &self.history,
+            cfg,
+            self.last_measured_input_tokens,
+            .{ .ctx = @ptrCast(&self.token_estimator), .f = Est.estimate },
+        );
+        if (freed == 0) return;
+
+        self.clearing_tokens_freed += freed;
+        self.clearing_passes += 1;
+
+        if (self.journal) |*j| {
+            var desc_buf: [160]u8 = undefined;
+            const desc = std.fmt.bufPrint(&desc_buf, "Layer 1 clearing freed {d} tokens (input {d}, pass {d})", .{
+                freed, self.last_measured_input_tokens, self.clearing_passes,
+            }) catch "Layer 1 clearing freed tokens";
+            j.recordEvent(self.io, act_id, .context_cleared, desc) catch {};
+        }
+        if (!utils.isSubagent()) main.stderrPrint("[agent] Layer 1 clearing: freed ~{d} tokens (trigger {d}, measured input {d}).\n", .{
+            freed, self.config.clearing_trigger_tokens, self.last_measured_input_tokens,
+        });
     }
 
     /// Build and append a `.summarized`-tier user message at the

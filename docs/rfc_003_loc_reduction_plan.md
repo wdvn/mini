@@ -4,7 +4,7 @@ Status: **Phase 1 implemented** · Phase 2–4 proposed
 
 ## Problem
 
-`src/` + `testcases/` + `build.zig` total **64,297 lines** (main @ 1410dc6).
+`src/` + `testcases/` + `build.zig` total **64,513 lines** (main @ 49bbb6f).
 A 50% reduction (target ≈ 32,000) has to come from *structural* work, not from
 deleting tests or documentation — the measured breakdown is:
 
@@ -30,7 +30,7 @@ Phase 1 was deliberately restricted to reductions that are **behaviour
 preserving and reviewable**: no public API change, no test deleted, no
 documentation removed.
 
-## Phase 1 — mechanical consolidation (DONE, −617 LOC)
+## Phase 1 — mechanical consolidation (DONE, −643 LOC)
 
 | Change | Saved |
 |---|---|
@@ -39,7 +39,7 @@ documentation removed.
 | `build.zig`: 24 copy-pasted testcase module blocks (~14 lines each) → declarative `suites` table + `buildSuite()` helper | −221 |
 | `core/{agent,config,protocol,plan}.zig`: two-tier facade (`x.zig` → `x/root.zig`) collapsed into a single facade | −433 |
 | `tools/subagent.zig` ↔ `tools/batch_subagent.zig`: shared `drainInto`, `formatChildResult`, `depthGuardMessage`, `bumpDepth`/`restoreDepth` | −80 |
-| net (incl. new comments/helpers) | **−617** |
+| net (incl. new comments/helpers) | **−643** |
 
 Two pre-existing test defects were found and fixed while validating Phase 1
 (they blocked every full `test-unit` run on a machine where PID 1 does not
@@ -94,13 +94,13 @@ number for CI diffs. Target progression:
 
 | Milestone | Lines |
 |---|---|
-| main @ 1410dc6 | 64,297 |
-| Phase 1 (this RFC) | 63,680 |
+| main @ 49bbb6f | 64,513 |
+| Phase 1 (this PR) | 63,870 |
 | Phase 2 | ≈ 57,700 |
 | Phase 3 | ≈ 49,700 |
 | Phase 4 | ≈ 42,700 |
 | Phase 5 | ≈ 38,700 |
-| stretch (50%) | ≈ 32,100 |
+| stretch (50%) | ≈ 32,250 |
 
 Phase 4 and 5 are the only ones that change control flow, so they must land
 behind the existing regression suite (`zig build test-unit`) plus the E2E mock

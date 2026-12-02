@@ -415,6 +415,12 @@ fn handleContextSlash(alloc: Allocator, io: std.Io, agent: *agent_mod.AgentLoop)
     bw.writeStreamingAll(io, l1) catch {};
 
     const st = agent.compaction_state;
+    const l2 = std.fmt.bufPrint(&line, "[context] Layer 2 micro-compact: {d} result(s) shrank, ~{d} tokens freed (threshold {d}, min age {d} turns)\n", .{
+        agent.micro_compact_shrunk, agent.micro_compact_tokens_freed,
+        agent.config.micro_compact_tool_result_threshold, agent.config.micro_compact_min_age_turns,
+    }) catch return;
+    bw.writeStreamingAll(io, l2) catch {};
+
     const l3 = std.fmt.bufPrint(&line, "[context] Layer 3 compaction: {d} iteration(s), last summary {d} tok, failures {d} (breaker {s})\n", .{
         st.iterations, st.last_summary_tokens, st.consecutive_failures,
         if (st.tripped) "OPEN" else "closed",

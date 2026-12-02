@@ -163,6 +163,10 @@ pub const LoopAndExecutionSettings = struct {
     clearing_keep_tool_uses: usize,
     clearing_clear_at_least: u64,
     clearing_exclude_tools: []const u8,
+    // Layer 2 — micro-compact
+    micro_compact_enabled: bool,
+    micro_compact_tool_result_threshold: u64,
+    micro_compact_min_age_turns: usize,
     // Layer 3 — compaction
     compaction_enabled: bool,
     compaction_trigger_tokens: u64,
@@ -196,6 +200,9 @@ pub fn resolveLoopAndExecutionSettings(env_map: *const std.process.Environ.Map) 
         .clearing_keep_tool_uses = if (env_map.get("MINI_CLEARING_KEEP_TOOL_USES")) |s| std.fmt.parseInt(usize, s, 10) catch 3 else 3,
         .clearing_clear_at_least = if (env_map.get("MINI_CLEARING_CLEAR_AT_LEAST")) |s| std.fmt.parseInt(u64, s, 10) catch 5_000 else 5_000,
         .clearing_exclude_tools = env_map.get("MINI_CLEARING_EXCLUDE_TOOLS") orelse "memory_write,plan_update,compact",
+        .micro_compact_enabled = if (env_map.get("MINI_MICRO_COMPACT_ENABLED")) |v| std.mem.eql(u8, v, "1") or std.mem.eql(u8, v, "true") else false,
+        .micro_compact_tool_result_threshold = if (env_map.get("MINI_MICRO_COMPACT_TOOL_RESULT_THRESHOLD")) |v| std.fmt.parseInt(u64, v, 10) catch 8_000 else 8_000,
+        .micro_compact_min_age_turns = if (env_map.get("MINI_MICRO_COMPACT_MIN_AGE_TURNS")) |v| std.fmt.parseInt(usize, v, 10) catch 3 else 3,
         .compaction_enabled = if (env_map.get("MINI_COMPACTION_ENABLED")) |v| std.mem.eql(u8, v, "1") or std.mem.eql(u8, v, "true") else false,
         .compaction_trigger_tokens = if (env_map.get("MINI_COMPACTION_TRIGGER_TOKENS")) |v| std.fmt.parseInt(u64, v, 10) catch 150_000 else 150_000,
         .compaction_threshold_ratio = if (env_map.get("MINI_COMPACTION_THRESHOLD_RATIO")) |v| std.fmt.parseFloat(f32, v) catch 0.80 else 0.80,
@@ -453,6 +460,9 @@ pub fn applyLoopAndSessionToConfig(
     cfg.clearing_keep_tool_uses = l.clearing_keep_tool_uses;
     cfg.clearing_clear_at_least = l.clearing_clear_at_least;
     cfg.clearing_exclude_tools = l.clearing_exclude_tools;
+    cfg.micro_compact_enabled = l.micro_compact_enabled;
+    cfg.micro_compact_tool_result_threshold = l.micro_compact_tool_result_threshold;
+    cfg.micro_compact_min_age_turns = l.micro_compact_min_age_turns;
     cfg.compaction_enabled = l.compaction_enabled;
     cfg.compaction_trigger_tokens = l.compaction_trigger_tokens;
     cfg.compaction_threshold_ratio = l.compaction_threshold_ratio;

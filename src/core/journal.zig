@@ -66,6 +66,8 @@ pub const ActEventType = enum {
     /// freed token count in the description so `/context` can report it without
     /// a separate counter column.
     context_cleared,
+    /// Layer 2 micro-compact shrank one or more oversized tool results.
+    context_micro_compacted,
     /// Layer 3 compaction replaced the pre-boundary region with a summary.
     /// Carries before/after input tokens plus the summary size so §11 metrics
     /// can be computed from the journal alone.

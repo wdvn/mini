@@ -295,6 +295,9 @@ pub const AgentLoop = struct {
     clearing_tokens_freed: u64 = 0,
     /// Number of clearing passes that actually rewrote the working set.
     clearing_passes: usize = 0,
+    /// Layer 2: total oversized tool results shrunk this session + tokens freed.
+    micro_compact_shrunk: usize = 0,
+    micro_compact_tokens_freed: u64 = 0,
     /// Layer 3 compaction breaker + counters (layered context proposal §7.5).
     compaction_state: history_mod.compaction.State = .{},
     /// Layer 4: how many `memory_write` calls this session has persisted.
@@ -1852,6 +1855,47 @@ fn recordSkillLoaded(self: *AgentLoop, tool_name: []const u8, input_json: ?[]con
         if (!utils.isSubagent()) main.stderrPrint("[agent] Layer 1 clearing: freed ~{d} tokens (trigger {d}, measured input {d}).\n", .{
             freed, self.config.clearing_trigger_tokens, self.last_measured_input_tokens,
         });
+    }
+
+    /// Layer 2 (proposal §6): shrink *individual* oversized tool results that
+    /// the model can re-fetch. Distinct from Layer 1, which clears many old
+    /// results at once against a session-wide trigger: this one targets the
+    /// single 30k-token `Read` that dominates the window on its own.
+    ///
+    /// Runs after clearing (which may already have removed the body) and before
+    /// compaction. Re-fetchable tools only — an `Edit`/`Write` result describes a
+    /// mutation and cannot be reproduced by re-running, so it is left for Layer 3.
+    pub fn runMicroCompact(self: *AgentLoop, act_id: usize) void {
+        if (!self.config.micro_compact_enabled) return;
+
+        const mc = history_mod.microcompact;
+        const report = mc.shrinkOversizedToolResults(&self.history, .{
+            .enabled = true,
+            .tool_result_threshold = self.config.micro_compact_tool_result_threshold,
+            .min_age_turns = self.config.micro_compact_min_age_turns,
+        }, .{ .ctx = @ptrCast(&self.token_estimator), .f = struct {
+            fn f(ctx: *anyopaque, text: []const u8) u64 {
+                const e: *tokens_mod.TokenEstimator = @ptrCast(@alignCast(ctx));
+                return @intCast(e.estimate(text));
+            }
+        }.f });
+
+        if (report.shrunk == 0) return;
+
+        self.micro_compact_shrunk += report.shrunk;
+        self.micro_compact_tokens_freed += report.tokens_freed;
+
+        if (self.journal) |*j| {
+            var buf: [192]u8 = undefined;
+            const desc = std.fmt.bufPrint(&buf, "Layer 2 micro-compact: shrank {d} oversized result(s), ~{d} tokens freed", .{
+                report.shrunk, report.tokens_freed,
+            }) catch "Layer 2 micro-compact";
+            j.recordEvent(self.io, act_id, .context_micro_compacted, desc) catch {};
+        }
+        if (!utils.isSubagent()) main.stderrPrint(
+            "[agent] Layer 2 micro-compact: shrank {d} oversized tool result(s), freed ~{d} tokens.\n",
+            .{ report.shrunk, report.tokens_freed },
+        );
     }
 
     /// Layer 3 (proposal §7): decide whether this act should compact, and if so

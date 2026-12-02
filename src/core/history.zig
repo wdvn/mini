@@ -20,6 +20,7 @@ pub const append = root.append;
 pub const compact = root.compact;
 pub const compat = root.compat;
 pub const clearing = root.clearing;
+pub const microcompact = root.microcompact;
 pub const compaction = root.compaction;
 
 // Re-exports

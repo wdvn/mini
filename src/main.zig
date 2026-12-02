@@ -736,6 +736,7 @@ test {
     _ = @import("core/history/append.zig");
     _ = @import("core/history/compact.zig");
     _ = @import("core/history/clearing.zig");
+    _ = @import("core/history/microcompact.zig");
     _ = @import("core/history/compaction.zig");
     _ = @import("core/history/compat.zig");
     _ = @import("backends/adaptive.zig");

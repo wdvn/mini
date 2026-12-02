@@ -19,6 +19,7 @@ pub const append = @import("append.zig");
 pub const compact = @import("compact.zig");
 pub const compat = @import("compat.zig");
 pub const clearing = @import("clearing.zig");
+pub const microcompact = @import("microcompact.zig");
 pub const compaction = @import("compaction.zig");
 
 // Re-exports

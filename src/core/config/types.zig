@@ -141,6 +141,14 @@ pub const Config = struct {
     /// Comma-separated tool names whose results are never cleared.
     clearing_exclude_tools: []const u8 = "memory_write,plan_update,compact",
 
+    // Layer 2 — micro-compact (layered context proposal §6)
+    /// Layer 2 micro-compaction. Off by default (opt-in).
+    micro_compact_enabled: bool = false,
+    /// A single tool result above this many tokens is a shrink candidate.
+    micro_compact_tool_result_threshold: u64 = 8_000,
+    /// The result must have aged this many user turns without re-request.
+    micro_compact_min_age_turns: usize = 3,
+
     // Layer 3 — compaction (layered context proposal §7)
     /// Layer 3 compaction. Off by default until the §11 experiment is run.
     compaction_enabled: bool = false,
@@ -357,6 +365,10 @@ pub const JsonConfig = struct {
     memact_pg_h: ?u32 = null,
     memact_pg_w: ?u32 = null,
     memact_pg_auto_populate: ?bool = null,
+    // Layer 2 — micro-compact
+    micro_compact_enabled: ?bool = null,
+    micro_compact_tool_result_threshold: ?u64 = null,
+    micro_compact_min_age_turns: ?usize = null,
     // History clearing
     clearing_enabled: ?bool = null,
     clearing_trigger_tokens: ?u64 = null,

@@ -1125,6 +1125,9 @@ fn prepareStepInputMessages(
     // `input_msgs_count` is captured would leave the count stale and doing it
     // after the array copy would edit the copy, not the working set.
     self.runProactiveClearing(act_id);
+    // Layer 2 runs right after Layer 1: clearing may have already replaced a
+    // whole body, in which case micro-compact sees a marker and skips it.
+    self.runMicroCompact(act_id);
 
     // Layer 3 compaction is *not* fired here: it needs an LLM round-trip to write
     // the summary, and doing that inside request preparation would nest a backend

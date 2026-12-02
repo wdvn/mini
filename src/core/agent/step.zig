@@ -1126,6 +1126,11 @@ fn prepareStepInputMessages(
     // after the array copy would edit the copy, not the working set.
     self.runProactiveClearing(act_id);
 
+    // Layer 3 compaction is *not* fired here: it needs an LLM round-trip to write
+    // the summary, and doing that inside request preparation would nest a backend
+    // call inside the act that is about to use the backend. It runs at the top of
+    // executeStep instead, where a failure can be recorded against the breaker.
+
     _ = self.backend.sanitizeHistory(&self.history);
     input_msgs_count.* = self.history.len();
     const input_msgs = self.history.messages()[0..input_msgs_count.*];
@@ -1194,6 +1199,26 @@ pub fn executeStep(
     self.last_act_context_tokens = null;
 
     const history_checkpoint = self.act_history_checkpoint;
+
+    // Layer 3: compact BEFORE the working set is prepared, so this act already
+    // benefits. Auto triggers only; a failure is recorded against the breaker and
+    // never aborts the act — losing the act to a failed summarizer would turn a
+    // context problem into a task failure.
+    if (self.planProactiveCompaction(.threshold)) |plan| {
+        var instr = std.ArrayList(u8).initCapacity(self.alloc, 512) catch null;
+        if (instr) |*buf| {
+            defer buf.deinit(self.alloc);
+            self.compactionInstruction(buf) catch {};
+            if (self.summarizeForCompaction(buf.items)) |summary| {
+                defer self.alloc.free(summary);
+                self.applyCompaction(act_id, plan, summary) catch |e| {
+                    _ = self.recordCompactionFailure(act_id, @errorName(e));
+                };
+            } else |e| {
+                _ = self.recordCompactionFailure(act_id, @errorName(e));
+            }
+        }
+    }
 
     var input_msgs_count: usize = 0;
     var temp_input_msgs = std.ArrayListUnmanaged(proto.Message).empty;

@@ -736,6 +736,7 @@ test {
     _ = @import("core/history/append.zig");
     _ = @import("core/history/compact.zig");
     _ = @import("core/history/clearing.zig");
+    _ = @import("core/history/compaction.zig");
     _ = @import("core/history/compat.zig");
     _ = @import("backends/adaptive.zig");
     _ = @import("backends/protocols/mod.zig");
@@ -750,6 +751,7 @@ test {
     _ = @import("core/config/dotenv.zig");
     _ = @import("core/config/resolvers.zig");
     _ = @import("core/memact/tokens.zig");
+    _ = @import("core/memact/policy.zig");
     _ = @import("core/memact/store.zig");
     _ = @import("core/memact/graph_store.zig");
     _ = @import("core/memact/bm25.zig");

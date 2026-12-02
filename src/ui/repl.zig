@@ -13,6 +13,7 @@ const main = @import("../main.zig");
 const utils = @import("../core/utils.zig");
 const signals = @import("../core/signals.zig");
 const proto = @import("../core/protocol.zig");
+const history_mod = @import("../core/history.zig");
 const media_lib = @import("../lib/media.zig");
 const stats_mod = @import("../core/metrics/stats.zig");
 const diag_mod = @import("../tools/session_diagnostics.zig");
@@ -389,6 +390,81 @@ fn handleConfigSlash(agent: *agent_mod.AgentLoop, io: std.Io, sub_raw: []const u
 /// as a loop than as a config struct. An unknown flag is reported instead of
 /// ignored — a silently dropped `--since` would print all history under a
 /// header that claims a window.
+
+fn handleContextSlash(alloc: Allocator, io: std.Io, agent: *agent_mod.AgentLoop) void {
+    _ = alloc;
+    const bw = std.Io.File.stdout();
+    var buf: [512]u8 = undefined;
+
+    const total = agent.token_estimator.estimateMessages(agent.history.msgs.items);
+    const snapped = std.fmt.bufPrint(&buf, "\n[context] messages: {d} | estimated live tokens: {d}\n", .{
+        agent.history.msgs.items.len, total,
+    }) catch return;
+    bw.writeStreamingAll(io, snapped) catch {};
+
+    var line: [256]u8 = undefined;
+    const stats = std.fmt.bufPrint(&line, "[context] measured input (last response): {d} | compaction trigger: {d}\n", .{
+        agent.last_measured_input_tokens,
+        history_mod.compaction.effectiveThreshold(agent.compactionConfig()),
+    }) catch return;
+    bw.writeStreamingAll(io, stats) catch {};
+
+    const l1 = std.fmt.bufPrint(&line, "[context] Layer 1 clearing: {d} pass(es), ~{d} tokens freed (threshold {d})\n", .{
+        agent.clearing_passes, agent.clearing_tokens_freed, agent.config.clearing_trigger_tokens,
+    }) catch return;
+    bw.writeStreamingAll(io, l1) catch {};
+
+    const st = agent.compaction_state;
+    const l3 = std.fmt.bufPrint(&line, "[context] Layer 3 compaction: {d} iteration(s), last summary {d} tok, failures {d} (breaker {s})\n", .{
+        st.iterations, st.last_summary_tokens, st.consecutive_failures,
+        if (st.tripped) "OPEN" else "closed",
+    }) catch return;
+    bw.writeStreamingAll(io, l3) catch {};
+
+    const l4 = std.fmt.bufPrint(&line, "[context] Layer 4 memory: {d}/{d} writes this session\n\n", .{
+        agent.memory_writes_this_session, agent.config.memory_max_writes_per_session,
+    }) catch return;
+    bw.writeStreamingAll(io, l4) catch {};
+}
+
+/// `/compact` forces one compaction pass using the default (or custom) summary
+/// prompt. Manual compactions bypass the circuit breaker on purpose: the breaker
+/// exists to stop an *automatic* loop, not to lock the user out of their own tool.
+fn handleCompactSlash(alloc: Allocator, io: std.Io, agent: *agent_mod.AgentLoop) void {
+    const bw = std.Io.File.stdout();
+
+    const plan = agent.planProactiveCompaction(.manual) orelse {
+        bw.writeStreamingAll(io, "[compact] nothing to compact (history too short or already minimal).\n") catch {};
+        return;
+    };
+
+    bw.writeStreamingAll(io, "[compact] summarizing...\n") catch {};
+
+    var instr = std.ArrayList(u8).initCapacity(alloc, 512) catch return;
+    defer instr.deinit(alloc);
+    agent.compactionInstruction(&instr) catch return;
+
+    const summary = agent.summarizeForCompaction(instr.items) catch |e| {
+        _ = agent.recordCompactionFailure(0, @errorName(e));
+        var buf: [256]u8 = undefined;
+        const msg = std.fmt.bufPrint(&buf, "[compact] summarizer failed ({s}); history left untouched.\n", .{@errorName(e)}) catch return;
+        bw.writeStreamingAll(io, msg) catch {};
+        return;
+    };
+    defer alloc.free(summary);
+
+    agent.applyCompaction(0, plan, summary) catch |e| {
+        var buf: [256]u8 = undefined;
+        const msg = std.fmt.bufPrint(&buf, "[compact] aborted ({s}); history left untouched.\n", .{@errorName(e)}) catch return;
+        bw.writeStreamingAll(io, msg) catch {};
+        return;
+    };
+
+    var buf: [256]u8 = undefined;
+    const done = std.fmt.bufPrint(&buf, "[compact] done: dropped {d} messages, kept {d} turns verbatim.\n", .{ plan.dropped, plan.kept_turns }) catch return;
+    bw.writeStreamingAll(io, done) catch {};
+}
+
 fn handleStatsSlash(alloc: Allocator, io: std.Io, args_raw: []const u8) void {
     var filter = stats_mod.Filter{};
     var bad_flag: ?[]const u8 = null;
@@ -511,6 +587,14 @@ pub fn handleSlashCommand(alloc: Allocator, io: std.Io, agent: *agent_mod.AgentL
     }
     if (std.mem.eql(u8, input, "/stats") or std.mem.startsWith(u8, input, "/stats ")) {
         handleStatsSlash(alloc, io, input["/stats".len..]);
+        return true;
+    }
+    if (std.mem.eql(u8, input, "/context")) {
+        handleContextSlash(alloc, io, agent);
+        return true;
+    }
+    if (std.mem.startsWith(u8, input, "/compact")) {
+        handleCompactSlash(alloc, io, agent);
         return true;
     }
     if (tryExecuteCustomSlashCommand(alloc, io, agent, input) catch false) return true;

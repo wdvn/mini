@@ -5,6 +5,7 @@
 //!   - `append`: Message appending, image blocks, error observations, rollback.
 //!   - `compact`: Auto-compaction, summary compaction, and MemAct context compression.
 //!   - `clearing`: Layer 1 proactive tool-result clearing (layered context proposal).
+//!   - `compaction`: Layer 3 boundary/threshold compaction with circuit breaker.
 //!   - `compat`: Claude and OpenAI protocol compatibility sanitizers.
 //!   - `backup`: Serialization and file backup/restore.
 
@@ -18,6 +19,7 @@ pub const append = @import("append.zig");
 pub const compact = @import("compact.zig");
 pub const compat = @import("compat.zig");
 pub const clearing = @import("clearing.zig");
+pub const compaction = @import("compaction.zig");
 
 // Re-exports
 pub const History = types.History;

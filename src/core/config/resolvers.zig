@@ -163,6 +163,21 @@ pub const LoopAndExecutionSettings = struct {
     clearing_keep_tool_uses: usize,
     clearing_clear_at_least: u64,
     clearing_exclude_tools: []const u8,
+    // Layer 3 — compaction
+    compaction_enabled: bool,
+    compaction_trigger_tokens: u64,
+    compaction_threshold_ratio: f32,
+    compaction_effective_window: u64,
+    compaction_keep_recent_tokens: u64,
+    compaction_keep_recent_min_turns: usize,
+    compaction_summary_max_tokens: u64,
+    compaction_max_consecutive_failures: usize,
+    compaction_custom_instruction: []const u8,
+    compaction_cheap_summarizer: bool,
+    // Layer 4 — memory policy
+    memory_max_entry_tokens: u64,
+    memory_max_writes_per_session: usize,
+    memory_dedup_similarity: f32,
 };
 
 pub fn resolveLoopAndExecutionSettings(env_map: *const std.process.Environ.Map) LoopAndExecutionSettings {
@@ -181,6 +196,19 @@ pub fn resolveLoopAndExecutionSettings(env_map: *const std.process.Environ.Map) 
         .clearing_keep_tool_uses = if (env_map.get("MINI_CLEARING_KEEP_TOOL_USES")) |s| std.fmt.parseInt(usize, s, 10) catch 3 else 3,
         .clearing_clear_at_least = if (env_map.get("MINI_CLEARING_CLEAR_AT_LEAST")) |s| std.fmt.parseInt(u64, s, 10) catch 5_000 else 5_000,
         .clearing_exclude_tools = env_map.get("MINI_CLEARING_EXCLUDE_TOOLS") orelse "memory_write,plan_update,compact",
+        .compaction_enabled = if (env_map.get("MINI_COMPACTION_ENABLED")) |v| std.mem.eql(u8, v, "1") or std.mem.eql(u8, v, "true") else false,
+        .compaction_trigger_tokens = if (env_map.get("MINI_COMPACTION_TRIGGER_TOKENS")) |v| std.fmt.parseInt(u64, v, 10) catch 150_000 else 150_000,
+        .compaction_threshold_ratio = if (env_map.get("MINI_COMPACTION_THRESHOLD_RATIO")) |v| std.fmt.parseFloat(f32, v) catch 0.80 else 0.80,
+        .compaction_effective_window = if (env_map.get("MINI_COMPACTION_EFFECTIVE_WINDOW")) |v| std.fmt.parseInt(u64, v, 10) catch 128_000 else 128_000,
+        .compaction_keep_recent_tokens = if (env_map.get("MINI_COMPACTION_KEEP_RECENT_TOKENS")) |v| std.fmt.parseInt(u64, v, 10) catch 20_000 else 20_000,
+        .compaction_keep_recent_min_turns = if (env_map.get("MINI_COMPACTION_KEEP_RECENT_MIN_TURNS")) |v| std.fmt.parseInt(usize, v, 10) catch 3 else 3,
+        .compaction_summary_max_tokens = if (env_map.get("MINI_COMPACTION_SUMMARY_MAX_TOKENS")) |v| std.fmt.parseInt(u64, v, 10) catch 8_000 else 8_000,
+        .compaction_max_consecutive_failures = if (env_map.get("MINI_COMPACTION_MAX_CONSECUTIVE_FAILURES")) |v| std.fmt.parseInt(usize, v, 10) catch 3 else 3,
+        .compaction_custom_instruction = env_map.get("MINI_COMPACTION_CUSTOM_INSTRUCTION") orelse "",
+        .compaction_cheap_summarizer = if (env_map.get("MINI_COMPACTION_CHEAP_SUMMARIZER")) |v| std.mem.eql(u8, v, "1") or std.mem.eql(u8, v, "true") else false,
+        .memory_max_entry_tokens = if (env_map.get("MINI_MEMORY_MAX_ENTRY_TOKENS")) |v| std.fmt.parseInt(u64, v, 10) catch 800 else 800,
+        .memory_max_writes_per_session = if (env_map.get("MINI_MEMORY_MAX_WRITES_PER_SESSION")) |v| std.fmt.parseInt(usize, v, 10) catch 10 else 10,
+        .memory_dedup_similarity = if (env_map.get("MINI_MEMORY_DEDUP_SIMILARITY")) |v| std.fmt.parseFloat(f32, v) catch 0.90 else 0.90,
         .max_tokens = if (env_map.get("MINI_MAX_TOKENS")) |s| std.fmt.parseInt(u32, s, 10) catch 24000 else 24000,
         .budget_max_tokens = if (env_map.get("MINI_BUDGET_MAX_TOKENS")) |s| std.fmt.parseInt(usize, s, 10) catch 10_000_000 else 10_000_000,
         .history_enabled = hist_en,
@@ -425,6 +453,19 @@ pub fn applyLoopAndSessionToConfig(
     cfg.clearing_keep_tool_uses = l.clearing_keep_tool_uses;
     cfg.clearing_clear_at_least = l.clearing_clear_at_least;
     cfg.clearing_exclude_tools = l.clearing_exclude_tools;
+    cfg.compaction_enabled = l.compaction_enabled;
+    cfg.compaction_trigger_tokens = l.compaction_trigger_tokens;
+    cfg.compaction_threshold_ratio = l.compaction_threshold_ratio;
+    cfg.compaction_effective_window = l.compaction_effective_window;
+    cfg.compaction_keep_recent_tokens = l.compaction_keep_recent_tokens;
+    cfg.compaction_keep_recent_min_turns = l.compaction_keep_recent_min_turns;
+    cfg.compaction_summary_max_tokens = l.compaction_summary_max_tokens;
+    cfg.compaction_max_consecutive_failures = l.compaction_max_consecutive_failures;
+    cfg.compaction_custom_instruction = l.compaction_custom_instruction;
+    cfg.compaction_cheap_summarizer = l.compaction_cheap_summarizer;
+    cfg.memory_max_entry_tokens = l.memory_max_entry_tokens;
+    cfg.memory_max_writes_per_session = l.memory_max_writes_per_session;
+    cfg.memory_dedup_similarity = l.memory_dedup_similarity;
     cfg.mcp_config_path = env_map.get("MINI_MCP_CONFIG");
     cfg.hook_command = env_map.get("MINI_HOOK_COMMAND") orelse env_map.get("MINI_PREHOOK") orelse env_map.get("MINI_HOOK_CMD");
     cfg.hooks_config_path = env_map.get("MINI_HOOKS_CONFIG");

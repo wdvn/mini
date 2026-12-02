@@ -141,6 +141,36 @@ pub const Config = struct {
     /// Comma-separated tool names whose results are never cleared.
     clearing_exclude_tools: []const u8 = "memory_write,plan_update,compact",
 
+    // Layer 3 — compaction (layered context proposal §7)
+    /// Layer 3 compaction. Off by default until the §11 experiment is run.
+    compaction_enabled: bool = false,
+    /// Absolute input-token trigger. 0 disables the absolute arm.
+    compaction_trigger_tokens: u64 = 150_000,
+    /// Fraction of the effective window; the smaller of this and the absolute wins.
+    compaction_threshold_ratio: f32 = 0.80,
+    /// Context window used to interpret the ratio.
+    compaction_effective_window: u64 = 128_000,
+    /// Tokens of tail kept verbatim after the boundary.
+    compaction_keep_recent_tokens: u64 = 20_000,
+    /// Never compact below this many recent turns.
+    compaction_keep_recent_min_turns: usize = 3,
+    /// Hard cap on the summary itself.
+    compaction_summary_max_tokens: u64 = 8_000,
+    /// Consecutive failed compactions before the breaker disables auto mode.
+    compaction_max_consecutive_failures: usize = 3,
+    /// Replaces the default summary prompt entirely (empty = use default).
+    compaction_custom_instruction: []const u8 = "",
+    /// Opt-in cheaper summarizer; defaults off because a weak summary ruins long tasks.
+    compaction_cheap_summarizer: bool = false,
+
+    // Layer 4 — memory policy (layered context proposal §8)
+    /// Per-entry memory token cap.
+    memory_max_entry_tokens: u64 = 800,
+    /// Per-session memory write cap.
+    memory_max_writes_per_session: usize = 10,
+    /// Similarity above which a write updates instead of adding.
+    memory_dedup_similarity: f32 = 0.90,
+
     // Budget Limits
     budget_max_tokens: usize,
 

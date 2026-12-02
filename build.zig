@@ -596,6 +596,24 @@ pub fn build(b: *std.Build) void {
     const run_metrics_cutover_tests = b.addRunArtifact(metrics_cutover_tests);
     test_metrics_step.dependOn(&run_metrics_cutover_tests.step);
 
+    // 3c3. Session identity + stats schema regression guards (mini#62, mini#63)
+    const session_identity_mod = b.createModule(.{
+        .root_source_file = b.path("testcases/test_session_identity_and_stats.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    session_identity_mod.addImport("mini", test_mod);
+    session_identity_mod.addIncludePath(qjs_path);
+    session_identity_mod.linkLibrary(qjs_lib);
+    const session_identity_tests = b.addTest(.{ .root_module = session_identity_mod });
+    const run_session_identity_tests = b.addRunArtifact(session_identity_tests);
+    const test_session_identity_step = b.step(
+        "test-session-identity",
+        "Run session identity + stats schema regression tests only (mini#62, mini#63)",
+    );
+    test_session_identity_step.dependOn(&run_session_identity_tests.step);
+
     // test-unit step: run unit tests and testcases only
     const test_unit_step = b.step("test-unit", "Run unit tests & testcases only (without E2E mock)");
     test_unit_step.dependOn(&run_tests.step);
@@ -622,6 +640,7 @@ pub fn build(b: *std.Build) void {
     test_unit_step.dependOn(&run_metrics_stats_tests.step);
     test_unit_step.dependOn(&run_metrics_sessions_tests.step);
     test_unit_step.dependOn(&run_metrics_retention_tests.step);
+    test_unit_step.dependOn(&run_session_identity_tests.step);
 
     // 3. E2E tests with mock LLM server
     const run_e2e = b.addSystemCommand(&.{

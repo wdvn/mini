@@ -60,6 +60,9 @@ fn guardPolicy(engine: *Engine, tool_name: []const u8) bool {
     return !registry.isPermitted(tool_name);
 }
 
+/// Pre-flight for every policy-guarded mini.* binding:
+/// policy check -> dedupe check -> pre-tool-use hook -> dedupe registration.
+/// Returns a JS exception value when the call must not proceed.
 fn guardAndDispatchPre(
     engine: *Engine,
     ctx: ?*c.JSContext,
@@ -156,25 +159,7 @@ fn jsMiniGlob(ctx: ?*c.JSContext, this_val: c.JSValue, argc: c_int, argv: [*c]c.
     const pattern = jsStringSlice(ctx, argv[0], engine.alloc) orelse return c.JS_ThrowTypeError(ctx, "invalid pattern");
     defer engine.alloc.free(pattern);
 
-    if (guardPolicy(engine, "glob")) {
-        hooks.dispatch(engine.alloc, engine.io, .{
-            .event = "post-tool-use",
-            .tool_name = "glob",
-            .input_json = pattern,
-            .tool_result = "blocked by policy",
-            .is_error = true,
-        });
-        return c.JS_ThrowTypeError(ctx, "Security Policy Error: mini.glob (glob) is blocked");
-    }
-    // Same-response dedup guard for read-only tools.
-    const glob_hash = agent_loop_monitor.fuzzyArgsHash(pattern);
-    if (engine.isSeenCall("glob", glob_hash)) return c.JS_ThrowTypeError(ctx, "Security Policy Error: mini.glob duplicate");
-    hooks.dispatch(engine.alloc, engine.io, .{
-        .event = "pre-tool-use",
-        .tool_name = "glob",
-        .input_json = pattern,
-    });
-    _ = engine.addSeenCall(engine.alloc, "glob", glob_hash) catch return JS_EXCEPTION;
+    if (guardAndDispatchPre(engine, ctx, "glob", pattern, "Security Policy Error: mini.glob (glob) is blocked")) |v| return v;
 
     const base_path = if (argc >= 2 and c.JS_IsUndefined(argv[1]) == 0 and c.JS_IsNull(argv[1]) == 0)
         jsStringSlice(ctx, argv[1], engine.alloc)
@@ -246,24 +231,7 @@ fn jsMiniGrep(ctx: ?*c.JSContext, this_val: c.JSValue, argc: c_int, argv: [*c]c.
     const pattern = jsStringSlice(ctx, argv[0], engine.alloc) orelse return c.JS_ThrowTypeError(ctx, "invalid pattern");
     defer engine.alloc.free(pattern);
 
-    if (guardPolicy(engine, "grep")) {
-        hooks.dispatch(engine.alloc, engine.io, .{
-            .event = "post-tool-use",
-            .tool_name = "grep",
-            .input_json = pattern,
-            .tool_result = "blocked by policy",
-            .is_error = true,
-        });
-        return c.JS_ThrowTypeError(ctx, "Security Policy Error: mini.grep (grep) is blocked");
-    }
-    const grep_hash = agent_loop_monitor.fuzzyArgsHash(pattern);
-    if (engine.isSeenCall("grep", grep_hash)) return c.JS_ThrowTypeError(ctx, "Security Policy Error: mini.grep duplicate");
-    hooks.dispatch(engine.alloc, engine.io, .{
-        .event = "pre-tool-use",
-        .tool_name = "grep",
-        .input_json = pattern,
-    });
-    _ = engine.addSeenCall(engine.alloc, "grep", grep_hash) catch return JS_EXCEPTION;
+    if (guardAndDispatchPre(engine, ctx, "grep", pattern, "Security Policy Error: mini.grep (grep) is blocked")) |v| return v;
 
     const path = if (argc >= 2 and c.JS_IsUndefined(argv[1]) == 0 and c.JS_IsNull(argv[1]) == 0)
         jsStringSlice(ctx, argv[1], engine.alloc)
@@ -295,24 +263,7 @@ fn jsMiniRead(ctx: ?*c.JSContext, this_val: c.JSValue, argc: c_int, argv: [*c]c.
     defer engine.alloc.free(path);
 
     // M2: policy check — mini.read maps to 'file_read' tool
-    if (guardPolicy(engine, "file_read")) {
-        hooks.dispatch(engine.alloc, engine.io, .{
-            .event = "post-tool-use",
-            .tool_name = "file_read",
-            .input_json = path,
-            .tool_result = "blocked by policy",
-            .is_error = true,
-        });
-        return c.JS_ThrowTypeError(ctx, "Security Policy Error: mini.read (file_read) is blocked");
-    }
-    const read_hash = agent_loop_monitor.fuzzyArgsHash(path);
-    if (engine.isSeenCall("file_read", read_hash)) return c.JS_ThrowTypeError(ctx, "Security Policy Error: mini.read duplicate");
-    hooks.dispatch(engine.alloc, engine.io, .{
-        .event = "pre-tool-use",
-        .tool_name = "file_read",
-        .input_json = path,
-    });
-    _ = engine.addSeenCall(engine.alloc, "file_read", read_hash) catch return JS_EXCEPTION;
+    if (guardAndDispatchPre(engine, ctx, "file_read", path, "Security Policy Error: mini.read (file_read) is blocked")) |v| return v;
 
     var offset: usize = 1;
     var limit: usize = 2000;
@@ -517,24 +468,7 @@ fn jsMiniSh(ctx: ?*c.JSContext, this_val: c.JSValue, argc: c_int, argv: [*c]c.JS
     const input_json = buildShCommandJson(engine.alloc, command) catch return JS_EXCEPTION;
     defer engine.alloc.free(input_json);
 
-    if (guardPolicy(engine, "bash")) {
-        hooks.dispatch(engine.alloc, engine.io, .{
-            .event = "post-tool-use",
-            .tool_name = "bash",
-            .input_json = command,
-            .tool_result = "blocked by policy",
-            .is_error = true,
-        });
-        return c.JS_ThrowTypeError(ctx, "Security Policy Error: mini.sh (bash) is blocked");
-    }
-    const bash_hash = agent_loop_monitor.fuzzyArgsHash(command);
-    if (engine.isSeenCall("bash", bash_hash)) return c.JS_ThrowTypeError(ctx, "Security Policy Error: mini.sh (bash) duplicate");
-    hooks.dispatch(engine.alloc, engine.io, .{
-        .event = "pre-tool-use",
-        .tool_name = "bash",
-        .input_json = command,
-    });
-    _ = engine.addSeenCall(engine.alloc, "bash", bash_hash) catch return JS_EXCEPTION;
+    if (guardAndDispatchPre(engine, ctx, "bash", command, "Security Policy Error: mini.sh (bash) is blocked")) |v| return v;
 
     snapshotWritablePaths(engine.alloc, command);
 

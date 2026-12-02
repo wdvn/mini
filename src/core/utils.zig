@@ -107,6 +107,16 @@ pub const BufWriter = struct {
     pub fn toOwnedSlice(self: *BufWriter) ![]u8 {
         return self.list.toOwnedSlice(self.alloc);
     }
+
+    /// Append `value` JSON-escaped, wrapped in double quotes.
+    /// Replaces `const e = try json.escape(a, v); defer a.free(e); print("{s}", .{e})`.
+    pub fn printJsonString(self: *BufWriter, value: []const u8) !void {
+        const escaped = try @import("json.zig").escape(self.alloc, value);
+        defer self.alloc.free(escaped);
+        try self.writeByte('"');
+        try self.writeAll(escaped);
+        try self.writeByte('"');
+    }
 };
 
 /// Drain pipe completely into buffer. Keep up to the first buf.len bytes.

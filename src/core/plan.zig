@@ -11,31 +11,25 @@
 //!
 //! This file maintains 100% backward compatibility for all existing imports.
 
-const root = @import("plan/root.zig");
+pub const types = @import("plan/types.zig");
+pub const parser = @import("plan/parser.zig");
+pub const executor = @import("plan/executor.zig");
+pub const dispatch = @import("plan/dispatch.zig");
+pub const monitor = @import("plan/monitor.zig");
+pub const store = @import("plan/store.zig");
+pub const integration = @import("plan/integration.zig");
 
-pub const types = root.types;
-pub const parser = root.parser;
-pub const executor = root.executor;
-pub const dispatch = root.dispatch;
-pub const monitor = root.monitor;
-pub const store = root.store;
-pub const integration = root.integration;
-
-// Types & methods
-pub const StepStatus = root.StepStatus;
-pub const parseStepStatus = root.parseStepStatus;
-pub const PlanPhase = root.PlanPhase;
-pub const parsePlanPhase = root.parsePlanPhase;
-pub const VerificationStatus = root.VerificationStatus;
-pub const parseVerificationStatus = root.parseVerificationStatus;
-pub const VerificationKind = root.VerificationKind;
-pub const StepVerification = root.StepVerification;
-pub const PlanStep = root.PlanStep;
-pub const Plan = root.Plan;
-pub const PlanDrift = root.PlanDrift;
-pub const validateDAG = root.validateDAG;
-pub const checkCycles = root.checkCycles;
-
-test {
-    _ = root;
-}
+// Re-export core types for ergonomic API (compatible with plan_mod)
+pub const StepStatus = types.StepStatus;
+pub const parseStepStatus = types.parseStepStatus;
+pub const PlanPhase = types.PlanPhase;
+pub const parsePlanPhase = types.parsePlanPhase;
+pub const VerificationStatus = types.VerificationStatus;
+pub const parseVerificationStatus = types.parseVerificationStatus;
+pub const VerificationKind = types.VerificationKind;
+pub const StepVerification = types.StepVerification;
+pub const PlanStep = types.PlanStep;
+pub const Plan = types.Plan;
+pub const PlanDrift = types.PlanDrift;
+pub const validateDAG = types.validateDAG;
+pub const checkCycles = types.checkCycles;

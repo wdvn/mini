@@ -47,9 +47,15 @@ When `OPENAI_PROTOCOL=auto` (default):
 2. **Dynamic Fallback**: If an initial request to `/chat/completions` fails with an HTTP 400 error indicating schema or protocol incompatibility, the client automatically falls back to `/responses` (and vice-versa).
 3. **Session Protocol Cache**: Once a successful exchange occurs, the negotiated protocol is stored in process memory, eliminating probing latency for all subsequent turns in that session.
 
-### 2.2. Provider Profiles (`src/backends/providers/`)
+### 2.2. Provider Profiles (`src/backends/providers/mod.zig`)
 
-Different inference providers implement slight variations of the OpenAI specification. `mini-agent` normalizes these behaviors using **Provider Profiles** (`OPENAI_COMPAT_PROVIDER`):
+Different inference providers implement slight variations of the OpenAI specification. `mini-agent` normalizes these behaviors using **Provider Profiles** (`OPENAI_COMPAT_PROVIDER`).
+
+All built-in profiles live in one table (`providers/mod.zig`): each provider is a
+`Def` row holding its key, its `ProviderProfile`, and the URL substrings used for
+auto-detection. `Entry(def)` derives the `key` / `profile` / `matchesUrl` surface,
+and `providers.all` fixes the detection priority. Adding a provider is one table
+row; there is no per-provider file to copy.
 
 | Profile | Target Provider | Characteristics & Normalization |
 |---|---|---|

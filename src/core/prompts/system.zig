@@ -87,7 +87,7 @@ pub const default_system_prompt =
     \\   - When multi-step scripting, data processing, or running JavaScript is needed, call the `codeact` tool (`{"code": "..."}`). Inside `codeact`, synchronous `mini.*` runtime APIs are available: `mini.workspaceRoot`, `mini.sessionId`, `mini.home`, `mini.read`, `mini.write`, `mini.patch`, `mini.glob`, `mini.grep`, `mini.sh`, `mini.shBackground`, `mini.jobStatus`, `mini.jobLogs`, `mini.jobKill`, `mini.http`, `mini.artifact`, `mini.env`, `mini.setThinking`, `mini.sessions`, `mini.sessionDetail`.
     \\
     \\6. Provider Profiles & JavaScript Provider Adapters:
-    \\   - Built-in static profiles (`src/backends/providers/`): `openai`, `deepseek`, `qwen`, `minimax`, `glm`, `kimi`, `xai`, `vllm`, `agnes`, `generic`. Auto-detected from `OPENAI_COMPAT_URL` or explicitly specified via `OPENAI_COMPAT_PROVIDER`.
+    \\   - Built-in static profiles (`src/backends/providers/mod.zig`): `openai`, `deepseek`, `qwen`, `minimax`, `glm`, `kimi`, `xai`, `vllm`, `agnes`, `generic`. Auto-detected from `OPENAI_COMPAT_URL` or explicitly specified via `OPENAI_COMPAT_PROVIDER`.
     \\   - Dual-protocol auto-negotiation: Automatically probes and selects between Chat Completions API (`POST /v1/chat/completions`) and Responses API (`POST /v1/responses`) for reasoning models; caches successful protocol per session.
     \\   - JavaScript Provider Adapters: For custom proxies or endpoints with non-standard streaming schemas, set `OPENAI_COMPAT_PROVIDER_JS=/path/to/adapter.js` (or inspect `providers/<name>.js`).
     \\   - Adapter structure (ES5-compatible module exporting default object):

@@ -13,82 +13,75 @@
 //!
 //! This file maintains 100% backward compatibility for all existing imports.
 
-const root = @import("agent/root.zig");
+pub const loop = @import("agent/loop.zig");
+pub const backend = @import("agent/backend.zig");
+pub const folder = @import("agent/folder.zig");
+pub const loop_monitor = @import("agent/loop_monitor.zig");
+pub const parsing = @import("agent/parsing.zig");
+pub const step = @import("agent/step.zig");
+pub const turn = @import("agent/turn.zig");
+pub const execution = @import("agent/execution.zig");
+pub const subagent = @import("agent/subagent.zig");
 
-// Submodules
-pub const loop = root.loop;
-pub const backend = root.backend;
-pub const folder = root.folder;
-pub const loop_monitor = root.loop_monitor;
-pub const parsing = root.parsing;
-pub const step = root.step;
-pub const turn = root.turn;
-pub const execution = root.execution;
-pub const subagent = root.subagent;
+// Re-export core types and functions
+pub const AgentLoop = loop.AgentLoop;
+pub const Backend = backend.Backend;
+pub const AgentFolder = folder.AgentFolder;
+pub const resolveOrInitAgentFolder = folder.resolveOrInitAgentFolder;
+pub const g_agent_mutex = &loop.g_agent_mutex;
+pub const skillNameFromSkillPath = loop.skillNameFromSkillPath;
+pub const activateTurnHooks = loop.activateTurnHooks;
+pub const deactivateTurnHooks = loop.deactivateTurnHooks;
 
-// Core types & lifecycle
-pub const AgentLoop = root.AgentLoop;
-pub const Backend = root.Backend;
-pub const AgentFolder = root.AgentFolder;
-pub const resolveOrInitAgentFolder = root.resolveOrInitAgentFolder;
-pub const g_agent_mutex = root.g_agent_mutex;
-pub const skillNameFromSkillPath = root.skillNameFromSkillPath;
-pub const activateTurnHooks = root.activateTurnHooks;
-pub const deactivateTurnHooks = root.deactivateTurnHooks;
-
-// Re-exported modules
-pub const journal_mod = root.journal_mod;
-pub const act_logger_mod = root.act_logger_mod;
-pub const signals = root.signals;
-pub const act_queue = root.act_queue;
-pub const watchdog_mod = root.watchdog_mod;
+// Re-exported modules from loop
+pub const journal_mod = loop.journal_mod;
+pub const act_logger_mod = loop.act_logger_mod;
+pub const signals = loop.signals;
+pub const act_queue = loop.act_queue;
+pub const watchdog_mod = loop.watchdog_mod;
 
 // Parsing helpers
-pub const extractJsCodeBlock = root.extractJsCodeBlock;
-pub const convertXmlToolTagsToJs = root.convertXmlToolTagsToJs;
-pub const findJsCodeInResponse = root.findJsCodeInResponse;
-pub const parseTimeoutDecision = root.parseTimeoutDecision;
+pub const extractJsCodeBlock = parsing.extractJsCodeBlock;
+pub const convertXmlToolTagsToJs = parsing.convertXmlToolTagsToJs;
+pub const findJsCodeInResponse = parsing.findJsCodeInResponse;
+pub const parseTimeoutDecision = parsing.parseTimeoutDecision;
 
 // Loop monitor helpers
-pub const isReadOnlyTool = root.isReadOnlyTool;
-pub const isMutatingTool = root.isMutatingTool;
-pub const isExploratoryToolCall = root.isExploratoryToolCall;
-pub const MacroCycle = root.MacroCycle;
-pub const detectMacroCycle = root.detectMacroCycle;
-pub const checkActionLoop = root.checkActionLoop;
-pub const clearTurnToolRecords = root.clearTurnToolRecords;
-pub const deinitTurnToolRecords = root.deinitTurnToolRecords;
-pub const clearToolCache = root.clearToolCache;
-pub const fuzzyArgsHash = root.fuzzyArgsHash;
-pub const lookupToolCache = root.lookupToolCache;
-pub const storeToolCache = root.storeToolCache;
-pub const hasRecentVerifiedMutation = root.hasRecentVerifiedMutation;
+pub const isReadOnlyTool = loop_monitor.isReadOnlyTool;
+pub const isMutatingTool = loop_monitor.isMutatingTool;
+pub const isExploratoryToolCall = loop_monitor.isExploratoryToolCall;
+pub const MacroCycle = loop_monitor.MacroCycle;
+pub const detectMacroCycle = loop_monitor.detectMacroCycle;
+pub const checkActionLoop = loop_monitor.checkActionLoop;
+pub const clearTurnToolRecords = loop_monitor.clearTurnToolRecords;
+pub const deinitTurnToolRecords = loop_monitor.deinitTurnToolRecords;
+pub const clearToolCache = loop_monitor.clearToolCache;
+pub const fuzzyArgsHash = loop_monitor.fuzzyArgsHash;
+pub const lookupToolCache = loop_monitor.lookupToolCache;
+pub const storeToolCache = loop_monitor.storeToolCache;
+pub const hasRecentVerifiedMutation = loop_monitor.hasRecentVerifiedMutation;
 
 // Step & Turn helpers
-pub const StepResult = root.StepResult;
-pub const GuidanceProgressContext = root.GuidanceProgressContext;
-pub const executeStep = root.executeStep;
+pub const StepResult = step.StepResult;
+pub const GuidanceProgressContext = step.GuidanceProgressContext;
+pub const executeStep = step.executeStep;
 
-pub const nextActAttempt = root.nextActAttempt;
-pub const MAX_RATE_LIMIT_RETRIES = root.MAX_RATE_LIMIT_RETRIES;
-pub const RATE_LIMIT_BASE_DELAY_S = root.RATE_LIMIT_BASE_DELAY_S;
-pub const RATE_LIMIT_MAX_BACKOFF_S = root.RATE_LIMIT_MAX_BACKOFF_S;
-pub const TurnWorkerContext = root.TurnWorkerContext;
-pub const turnWorkerThreadEntry = root.turnWorkerThreadEntry;
-pub const ActErrorResolution = root.ActErrorResolution;
-pub const executeTurnWorker = root.executeTurnWorker;
+pub const nextActAttempt = turn.nextActAttempt;
+pub const MAX_RATE_LIMIT_RETRIES = turn.MAX_RATE_LIMIT_RETRIES;
+pub const RATE_LIMIT_BASE_DELAY_S = turn.RATE_LIMIT_BASE_DELAY_S;
+pub const RATE_LIMIT_MAX_BACKOFF_S = turn.RATE_LIMIT_MAX_BACKOFF_S;
+pub const TurnWorkerContext = turn.TurnWorkerContext;
+pub const turnWorkerThreadEntry = turn.turnWorkerThreadEntry;
+pub const ActErrorResolution = turn.ActErrorResolution;
+pub const executeTurnWorker = turn.executeTurnWorker;
 
 // Execution helpers
-pub const ToolExecSummary = root.ToolExecSummary;
-pub const closeOrphanedToolUses = root.closeOrphanedToolUses;
-pub const executeTools = root.executeTools;
+pub const ToolExecSummary = execution.ToolExecSummary;
+pub const closeOrphanedToolUses = execution.closeOrphanedToolUses;
+pub const executeTools = execution.executeTools;
 
 // Subagent helpers
-pub const subagentRunner = root.subagentRunner;
-pub const batchSubagentRunner = root.batchSubagentRunner;
-pub const maybeDispatchPlanStep = root.maybeDispatchPlanStep;
-pub const maybeBatchPlanStep = root.maybeBatchPlanStep;
-
-test {
-    _ = root;
-}
+pub const subagentRunner = subagent.subagentRunner;
+pub const batchSubagentRunner = subagent.batchSubagentRunner;
+pub const maybeDispatchPlanStep = subagent.maybeDispatchPlanStep;
+pub const maybeBatchPlanStep = subagent.maybeBatchPlanStep;

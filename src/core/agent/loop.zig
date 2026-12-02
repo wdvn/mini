@@ -1809,7 +1809,7 @@ fn recordSkillLoaded(self: *AgentLoop, tool_name: []const u8, input_json: ?[]con
     /// Runs before the request is built, so the model never pays for the tool
     /// output it already consumed in an earlier turn. The `tool_use` record and
     /// the pairing id stay intact; only the result text becomes a placeholder.
-    /// No-op unless `clearing_enabled` (opt-in) or the trigger is not reached.
+    /// No-op unless `clearing_enabled` (default ON) or the trigger is not reached.
     pub fn runProactiveClearing(self: *AgentLoop, act_id: usize) void {
         if (!self.config.clearing_enabled) return;
         if (self.last_measured_input_tokens == 0) return;

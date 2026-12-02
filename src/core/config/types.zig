@@ -131,7 +131,7 @@ pub const Config = struct {
 
     // History
     /// Layer 1 proactive tool-result clearing (off by default; opt-in).
-    clearing_enabled: bool = false,
+    clearing_enabled: bool = true,
     /// Measured input tokens that arm clearing.
     clearing_trigger_tokens: u64 = 100_000,
     /// Most-recent tool results that always survive a clearing pass.
@@ -143,7 +143,7 @@ pub const Config = struct {
 
     // Layer 2 — micro-compact (layered context proposal §6)
     /// Layer 2 micro-compaction. Off by default (opt-in).
-    micro_compact_enabled: bool = false,
+    micro_compact_enabled: bool = true,
     /// A single tool result above this many tokens is a shrink candidate.
     micro_compact_tool_result_threshold: u64 = 8_000,
     /// The result must have aged this many user turns without re-request.
@@ -151,7 +151,7 @@ pub const Config = struct {
 
     // Layer 3 — compaction (layered context proposal §7)
     /// Layer 3 compaction. Off by default until the §11 experiment is run.
-    compaction_enabled: bool = false,
+    compaction_enabled: bool = true,
     /// Absolute input-token trigger. 0 disables the absolute arm.
     compaction_trigger_tokens: u64 = 150_000,
     /// Fraction of the effective window; the smaller of this and the absolute wins.

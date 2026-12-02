@@ -97,11 +97,11 @@ fn jsMcpFetch(ctx: ?*c.JSContext, this_val: c.JSValue, argc: c_int, argv: [*c]c.
 /// mcpNative.log(msg) — diagnostics to stderr.
 fn jsMcpLog(ctx: ?*c.JSContext, this_val: c.JSValue, argc: c_int, argv: [*c]c.JSValue) callconv(.c) c.JSValue {
     _ = this_val;
-    if (argc < 1) return c.JSValue{ .u = .{ .int32 = 0 }, .tag = c.JS_TAG_UNDEFINED };
-    const msg = c.JS_ToCString(ctx, argv[0]) orelse return c.JSValue{ .u = .{ .int32 = 0 }, .tag = c.JS_TAG_UNDEFINED };
+    if (argc < 1) return c.JSValue{ .u = .{ .short_big_int = 0 }, .tag = c.JS_TAG_UNDEFINED };
+    const msg = c.JS_ToCString(ctx, argv[0]) orelse return c.JSValue{ .u = .{ .short_big_int = 0 }, .tag = c.JS_TAG_UNDEFINED };
     defer c.JS_FreeCString(ctx, msg);
     main.stderrPrint("[mcp-js] {s}\n", .{std.mem.span(msg)});
-    return c.JSValue{ .u = .{ .int32 = 0 }, .tag = c.JS_TAG_UNDEFINED };
+    return c.JSValue{ .u = .{ .short_big_int = 0 }, .tag = c.JS_TAG_UNDEFINED };
 }
 
 fn writeJsonString(w: anytype, s: []const u8) !void {
@@ -144,8 +144,8 @@ fn getAlloc(ctx: ?*c.JSContext) ?Allocator {
     return payload.alloc;
 }
 
-fn interruptHandler(_rt: ?*c.JSRuntime, opaque_: ?*anyopaque) callconv(.c) c_int {
-    _ = _rt;
+fn interruptHandler(_ctx: ?*c.JSContext, opaque_: ?*anyopaque) callconv(.c) c_int {
+    _ = _ctx;
     _ = opaque_;
     // Never interrupt the MCP transport mid-request; timeouts handle hangs.
     return 0;
@@ -183,14 +183,14 @@ pub fn ensureRuntime(alloc: Allocator) !*c.JSContext {
         const size: usize = qjsc_mcp_http_size;
         const bc: [*]const u8 = @ptrCast(&qjsc_mcp_http);
         const obj = c.JS_ReadObject(ctx, bc, size, c.JS_READ_OBJ_BYTECODE);
-        if (c.JS_IsException(obj) != 0) {
+        if (c.JS_IsException(obj)) {
             logJsException(ctx, "mcp_http bytecode read");
             c.JS_FreeContext(ctx);
             c.JS_FreeRuntime(rt);
             return error.McpBytecodeReadFailed;
         }
         const val = c.JS_EvalFunction(ctx, obj);
-        if (c.JS_IsException(val) != 0) {
+        if (c.JS_IsException(val)) {
             logJsException(ctx, "mcp_http bytecode eval");
             c.JS_FreeContext(ctx);
             c.JS_FreeRuntime(rt);
@@ -229,7 +229,7 @@ pub fn evalToString(alloc: Allocator, code: []const u8) ![]u8 {
     defer alloc.free(code_z);
 
     const val = c.JS_Eval(ctx, code_z.ptr, code_z.len - 1, "<mcp-http>", c.JS_EVAL_TYPE_GLOBAL);
-    if (c.JS_IsException(val) != 0) {
+    if (c.JS_IsException(val)) {
         logJsException(ctx, "eval");
         return error.McpJsEvalFailed;
     }

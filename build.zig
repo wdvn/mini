@@ -89,13 +89,10 @@ pub fn build(b: *std.Build) void {
                     "quickjs.c",
                     "libregexp.c",
                     "libunicode.c",
-                    "cutils.c",
-                    "libbf.c",
+                    "dtoa.c",
                 },
                 .flags = &.{
                     "-D_GNU_SOURCE",
-                    "-DCONFIG_VERSION=\"0.8.0\"",
-                    "-DCONFIG_BIGNUM",
                 },
             });
             m.addIncludePath(qjs_path);
@@ -132,13 +129,10 @@ pub fn build(b: *std.Build) void {
             "quickjs.c",
             "libregexp.c",
             "libunicode.c",
-            "cutils.c",
-            "libbf.c",
+            "dtoa.c",
         },
         .flags = &.{
             "-D_GNU_SOURCE",
-            "-DCONFIG_VERSION=\"0.8.0\"",
-            "-DCONFIG_BIGNUM",
         },
     });
     qjs_mod.addIncludePath(qjs_path);

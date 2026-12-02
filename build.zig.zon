@@ -5,8 +5,8 @@
     .minimum_zig_version = "0.16.0",
     .dependencies = .{
         .quickjs = .{
-            .url = "https://github.com/quickjs-ng/quickjs/archive/refs/tags/v0.8.0.tar.gz",
-            .hash = "N-V-__8AAOc8PgAx372JiWPXDPfXXmRee68lSiEGIJVCQx4G",
+            .url = "https://github.com/quickjs-ng/quickjs/archive/refs/tags/v0.18.0.tar.gz",
+            .hash = "N-V-__8AAEonRQDLGmzE5rsLWtgt8tvcL5ZUZSQFr0vq4ree",
         },
         // SQLite amalgamation for the metrics store (RFC 002). Vendored rather
         // than linkSystemLibrary: the reference machine has the sqlite3 CLI but

@@ -190,11 +190,15 @@ fn computeRawToolDefs(
 }
 
 /// Collects the session-level identity for `session_started` (RFC 002 G3).
-fn sessionInfo(self: *AgentLoop) journal_mod.SessionInfo {
-    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const cur_cwd = if (std.c.getcwd(&cwd_buf, cwd_buf.len)) |ptr| std.mem.sliceTo(ptr, 0) else ".";
+///
+/// `cwd_buf` is a parameter, not a local, so the returned slice stays valid
+/// after this function returns: `SessionInfo.cwd` is a `[]const u8` (a pointer),
+/// and journalling happens in the caller's frame. A local buffer here produced
+/// a slice into a dead stack frame, which `std.json` then emitted as an array of
+/// numbers because the reused bytes were not valid UTF-8 (mini#62).
+fn sessionInfo(self: *AgentLoop, cwd_buf: *[std.fs.max_path_bytes]u8) journal_mod.SessionInfo {
     return .{
-        .cwd = cur_cwd,
+        .cwd = journal_mod.ActJournal.processCwd(cwd_buf),
         .backend = self.backend.name(),
         .model = self.backend.model(),
         .protocol = @tagName(self.backend.client.resolveActiveProtocol()),
@@ -229,7 +233,10 @@ fn ensureJournalAndSnapshotTracker(self: *AgentLoop) void {
                 s.journal = j;
                 j.setMirror(s.handle());
             }
-            j.recordSessionStarted(self.io, sessionInfo(self));
+            // The buffer lives in this frame, which outlives the call that
+            // serialises `SessionInfo` — see sessionInfo() for why that matters.
+            var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+            j.recordSessionStarted(self.io, sessionInfo(self, &cwd_buf));
         }
     }
 

@@ -308,9 +308,9 @@ pub const definitions = [_]proto.ToolDefinition{
     },
     .{
         .name = "session_diagnostics",
-        .description = "Diagnose previous run issues, inspect session logs (~/.mini/sessions/journal_<pid>.jsonl), query process status, and manage background tasks. Use operation=\"list\" to list past and active sessions with error counts, or operation=\"detail\" with pid=<pid> to get root cause, HTTP errors, and journal events without searching codebase.",
+        .description = "Diagnose previous run issues, inspect session logs (~/.mini/sessions/journal_<pid>.jsonl), query process status, and read aggregate telemetry. Use operation=\"list\" to list past and active sessions with error counts, operation=\"detail\" with pid=<pid> to get root cause, HTTP errors, and journal events, or operation=\"stats\" for fleet-wide totals, latency percentiles, slowest tools and provider errors from the metrics store.",
         .input_schema_json =
-        \\{"type":"object","properties":{"operation":{"type":"string","enum":["list","detail","kill"],"description":"list (session list), detail (session detail by PID), kill (stop process)"},"pid":{"type":"integer","description":"PID of mini-agent or subagent process"},"signal":{"type":"string","description":"Signal for kill (default: SIGTERM or SIGKILL)"}},"required":["operation"]}
+        \\{"type":"object","properties":{"operation":{"type":"string","enum":["list","detail","kill","stats"],"description":"list (session list), detail (session detail by PID), kill (stop process), stats (aggregate telemetry from the metrics store)"},"pid":{"type":"integer","description":"PID of mini-agent or subagent process (detail, kill)"},"signal":{"type":"string","description":"Signal for kill (default: SIGTERM or SIGKILL)"},"since":{"type":"string","description":"stats only: time window such as 7d, 24h, 90m (default: all retained history)"},"model":{"type":"string","description":"stats only: filter by model name"},"tool":{"type":"string","description":"stats only: filter by tool name"},"project_hash":{"type":"integer","description":"stats only: filter by project (fnv1a_64 of the workspace root)"}},"required":["operation"]}
         ,
     },
     .{

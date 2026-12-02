@@ -308,8 +308,18 @@ pub const ActJournal = struct {
         // Same call shape as task/manager.zig so both stores hash an identical
         // string and their project_hash values are actually comparable.
         var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const cur_cwd = if (std.c.getcwd(&cwd_buf, cwd_buf.len)) |ptr| std.mem.sliceTo(ptr, 0) else ".";
-        return std.hash.Fnv1a_64.hash(cur_cwd);
+        return std.hash.Fnv1a_64.hash(processCwd(&cwd_buf));
+    }
+
+    /// Fills `buf` with the process working directory and returns a slice into
+    /// it, or "." when getcwd fails.
+    ///
+    /// The buffer must outlive every use of the returned slice — `getcwd`
+    /// writes into the caller's memory, so a slice into a local buffer of a
+    /// helper function dangles the moment that helper returns (mini#62).
+    pub fn processCwd(buf: *[std.fs.max_path_bytes]u8) []const u8 {
+        const raw = std.c.getcwd(buf, buf.len) orelse return ".";
+        return std.mem.sliceTo(raw, 0);
     }
 
     /// Number of most recent sessions to retain (default 100, overridden by
@@ -407,7 +417,20 @@ pub const ActJournal = struct {
     /// Records the one-per-process session identity row (RFC 002 G3).
     /// Emitted right after `ActJournal.init` succeeds, so the metrics store can
     /// create its `session` row before any act or turn references it.
-    pub fn recordSessionStarted(self: *ActJournal, io: std.Io, info: SessionInfo) void {
+    pub fn recordSessionStarted(self: *ActJournal, io: std.Io, info_in: SessionInfo) void {
+        // `std.json` cannot emit an invalid UTF-8 string, so it silently falls
+        // back to a numeric array. A field holding uninitialised or corrupted
+        // bytes therefore does not misreport the value — it changes the JSON
+        // *type* of the column, which readers cannot decode at all
+        // ("Could not decode to UTF-8 column 'cwd'"). Drop such a value to "."
+        // instead of letting one bad byte poison the row (mini#62).
+        var info = info_in;
+        info.cwd = sanitizeUtf8(info.cwd);
+        info.backend = sanitizeUtf8(info.backend);
+        info.model = sanitizeUtf8(info.model);
+        info.protocol = sanitizeUtf8(info.protocol);
+        info.mode = sanitizeUtf8(info.mode);
+
         self.appendEvent(io, .{
             .act_id = 0,
             .event_type = .session_started,
@@ -415,6 +438,16 @@ pub const ActJournal = struct {
             .description = "Session started",
             .session_info = info,
         }) catch {};
+    }
+
+    /// Returns `v` when it is a well-formed UTF-8 string, "." otherwise.
+    ///
+    /// Placeholder rather than the raw bytes on purpose: a path or a model name
+    /// that is not valid UTF-8 is by definition not the value the caller meant
+    /// to send, so reporting it as "." is honest and keeps the column readable.
+    fn sanitizeUtf8(v: []const u8) []const u8 {
+        if (v.len == 0) return ".";
+        return if (std.unicode.utf8ValidateSlice(v)) v else ".";
     }
 
     pub fn recordTurnStarted(self: *ActJournal, io: std.Io, turn_index: usize, user_prompt: []const u8) void {

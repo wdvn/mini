@@ -14,6 +14,8 @@ const utils = @import("../core/utils.zig");
 const signals = @import("../core/signals.zig");
 const proto = @import("../core/protocol.zig");
 const media_lib = @import("../lib/media.zig");
+const stats_mod = @import("../core/metrics/stats.zig");
+const diag_mod = @import("../tools/session_diagnostics.zig");
 pub const chat_stream = @import("chat_stream.zig");
 const term = @import("terminal.zig");
 
@@ -297,6 +299,7 @@ fn printHelp(io: std.Io) void {
         \\  /config protocol <auto|chat|responses>  Set OpenAI protocol mode
         \\  /config thinking <on|off>               Toggle dynamic thinking governor
         \\  /config reasoning <auto|low|med|high|none> Set reasoning effort
+        \\  /stats [--project|--model|--tool|--since] Aggregate telemetry from metrics.db
         \\  /plan on/off/status/approve/reject/list  Structured planning control
         \\  /artifact [list]    View session artifacts list
         \\  /artifact show <fn> Read an artifact content
@@ -379,6 +382,59 @@ fn handleConfigSlash(agent: *agent_mod.AgentLoop, io: std.Io, sub_raw: []const u
     }
 }
 
+/// `/stats [--project <hash>] [--model <name>] [--tool <name>] [--since 7d]`
+///
+/// Parsed by hand rather than with a generic flag parser: there are four flags,
+/// each takes exactly one value, and a positional grammar this small is clearer
+/// as a loop than as a config struct. An unknown flag is reported instead of
+/// ignored — a silently dropped `--since` would print all history under a
+/// header that claims a window.
+fn handleStatsSlash(alloc: Allocator, io: std.Io, args_raw: []const u8) void {
+    var filter = stats_mod.Filter{};
+    var bad_flag: ?[]const u8 = null;
+
+    var it = std.mem.tokenizeScalar(u8, args_raw, ' ');
+    while (it.next()) |flag| {
+        const value = it.next() orelse {
+            bad_flag = flag;
+            break;
+        };
+        if (std.mem.eql(u8, flag, "--model")) {
+            filter.model = value;
+        } else if (std.mem.eql(u8, flag, "--tool")) {
+            filter.tool = value;
+        } else if (std.mem.eql(u8, flag, "--project")) {
+            filter.project_hash = std.fmt.parseInt(u64, value, 10) catch {
+                bad_flag = flag;
+                break;
+            };
+        } else if (std.mem.eql(u8, flag, "--since")) {
+            filter.since_ms = stats_mod.parseSince(value) orelse {
+                bad_flag = flag;
+                break;
+            };
+        } else {
+            bad_flag = flag;
+            break;
+        }
+    }
+    if (bad_flag) |flag| {
+        main.stdoutPrint(
+            "\x1b[31m[stats]\x1b[0m Unusable value for {s}.\n" ++
+                "Usage: /stats [--project <hash>] [--model <name>] [--tool <name>] [--since 30s|90m|24h|7d|2w]\n",
+            .{flag},
+        );
+        return;
+    }
+
+    const rendered = diag_mod.statsReport(alloc, io, filter) catch |err| {
+        main.stdoutPrint("\x1b[31m[stats]\x1b[0m {s}\n", .{@errorName(err)});
+        return;
+    };
+    defer alloc.free(rendered);
+    main.stdoutPrint("{s}\n", .{rendered});
+}
+
 fn handlePlanSlash(agent: *agent_mod.AgentLoop, sub_raw: []const u8) void {
     // PSEUDOCODE:
     // 1. Trim sub-command.
@@ -451,6 +507,10 @@ pub fn handleSlashCommand(alloc: Allocator, io: std.Io, agent: *agent_mod.AgentL
     }
     if (std.mem.startsWith(u8, input, "/plan")) {
         handlePlanSlash(agent, input["/plan".len..]);
+        return true;
+    }
+    if (std.mem.eql(u8, input, "/stats") or std.mem.startsWith(u8, input, "/stats ")) {
+        handleStatsSlash(alloc, io, input["/stats".len..]);
         return true;
     }
     if (tryExecuteCustomSlashCommand(alloc, io, agent, input) catch false) return true;
@@ -768,6 +828,8 @@ fn printAdvancedConfigHelp(io: std.Io) void {
         \\  MINI_SESSION_FILE     Direct path to session JSON file
         \\  MINI_NO_HISTORY       Disable in-memory history saving ("1" to disable)
         \\  MINI_BUDGET_MAX_TOKENS Maximum token budget per session (default: 10000000)
+        \\  MINI_JOURNAL_KEEP     Journal files retained per install (default: 30)
+        \\  MINI_LEDGER_BACKEND   Which store answers list/detail/stats: sqlite|jsonl (default: sqlite)
         \\
         \\Note: Shell environment variables always override .env and config.json values.
         \\

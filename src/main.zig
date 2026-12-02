@@ -29,6 +29,7 @@ pub const backends = struct {
 };
 pub const capabilities_mod = backends.capabilities_mod;
 pub const journal_mod = @import("core/journal.zig");
+pub const metrics_mod = @import("core/metrics.zig");
 pub const tools_mod = @import("tooling/registry.zig");
 pub const session_diagnostics = @import("tools/session_diagnostics.zig");
 pub const act_logger_mod = @import("core/act_logger.zig");
@@ -739,6 +740,7 @@ test {
     _ = @import("backends/protocols/mod.zig");
     _ = @import("backends/capabilities.zig");
     _ = @import("core/journal.zig");
+    _ = @import("core/metrics.zig");
     _ = @import("core/protocol.zig");
     _ = @import("core/json.zig");
     _ = @import("core/config.zig");

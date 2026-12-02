@@ -917,6 +917,7 @@ fn handleToolUseStop(
 ) !StepResult {
     if (has_tool_use_blocks) {
         const exec_summary = try loop.executeTools(act_id, response);
+        loop.last_act_exec_ms = exec_summary.total_dur_ms;
         loop.logActDebug(act_id, input_msgs_count, tool_defs, response, null, .{
             .exec_type = "tool_call",
             .is_error = exec_summary.any_tool_err,
@@ -956,6 +957,7 @@ fn handleStreamAbortedStop(
     if (has_tool_use) {
         loop.last_act_failed = true;
         const exec_summary = try loop.executeTools(act_id, response);
+        loop.last_act_exec_ms = exec_summary.total_dur_ms;
         loop.logActDebug(act_id, input_msgs_count, tool_defs, response, null, .{
             .exec_type = "tool_call",
             .is_error = exec_summary.any_tool_err,
@@ -1157,6 +1159,7 @@ fn executeNativeToolCalling(
     response: *const proto.Response,
 ) !StepResult {
     const exec_summary = try self.executeTools(act_id, response);
+    self.last_act_exec_ms = exec_summary.total_dur_ms;
     self.logActDebug(act_id, input_msgs_count, tool_defs, response, null, .{
         .exec_type = "tool_call",
         .is_error = exec_summary.any_tool_err,
@@ -1221,6 +1224,7 @@ pub fn executeStep(
     );
     const gen_end_ms = utils.milliTimestamp();
     const gen_duration_ms: u64 = if (gen_end_ms >= gen_start_ms) @intCast(gen_end_ms - gen_start_ms) else 0;
+    self.last_act_gen_ms = gen_duration_ms;
 
     if (self.config.slow_turn_threshold_secs > 0 and gen_duration_ms >= @as(u64, self.config.slow_turn_threshold_secs) * 1000) {
         if (self.journal) |*j| {
@@ -1254,7 +1258,11 @@ pub fn executeStep(
     self.last_act_usage = if (response.usage.prompt_tokens > 0 or response.usage.completion_tokens > 0 or response.usage.reasoning_tokens > 0) .{
         .input_tokens = response.usage.prompt_tokens,
         .output_tokens = response.usage.completion_tokens,
+        .cached_tokens = response.usage.cached_tokens,
         .reasoning_tokens = response.usage.reasoning_tokens,
+        // Verbatim wire total (decision 9); 0 means "provider sent none" and
+        // lets the metrics writer synthesise input+output instead.
+        .total_tokens = response.usage.total_tokens,
     } else null;
     self.last_act_context_tokens = @as(usize, self.token_estimator.estimateMessages(temp_input_msgs.items));
     if (self.journal) |*j| j.recordEvent(self.io, act_id, .llm_generation_ended, "LLM generation ended") catch {};

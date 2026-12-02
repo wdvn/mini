@@ -93,6 +93,10 @@ fn resetTurnMetrics(self: *AgentLoop, user_text: []const u8) void {
     self.consecutive_dup_tool_count = 0;
     self.consecutive_readonly_count = 0;
     self.action_loop_tripped = false;
+    self.last_act_gen_ms = 0;
+    self.last_act_started_ms = 0;
+    self.last_act_exec_ms = 0;
+    self.tool_seq_this_act = 0;
     self.plan.resetTurn();
     self.current_user_request = user_text;
     self.plan.tryRestoreFromStore(user_text);
@@ -185,6 +189,22 @@ fn computeRawToolDefs(
     };
 }
 
+/// Collects the session-level identity for `session_started` (RFC 002 G3).
+fn sessionInfo(self: *AgentLoop) journal_mod.SessionInfo {
+    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cur_cwd = if (std.c.getcwd(&cwd_buf, cwd_buf.len)) |ptr| std.mem.sliceTo(ptr, 0) else ".";
+    return .{
+        .cwd = cur_cwd,
+        .backend = self.backend.name(),
+        .model = self.backend.model(),
+        .protocol = @tagName(self.backend.client.resolveActiveProtocol()),
+        // `repl` only when stdin is a terminal; `-e`/`--exec` and piped stdin
+        // both run a single prompt, and reporting them as `repl` made every
+        // single-shot run look interactive in the session table.
+        .mode = if (utils.isSubagent()) "subagent" else if (std.c.isatty(0) == 1) "repl" else "single_shot",
+    };
+}
+
 fn ensureJournalAndSnapshotTracker(self: *AgentLoop) void {
     if (self.journal == null) {
         var path_buf: [512]u8 = undefined;
@@ -196,6 +216,21 @@ fn ensureJournalAndSnapshotTracker(self: *AgentLoop) void {
             break :blk std.fmt.bufPrint(&path_buf, "{s}/.mini/sessions/journal_{d}.jsonl", .{ home_dir, std.c.getpid() }) catch "/tmp/mini_journal.jsonl";
         };
         self.journal = journal_mod.ActJournal.init(self.alloc, self.io, journal_path) catch null;
+
+        // RFC 002 G3: the session identity columns (backend/model/protocol/mode)
+        // had no source anywhere in the journal, so the metrics `session` table
+        // would have been permanently NULL. Emitted once, right after init.
+        if (self.journal) |*j| {
+            // Install the sink BEFORE emitting session_started: the mirror only
+            // sees events appended after setMirror, so the other order loses the
+            // session row and leaves the `session` table permanently empty.
+            self.metrics_sink = main.metrics_mod.sink.Sink.init(self.alloc, self.io);
+            if (self.metrics_sink) |*s| {
+                s.journal = j;
+                j.setMirror(s.handle());
+            }
+            j.recordSessionStarted(self.io, sessionInfo(self));
+        }
     }
 
     if (self.snapshot_tracker == null) {
@@ -269,6 +304,9 @@ fn flushSnapshotsAndJournal(self: *AgentLoop, act_id: usize) void {
                 .attempt = self.current_act_attempt,
                 .usage = self.last_act_usage,
                 .context_tokens = self.last_act_context_tokens,
+                .gen_ms = self.last_act_gen_ms,
+                .exec_ms = self.last_act_exec_ms,
+                .started_ms = self.last_act_started_ms,
             });
             recorded_delta = true;
         }
@@ -287,6 +325,9 @@ fn flushSnapshotsAndJournal(self: *AgentLoop, act_id: usize) void {
                 .attempt = self.current_act_attempt,
                 .usage = self.last_act_usage,
                 .context_tokens = self.last_act_context_tokens,
+                .gen_ms = self.last_act_gen_ms,
+                .exec_ms = self.last_act_exec_ms,
+                .started_ms = self.last_act_started_ms,
             }) catch {};
         }
     }
@@ -776,6 +817,7 @@ fn executeSingleActAttempt(
     rate_limit_retries: *usize,
 ) !proto.ActTransition {
     self.current_act_attempt = nextActAttempt(self.current_act_attempt);
+    self.last_act_started_ms = utils.milliTimestamp();
     if (self.journal) |*j| j.recordEvent(self.io, act_id, .act_started, "Act started") catch {};
 
     const transition = self.executeStep(act_id, tool_defs, text_cb, think_cb) catch |e| {
@@ -930,10 +972,23 @@ pub fn executeTurnWorker(
     var rate_limit_retries: usize = 0;
     const max_retries = 3;
 
+    // Open the turn explicitly. Turns used to be inferred by counting task_*
+    // events, which does not reconcile with act_id restarts (RFC 002 T2), and
+    // the user prompt had no journal source at all (G8).
+    const turn_index = self.turn_index;
+    self.turn_index +%= 1;
+    if (self.journal) |*j| j.recordTurnStarted(self.io, turn_index, user_text);
+    defer if (self.journal) |*j| j.recordTurnEnded(self.io, turn_index, self.last_turn_acts);
+
     var final_transition: proto.ActTransition = undefined;
 
     while (true) : (act_id += 1) {
         self.last_turn_acts = act_id;
+        self.tool_seq_this_act = 0;
+        // Per-act, not per-turn: a retry of the same act re-runs its tools and
+        // overwrites this, but a *fresh* act that calls no tool must report no
+        // execution time rather than inheriting the previous act's (RFC 002 D2).
+        self.last_act_exec_ms = 0;
         if (deferred_mode) {
             current_tool_defs = resolveTurnToolDefinitionsInner(self, turn_alloc, user_text, true);
         }

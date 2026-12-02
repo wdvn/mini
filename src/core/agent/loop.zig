@@ -208,6 +208,9 @@ pub const AgentLoop = struct {
     cas: cas_mod.CAS,
     /// Act Journal. Null if processInput has not run.
     journal: ?journal_mod.ActJournal = null,
+    /// Metrics shadow-write sink (RFC 002 Phase 1). Null when the store is
+    /// unavailable; the journal then stays the only record.
+    metrics_sink: ?main.metrics_mod.sink.Sink = null,
     /// Durable task manager (RFC-030). Null until first ensured.
     task_mgr: ?*task_manager_mod.TaskManager = null,
     /// Act Logger (Session Replay & Diagnostics).
@@ -284,6 +287,18 @@ pub const AgentLoop = struct {
     last_failure_reason: ?proto.FailureReason = null,
     last_act_usage: ?journal_mod.DeltaUsage = null,
     last_act_context_tokens: ?usize = null,
+    /// LLM generation wall-clock for the current act (ms). Reported in the
+    /// act_completed delta so latency needs no event-pairing on read.
+    last_act_gen_ms: u64 = 0,
+    /// Timestamp of the current act's `act_started`, so the delta can carry it
+    /// (RFC 002 2.A.4). 0 when unknown.
+    last_act_started_ms: i64 = 0,
+    /// Tool execution wall-clock for the current act (ms).
+    last_act_exec_ms: u64 = 0,
+    /// 0-based ordinal of the turn currently executing (journal attribution).
+    turn_index: usize = 0,
+    /// Tool invocations already recorded in the current act (tool_completed seq).
+    tool_seq_this_act: usize = 0,
 
     current_user_request: ?[]const u8 = null,
 
@@ -644,6 +659,13 @@ fn initWatchdog(alloc: Allocator, io: std.Io, coordinator: *act_queue.ActCoordin
         self.token_estimator.deinit();
         self.cas.deinit();
         if (self.journal) |*j| j.deinit();
+        // After the journal: the sink detaches itself through it. Without this
+        // the Writer (and its sqlite3 handle) leaked on every exit, and the
+        // journal kept a callback pointing into this soon-to-be-freed struct.
+        if (self.metrics_sink) |*s| {
+            s.deinit();
+            self.metrics_sink = null;
+        }
         if (self.task_mgr) |tm| tm.deinit();
         if (self.act_logger) |*al| al.deinit();
         if (self.last_backend_raw_error) |raw| self.alloc.free(raw);

@@ -34,6 +34,39 @@ pub fn build(b: *std.Build) void {
     const quickjs_dep = b.dependency("quickjs", .{});
     const qjs_path = quickjs_dep.path("");
 
+    // -----------------------------------------------------------------------
+    // SQLite amalgamation (RFC 002 §3.1): vendored, compiled as a static lib.
+    // `metrics_sql_mod` is the ONLY module that owns the C import and the
+    // library linkage; every consumer adds it by name with one addImport().
+    // In Zig 0.16 a module added via addImport() inherits the linkage of its
+    // own root module (verified: a consumer that only calls addImport links
+    // and runs without its own linkLibrary).
+    // -----------------------------------------------------------------------
+    const sqlite_dep = b.dependency("sqlite3", .{});
+    const sqlite_path = sqlite_dep.path(".");
+
+    const sqlite_mod = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    sqlite_mod.addCSourceFile(.{
+        .file = sqlite_dep.path("sqlite3.c"),
+        .flags = &.{
+            "-DSQLITE_THREADSAFE=1",
+            "-DSQLITE_OMIT_LOAD_EXTENSION",
+            "-DSQLITE_OMIT_DEPRECATED",
+            "-DSQLITE_DQS=0",
+        },
+    });
+    sqlite_mod.addIncludePath(sqlite_path);
+
+    const sqlite_lib = b.addLibrary(.{
+        .linkage = .static,
+        .name = "sqlite3",
+        .root_module = sqlite_mod,
+    });
+
     // -------------------------------------------------------------------
     // qjsc codegen: compile src/tooling/mcp_http.js into a C bytecode array
     // (mcp_http_c.c) that is linked into the binary. The JS wire logic can
@@ -124,6 +157,21 @@ pub fn build(b: *std.Build) void {
     qjs_lib.step.dependOn(&run_qjsc.step);
 
     // -----------------------------------------------------------------------
+    // Metrics SQLite bridge (RFC 002 §3.4). Injected into every module that
+    // can reach `core/metrics`. The module owns the @cImport and the
+    // static-lib linkage, so consumers need no include path of their own.
+    // -----------------------------------------------------------------------
+
+    const metrics_sql_mod = b.createModule(.{
+        .root_source_file = b.path("src/core/metrics/c.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    metrics_sql_mod.addIncludePath(sqlite_path);
+    metrics_sql_mod.linkLibrary(sqlite_lib);
+
+    // -----------------------------------------------------------------------
     // mini-agent executable
     // -----------------------------------------------------------------------
 
@@ -135,6 +183,7 @@ pub fn build(b: *std.Build) void {
     });
     exe_mod.addIncludePath(qjs_path);
     exe_mod.linkLibrary(qjs_lib);
+    exe_mod.addImport("metrics_sql", metrics_sql_mod);
     exe_mod.addOptions("build_info", build_info);
 
     const exe = b.addExecutable(.{
@@ -172,6 +221,7 @@ pub fn build(b: *std.Build) void {
     });
     test_mod.addIncludePath(qjs_path);
     test_mod.linkLibrary(qjs_lib);
+    test_mod.addImport("metrics_sql", metrics_sql_mod);
     test_mod.addOptions("build_info", build_info);
 
     // "mini" module for testcases/ import (rooted at src/main.zig)
@@ -478,6 +528,74 @@ pub fn build(b: *std.Build) void {
     const test_race_step = b.step("test-race", "Repro subagent watchdog-SIGKILL / child.wait BADF race");
     test_race_step.dependOn(&run_race.step);
 
+    // 3c2. Metrics store shadow-write testcases (RFC 002 Phase 1)
+    const metrics_shadow_mod = b.createModule(.{
+        .root_source_file = b.path("testcases/test_metrics_shadow.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    metrics_shadow_mod.addImport("mini", test_mod);
+    const metrics_shadow_tests = b.addTest(.{ .root_module = metrics_shadow_mod });
+    const run_metrics_shadow_tests = b.addRunArtifact(metrics_shadow_tests);
+    const test_metrics_step = b.step("test-metrics", "Run metrics store shadow-write tests only");
+    test_metrics_step.dependOn(&run_metrics_shadow_tests.step);
+    // 3c3. Metrics store read-path testcases (RFC 002 Phase 2.1)
+    const metrics_read_mod = b.createModule(.{
+        .root_source_file = b.path("testcases/test_metrics_read.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    metrics_read_mod.addImport("mini", test_mod);
+    const metrics_read_tests = b.addTest(.{ .root_module = metrics_read_mod });
+    const run_metrics_read_tests = b.addRunArtifact(metrics_read_tests);
+    test_metrics_step.dependOn(&run_metrics_read_tests.step);
+    // 3c4. Metrics stats/aggregate testcases (RFC 002 Phase 2.1)
+    const metrics_stats_mod = b.createModule(.{
+        .root_source_file = b.path("testcases/test_metrics_stats.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    metrics_stats_mod.addImport("mini", test_mod);
+    const metrics_stats_tests = b.addTest(.{ .root_module = metrics_stats_mod });
+    const run_metrics_stats_tests = b.addRunArtifact(metrics_stats_tests);
+    test_metrics_step.dependOn(&run_metrics_stats_tests.step);
+    // 3c5. Metrics per-session read-path testcases (RFC 002 Phase 2.2)
+    const metrics_sessions_mod = b.createModule(.{
+        .root_source_file = b.path("testcases/test_metrics_sessions.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    metrics_sessions_mod.addImport("mini", test_mod);
+    const metrics_sessions_tests = b.addTest(.{ .root_module = metrics_sessions_mod });
+    const run_metrics_sessions_tests = b.addRunArtifact(metrics_sessions_tests);
+    test_metrics_step.dependOn(&run_metrics_sessions_tests.step);
+    // 3c6. Metrics retention semantics (RFC 002 Phase 3, decision 21)
+    const metrics_retention_mod = b.createModule(.{
+        .root_source_file = b.path("testcases/test_metrics_retention.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    metrics_retention_mod.addImport("mini", test_mod);
+    const metrics_retention_tests = b.addTest(.{ .root_module = metrics_retention_mod });
+    const run_metrics_retention_tests = b.addRunArtifact(metrics_retention_tests);
+    test_metrics_step.dependOn(&run_metrics_retention_tests.step);
+    // 3c7. Metrics cutover: which store answers (RFC 002 Phase 3.1)
+    const metrics_cutover_mod = b.createModule(.{
+        .root_source_file = b.path("testcases/test_metrics_cutover.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    metrics_cutover_mod.addImport("mini", test_mod);
+    const metrics_cutover_tests = b.addTest(.{ .root_module = metrics_cutover_mod });
+    const run_metrics_cutover_tests = b.addRunArtifact(metrics_cutover_tests);
+    test_metrics_step.dependOn(&run_metrics_cutover_tests.step);
+
     // test-unit step: run unit tests and testcases only
     const test_unit_step = b.step("test-unit", "Run unit tests & testcases only (without E2E mock)");
     test_unit_step.dependOn(&run_tests.step);
@@ -499,6 +617,11 @@ pub fn build(b: *std.Build) void {
     test_unit_step.dependOn(&run_strip_thinking_tests.step);
     test_unit_step.dependOn(&run_parent_death.step);
     test_unit_step.dependOn(&run_hook_tool_id_tests.step);
+    test_unit_step.dependOn(&run_metrics_shadow_tests.step);
+    test_unit_step.dependOn(&run_metrics_read_tests.step);
+    test_unit_step.dependOn(&run_metrics_stats_tests.step);
+    test_unit_step.dependOn(&run_metrics_sessions_tests.step);
+    test_unit_step.dependOn(&run_metrics_retention_tests.step);
 
     // 3. E2E tests with mock LLM server
     const run_e2e = b.addSystemCommand(&.{

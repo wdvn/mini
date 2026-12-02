@@ -8,6 +8,15 @@
             .url = "https://github.com/quickjs-ng/quickjs/archive/refs/tags/v0.8.0.tar.gz",
             .hash = "N-V-__8AAOc8PgAx372JiWPXDPfXXmRee68lSiEGIJVCQx4G",
         },
+        // SQLite amalgamation for the metrics store (RFC 002). Vendored rather
+        // than linkSystemLibrary: the reference machine has the sqlite3 CLI but
+        // neither sqlite3.h nor sqlite3.pc, so `use_pkg_config` fails.
+        // The zip ships no build.zig.zon, so `zig fetch --save` cannot resolve
+        // it — the hash must be pinned by hand.
+        .sqlite3 = .{
+            .url = "https://sqlite.org/2024/sqlite-amalgamation-3450100.zip",
+            .hash = "N-V-__8AAJfcoQDM1BQ4DfEBd3vjf5ngzLwYes5-_nByzMr5",
+        },
     },
     .paths = .{
         "build.zig",

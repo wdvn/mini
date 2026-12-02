@@ -54,6 +54,27 @@ fn signalProcessGroup(pid: i32, sig_num: c_int) bool {
     return kill(pid, sig_num) == 0;
 }
 
+/// True when `pid` refers to a process that can still run code.
+/// A killed child that nobody reaps stays visible to `kill(pid, 0)` as a
+/// zombie, so PID liveness alone cannot answer "is it gone?" — the process
+/// state must be consulted. `pid` <= 0 is never alive.
+pub fn isProcessAlive(io: std.Io, pid: i32) bool {
+    if (pid <= 0) return false;
+    if (comptime builtin.os.tag != .linux) return kill(pid, 0) == 0;
+
+    var path_buf: [64]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "/proc/{d}/stat", .{pid}) catch return kill(pid, 0) == 0;
+    const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return kill(pid, 0) == 0;
+    defer file.close(io);
+    var buf: [256]u8 = undefined;
+    const n = file.readPositionalAll(io, &buf, 0) catch return kill(pid, 0) == 0;
+    // Format: "<pid> (<comm>) <state> ..."; <comm> may contain spaces/parens.
+    const close = std.mem.lastIndexOfScalar(u8, buf[0..n], ')') orelse return kill(pid, 0) == 0;
+    if (close + 2 >= n) return kill(pid, 0) == 0;
+    const state = buf[close + 2];
+    return state != 'Z' and state != 'X' and state != 'x';
+}
+
 /// Signal every currently registered process group without allocating or locking.
 pub fn killAllTrackedProcesses(sig_num: c_int) bool {
     var all_signaled = true;
@@ -484,7 +505,7 @@ test "killJob terminates background descendants" {
     var descendant_alive = true;
     var status_reports_running = true;
     for (0..100) |_| {
-        descendant_alive = kill(child_pid, 0) == 0;
+        descendant_alive = isProcessAlive(io, child_pid);
         if (manager.getJobStatus(info.job_id)) |status| {
             status_reports_running = status.running;
         }

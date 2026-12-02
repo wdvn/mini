@@ -236,263 +236,83 @@ pub fn build(b: *std.Build) void {
     testcase_mod.linkLibrary(qjs_lib);
 
     // 1. Unit tests (src/main.zig)
-    const unit_tests = b.addTest(.{ .root_module = test_mod });
+    const pm_filter = b.option(bool, "pm-only", "filter to process_manager killJob test");
+    const unit_tests = b.addTest(.{
+        .root_module = test_mod,
+        .filters = if (pm_filter orelse false) &.{"killJob terminates background descendants"} else &.{},
+    });
     const run_tests = b.addRunArtifact(unit_tests);
 
     // 2. Integration / Security testcases (testcases/test_codeact_security.zig)
     const testcase_tests = b.addTest(.{ .root_module = testcase_mod });
     const run_testcase_tests = b.addRunArtifact(testcase_tests);
 
-    // 3. Workspace Context testcases (testcases/test_workspace_context.zig)
-    const ws_ctx_mod = b.createModule(.{
-        .root_source_file = b.path("testcases/test_workspace_context.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    ws_ctx_mod.addImport("mini", test_mod);
-    ws_ctx_mod.addIncludePath(qjs_path);
-    ws_ctx_mod.linkLibrary(qjs_lib);
-    const ws_ctx_tests = b.addTest(.{ .root_module = ws_ctx_mod });
-    const run_ws_ctx_tests = b.addRunArtifact(ws_ctx_tests);
+    // --- Testcase suites -------------------------------------------------
+    // Every testcases/*.zig suite is one declarative row: a module rooted at
+    // the `mini` module (src/main.zig). Optional flags:
+    //   step_name / desc : expose a dedicated `zig build <step_name>` target
+    //   build_info       : inject the build_info options module
+    //   link_qjs         : add the QuickJS include path + static lib
+    //   metrics_step     : also run under `zig build test-metrics`
+    //   inherit          : run as an executable (stdio inherited), not b.addTest
+    //   skip_unit        : keep out of the `test-unit` aggregate
+    const suites = [_]Suite{
+        .{ .file = "test_workspace_context.zig", .link_qjs = true },
+        .{ .file = "test_deferred_tool_loading.zig", .link_qjs = true, .step_name = "test-deferred", .desc = "Run deferred tool loading tests only" },
+        .{ .file = "test_tool_search_ranking.zig", .link_qjs = true, .step_name = "test-tool-search", .desc = "Run tool_search ranking/limit tests only (issues #56, #57)" },
+        .{ .file = "test_skills_lazy_index.zig", .link_qjs = true, .step_name = "test-skills-lazy", .desc = "Run lazy skill index tests only" },
+        .{ .file = "test_hook_tool_id.zig", .link_qjs = true, .step_name = "test-hook-tool-id", .desc = "Run hook dispatcher tool_id tests only" },
+        .{ .file = "test_connect_interrupt.zig", .link_qjs = true, .step_name = "test-connect", .desc = "Run connect/interrupt regression tests only" },
+        .{ .file = "test_leak_turn.zig", .link_qjs = true, .build_info = true, .step_name = "test-leak", .desc = "Run issue #23 memory leak regression tests" },
+        .{ .file = "test_capabilities.zig", .link_qjs = true, .build_info = true, .step_name = "test-capabilities", .desc = "Run issue #27 model capabilities tests" },
+        .{ .file = "test_decision_protocol.zig", .link_qjs = true, .build_info = true, .step_name = "test-decision", .desc = "Run Issue #1 decision model protocol tests" },
+        .{ .file = "test_wire_protocol.zig", .link_qjs = true, .build_info = true, .step_name = "test-wire-proto", .desc = "Run WireProtocol canonical and alias parsing tests" },
+        .{ .file = "test_protocol_chat_completions.zig", .link_qjs = true, .build_info = true, .step_name = "test-chat-proto", .desc = "Run Chat Completions wire protocol adapter tests" },
+        .{ .file = "test_protocol_responses.zig", .link_qjs = true, .build_info = true, .step_name = "test-responses-proto", .desc = "Run Responses API wire protocol adapter tests" },
+        .{ .file = "test_protocol_decisions.zig", .link_qjs = true, .build_info = true, .step_name = "test-decisions-proto", .desc = "Run Decisions API wire protocol adapter tests" },
+        .{ .file = "test_protocol_messages.zig", .link_qjs = true, .build_info = true, .step_name = "test-messages-proto", .desc = "Run Messages API wire protocol adapter tests" },
+        .{ .file = "test_adaptive_client.zig", .link_qjs = true, .build_info = true, .step_name = "test-adaptive", .desc = "Run AdaptiveClient integration tests" },
+        .{ .file = "test_strip_thinking_history.zig", .link_qjs = true, .build_info = true, .step_name = "test-strip-thinking", .desc = "Run strip thinking from history tests" },
+        .{ .file = "test_provider_profiles.zig", .link_qjs = true, .build_info = true, .step_name = "test-provider-profiles", .desc = "Run provider profile registry tests" },
+        .{ .file = "test_metrics_shadow.zig", .metrics_step = true },
+        .{ .file = "test_metrics_read.zig", .metrics_step = true },
+        .{ .file = "test_metrics_stats.zig", .metrics_step = true },
+        .{ .file = "test_metrics_sessions.zig", .metrics_step = true },
+        .{ .file = "test_metrics_retention.zig", .metrics_step = true },
+        .{ .file = "test_metrics_cutover.zig", .metrics_step = true, .skip_unit = true },
+    };
 
-    // 3c. Deferred Tool Loading testcases
-    const deferred_mod = b.createModule(.{
-        .root_source_file = b.path("testcases/test_deferred_tool_loading.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    deferred_mod.addImport("mini", test_mod);
-    deferred_mod.addIncludePath(qjs_path);
-    deferred_mod.linkLibrary(qjs_lib);
-    const deferred_tests = b.addTest(.{ .root_module = deferred_mod });
-    const run_deferred_tests = b.addRunArtifact(deferred_tests);
-    const test_deferred_step = b.step("test-deferred", "Run deferred tool loading tests only");
-    test_deferred_step.dependOn(&run_deferred_tests.step);
+    var unit_deps: std.ArrayListUnmanaged(*std.Build.Step) = .empty;
+    defer unit_deps.deinit(b.allocator);
+    for ([_]*std.Build.Step{ &run_tests.step, &run_testcase_tests.step }) |dep| {
+        unit_deps.append(b.allocator, dep) catch @panic("OOM");
+    }
 
-    // 3c2. tool_search ranking + limit testcases (issues #56, #57)
-    const tool_search_mod = b.createModule(.{
-        .root_source_file = b.path("testcases/test_tool_search_ranking.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    tool_search_mod.addImport("mini", test_mod);
-    tool_search_mod.addIncludePath(qjs_path);
-    tool_search_mod.linkLibrary(qjs_lib);
-    const tool_search_tests = b.addTest(.{ .root_module = tool_search_mod });
-    const run_tool_search_tests = b.addRunArtifact(tool_search_tests);
-    const test_tool_search_step = b.step("test-tool-search", "Run tool_search ranking/limit tests only (issues #56, #57)");
-    test_tool_search_step.dependOn(&run_tool_search_tests.step);
+    const test_metrics_step = b.step("test-metrics", "Run metrics store shadow-write tests only");
 
-    // 3c1b. Lazy skill index testcases (issue #9)
-    const skills_lazy_mod = b.createModule(.{
-        .root_source_file = b.path("testcases/test_skills_lazy_index.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    skills_lazy_mod.addImport("mini", test_mod);
-    skills_lazy_mod.addIncludePath(qjs_path);
-    skills_lazy_mod.linkLibrary(qjs_lib);
-    const skills_lazy_tests = b.addTest(.{ .root_module = skills_lazy_mod });
-    const run_skills_lazy_tests = b.addRunArtifact(skills_lazy_tests);
-    const test_skills_lazy_step = b.step("test-skills-lazy", "Run lazy skill index tests only");
-    test_skills_lazy_step.dependOn(&run_skills_lazy_tests.step);
+    for (suites) |suite| {
+        const artifact_step = buildSuite(b, .{
+            .file = suite.file,
+            .target = target,
+            .optimize = optimize,
+            .mini_mod = test_mod,
+            .qjs_path = qjs_path,
+            .qjs_lib = qjs_lib,
+            .build_info = if (suite.build_info) build_info else null,
+            .link_qjs = suite.link_qjs,
+            .inherit = suite.inherit,
+        });
 
-    // 3c2. Hook dispatcher tool_id testcases
-    const hook_tool_id_mod = b.createModule(.{
-        .root_source_file = b.path("testcases/test_hook_tool_id.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    hook_tool_id_mod.addImport("mini", test_mod);
-    hook_tool_id_mod.addIncludePath(qjs_path);
-    hook_tool_id_mod.linkLibrary(qjs_lib);
-    const hook_tool_id_tests = b.addTest(.{ .root_module = hook_tool_id_mod });
-    const run_hook_tool_id_tests = b.addRunArtifact(hook_tool_id_tests);
-    const test_hook_tool_id_step = b.step("test-hook-tool-id", "Run hook dispatcher tool_id tests only");
-    test_hook_tool_id_step.dependOn(&run_hook_tool_id_tests.step);
+        if (suite.step_name) |name| {
+            const s = b.step(name, suite.desc orelse "Run this testcase suite");
+            s.dependOn(artifact_step);
+        }
+        if (suite.metrics_step) test_metrics_step.dependOn(artifact_step);
+        if (!suite.skip_unit) unit_deps.append(b.allocator, artifact_step) catch @panic("OOM");
+    }
 
-    // 3d. Connect/interrupt regression (Ctrl+C must not stall on blackholed TCP)
-    const connect_mod = b.createModule(.{
-        .root_source_file = b.path("testcases/test_connect_interrupt.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    connect_mod.addImport("mini", test_mod);
-    connect_mod.addIncludePath(qjs_path);
-    connect_mod.linkLibrary(qjs_lib);
-    const connect_tests = b.addTest(.{ .root_module = connect_mod });
-    const run_connect_tests = b.addRunArtifact(connect_tests);
-    const test_connect_step = b.step("test-connect", "Run connect/interrupt regression tests only");
-    test_connect_step.dependOn(&run_connect_tests.step);
-
-    // 3e. Leak detection tests (issue #23)
-    const leak_mod = b.createModule(.{
-        .root_source_file = b.path("testcases/test_leak_turn.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    leak_mod.addImport("mini", test_mod);
-    leak_mod.addIncludePath(qjs_path);
-    leak_mod.linkLibrary(qjs_lib);
-    leak_mod.addOptions("build_info", build_info);
-    const leak_tests = b.addTest(.{ .root_module = leak_mod });
-    const run_leak_tests = b.addRunArtifact(leak_tests);
-    const test_leak_step = b.step("test-leak", "Run issue #23 memory leak regression tests");
-    test_leak_step.dependOn(&run_leak_tests.step);
-
-    // 3f. Capabilities testcases (issue #27)
-    const capabilities_mod = b.createModule(.{
-        .root_source_file = b.path("testcases/test_capabilities.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    capabilities_mod.addImport("mini", test_mod);
-    capabilities_mod.addIncludePath(qjs_path);
-    capabilities_mod.linkLibrary(qjs_lib);
-    capabilities_mod.addOptions("build_info", build_info);
-    const capabilities_tests = b.addTest(.{ .root_module = capabilities_mod });
-    const run_capabilities_tests = b.addRunArtifact(capabilities_tests);
-    const test_capabilities_step = b.step("test-capabilities", "Run issue #27 model capabilities tests");
-    test_capabilities_step.dependOn(&run_capabilities_tests.step);
-
-    // 3g. Decision protocol testcases (Issue #1)
-    const decision_proto_mod = b.createModule(.{
-        .root_source_file = b.path("testcases/test_decision_protocol.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    decision_proto_mod.addImport("mini", test_mod);
-    decision_proto_mod.addIncludePath(qjs_path);
-    decision_proto_mod.linkLibrary(qjs_lib);
-    decision_proto_mod.addOptions("build_info", build_info);
-    const decision_proto_tests = b.addTest(.{ .root_module = decision_proto_mod });
-    const run_decision_proto_tests = b.addRunArtifact(decision_proto_tests);
-    const test_decision_step = b.step("test-decision", "Run Issue #1 decision model protocol tests");
-    test_decision_step.dependOn(&run_decision_proto_tests.step);
-
-    // 3h. Wire protocol testcases (adaptive protocol architecture)
-    const wire_proto_mod = b.createModule(.{
-        .root_source_file = b.path("testcases/test_wire_protocol.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    wire_proto_mod.addImport("mini", test_mod);
-    wire_proto_mod.addIncludePath(qjs_path);
-    wire_proto_mod.linkLibrary(qjs_lib);
-    wire_proto_mod.addOptions("build_info", build_info);
-    const wire_proto_tests = b.addTest(.{ .root_module = wire_proto_mod });
-    const run_wire_proto_tests = b.addRunArtifact(wire_proto_tests);
-    const test_wire_proto_step = b.step("test-wire-proto", "Run WireProtocol canonical and alias parsing tests");
-    test_wire_proto_step.dependOn(&run_wire_proto_tests.step);
-
-    // 3i. Chat Completions protocol adapter testcases
-    const chat_proto_mod = b.createModule(.{
-        .root_source_file = b.path("testcases/test_protocol_chat_completions.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    chat_proto_mod.addImport("mini", test_mod);
-    chat_proto_mod.addIncludePath(qjs_path);
-    chat_proto_mod.linkLibrary(qjs_lib);
-    chat_proto_mod.addOptions("build_info", build_info);
-    const chat_proto_tests = b.addTest(.{ .root_module = chat_proto_mod });
-    const run_chat_proto_tests = b.addRunArtifact(chat_proto_tests);
-    const test_chat_proto_step = b.step("test-chat-proto", "Run Chat Completions wire protocol adapter tests");
-    test_chat_proto_step.dependOn(&run_chat_proto_tests.step);
-
-    // 3j. Responses protocol adapter testcases
-    const responses_proto_mod = b.createModule(.{
-        .root_source_file = b.path("testcases/test_protocol_responses.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    responses_proto_mod.addImport("mini", test_mod);
-    responses_proto_mod.addIncludePath(qjs_path);
-    responses_proto_mod.linkLibrary(qjs_lib);
-    responses_proto_mod.addOptions("build_info", build_info);
-    const responses_proto_tests = b.addTest(.{ .root_module = responses_proto_mod });
-    const run_responses_proto_tests = b.addRunArtifact(responses_proto_tests);
-    const test_responses_proto_step = b.step("test-responses-proto", "Run Responses API wire protocol adapter tests");
-    test_responses_proto_step.dependOn(&run_responses_proto_tests.step);
-
-    // 3k. Decisions protocol adapter testcases
-    const decisions_proto_mod = b.createModule(.{
-        .root_source_file = b.path("testcases/test_protocol_decisions.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    decisions_proto_mod.addImport("mini", test_mod);
-    decisions_proto_mod.addIncludePath(qjs_path);
-    decisions_proto_mod.linkLibrary(qjs_lib);
-    decisions_proto_mod.addOptions("build_info", build_info);
-    const decisions_proto_tests = b.addTest(.{ .root_module = decisions_proto_mod });
-    const run_decisions_proto_tests = b.addRunArtifact(decisions_proto_tests);
-    const test_decisions_proto_step = b.step("test-decisions-proto", "Run Decisions API wire protocol adapter tests");
-    test_decisions_proto_step.dependOn(&run_decisions_proto_tests.step);
-
-    // 3l. Messages protocol adapter testcases
-    const messages_proto_mod = b.createModule(.{
-        .root_source_file = b.path("testcases/test_protocol_messages.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    messages_proto_mod.addImport("mini", test_mod);
-    messages_proto_mod.addIncludePath(qjs_path);
-    messages_proto_mod.linkLibrary(qjs_lib);
-    messages_proto_mod.addOptions("build_info", build_info);
-    const messages_proto_tests = b.addTest(.{ .root_module = messages_proto_mod });
-    const run_messages_proto_tests = b.addRunArtifact(messages_proto_tests);
-    const test_messages_proto_step = b.step("test-messages-proto", "Run Messages API wire protocol adapter tests");
-    test_messages_proto_step.dependOn(&run_messages_proto_tests.step);
-
-    // 3m. Adaptive client testcases
-    const adaptive_mod = b.createModule(.{
-        .root_source_file = b.path("testcases/test_adaptive_client.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    adaptive_mod.addImport("mini", test_mod);
-    adaptive_mod.addIncludePath(qjs_path);
-    adaptive_mod.linkLibrary(qjs_lib);
-    adaptive_mod.addOptions("build_info", build_info);
-    const adaptive_tests = b.addTest(.{ .root_module = adaptive_mod });
-    const run_adaptive_tests = b.addRunArtifact(adaptive_tests);
-    const test_adaptive_step = b.step("test-adaptive", "Run AdaptiveClient integration tests");
-    test_adaptive_step.dependOn(&run_adaptive_tests.step);
-
-    // 3n. Reasoning/thinking stripping from multi-turn history testcases (Issue #5)
-    const strip_thinking_mod = b.createModule(.{
-        .root_source_file = b.path("testcases/test_strip_thinking_history.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    strip_thinking_mod.addImport("mini", test_mod);
-    strip_thinking_mod.addIncludePath(qjs_path);
-    strip_thinking_mod.linkLibrary(qjs_lib);
-    strip_thinking_mod.addOptions("build_info", build_info);
-    const strip_thinking_tests = b.addTest(.{ .root_module = strip_thinking_mod });
-    const run_strip_thinking_tests = b.addRunArtifact(strip_thinking_tests);
-    const test_strip_thinking_step = b.step("test-strip-thinking", "Run strip thinking from history tests");
-    test_strip_thinking_step.dependOn(&run_strip_thinking_tests.step);
-
-    // 4. Linux parent-death regression for managed process groups
-    const parent_death_exe = b.addExecutable(.{
+    // Linux parent-death regression for managed process groups
+    const parent_death_run = b.addRunArtifact(b.addExecutable(.{
         .name = "test-process-parent-death",
         .root_module = b.createModule(.{
             .root_source_file = b.path("testcases/test_process_parent_death.zig"),
@@ -500,128 +320,34 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .link_libc = true,
         }),
-    });
-    const run_parent_death = b.addRunArtifact(parent_death_exe);
-    run_parent_death.addArtifactArg(exe);
-    run_parent_death.stdio = .inherit;
-
+    }));
+    parent_death_run.addArtifactArg(exe);
+    parent_death_run.stdio = .inherit;
     const test_parent_death_step = b.step(
         "test-process-parent-death",
         "Verify managed process groups die with their parent",
     );
-    test_parent_death_step.dependOn(&run_parent_death.step);
+    test_parent_death_step.dependOn(&parent_death_run.step);
+    unit_deps.append(b.allocator, &parent_death_run.step) catch @panic("OOM");
 
-    // 5. Subagent watchdog-SIGKILL / child.wait BADF regression
-    const race_mod = b.createModule(.{
-        .root_source_file = b.path("testcases/test_subagent_wait_race.zig"),
+    // Subagent watchdog-SIGKILL / child.wait BADF regression
+    const race_step = buildSuite(b, .{
+        .file = "test_subagent_wait_race.zig",
         .target = target,
         .optimize = optimize,
-        .link_libc = true,
+        .mini_mod = test_mod,
+        .qjs_path = qjs_path,
+        .qjs_lib = qjs_lib,
+        .build_info = null,
+        .link_qjs = true,
+        .inherit = true,
     });
-    race_mod.addImport("mini", test_mod);
-    race_mod.addIncludePath(qjs_path);
-    race_mod.linkLibrary(qjs_lib);
-    const race_exe = b.addExecutable(.{ .name = "test-subagent-wait-race", .root_module = race_mod });
-    const run_race = b.addRunArtifact(race_exe);
-    run_race.stdio = .inherit;
-
     const test_race_step = b.step("test-race", "Repro subagent watchdog-SIGKILL / child.wait BADF race");
-    test_race_step.dependOn(&run_race.step);
-
-    // 3c2. Metrics store shadow-write testcases (RFC 002 Phase 1)
-    const metrics_shadow_mod = b.createModule(.{
-        .root_source_file = b.path("testcases/test_metrics_shadow.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    metrics_shadow_mod.addImport("mini", test_mod);
-    const metrics_shadow_tests = b.addTest(.{ .root_module = metrics_shadow_mod });
-    const run_metrics_shadow_tests = b.addRunArtifact(metrics_shadow_tests);
-    const test_metrics_step = b.step("test-metrics", "Run metrics store shadow-write tests only");
-    test_metrics_step.dependOn(&run_metrics_shadow_tests.step);
-    // 3c3. Metrics store read-path testcases (RFC 002 Phase 2.1)
-    const metrics_read_mod = b.createModule(.{
-        .root_source_file = b.path("testcases/test_metrics_read.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    metrics_read_mod.addImport("mini", test_mod);
-    const metrics_read_tests = b.addTest(.{ .root_module = metrics_read_mod });
-    const run_metrics_read_tests = b.addRunArtifact(metrics_read_tests);
-    test_metrics_step.dependOn(&run_metrics_read_tests.step);
-    // 3c4. Metrics stats/aggregate testcases (RFC 002 Phase 2.1)
-    const metrics_stats_mod = b.createModule(.{
-        .root_source_file = b.path("testcases/test_metrics_stats.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    metrics_stats_mod.addImport("mini", test_mod);
-    const metrics_stats_tests = b.addTest(.{ .root_module = metrics_stats_mod });
-    const run_metrics_stats_tests = b.addRunArtifact(metrics_stats_tests);
-    test_metrics_step.dependOn(&run_metrics_stats_tests.step);
-    // 3c5. Metrics per-session read-path testcases (RFC 002 Phase 2.2)
-    const metrics_sessions_mod = b.createModule(.{
-        .root_source_file = b.path("testcases/test_metrics_sessions.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    metrics_sessions_mod.addImport("mini", test_mod);
-    const metrics_sessions_tests = b.addTest(.{ .root_module = metrics_sessions_mod });
-    const run_metrics_sessions_tests = b.addRunArtifact(metrics_sessions_tests);
-    test_metrics_step.dependOn(&run_metrics_sessions_tests.step);
-    // 3c6. Metrics retention semantics (RFC 002 Phase 3, decision 21)
-    const metrics_retention_mod = b.createModule(.{
-        .root_source_file = b.path("testcases/test_metrics_retention.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    metrics_retention_mod.addImport("mini", test_mod);
-    const metrics_retention_tests = b.addTest(.{ .root_module = metrics_retention_mod });
-    const run_metrics_retention_tests = b.addRunArtifact(metrics_retention_tests);
-    test_metrics_step.dependOn(&run_metrics_retention_tests.step);
-    // 3c7. Metrics cutover: which store answers (RFC 002 Phase 3.1)
-    const metrics_cutover_mod = b.createModule(.{
-        .root_source_file = b.path("testcases/test_metrics_cutover.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    metrics_cutover_mod.addImport("mini", test_mod);
-    const metrics_cutover_tests = b.addTest(.{ .root_module = metrics_cutover_mod });
-    const run_metrics_cutover_tests = b.addRunArtifact(metrics_cutover_tests);
-    test_metrics_step.dependOn(&run_metrics_cutover_tests.step);
+    test_race_step.dependOn(race_step);
 
     // test-unit step: run unit tests and testcases only
     const test_unit_step = b.step("test-unit", "Run unit tests & testcases only (without E2E mock)");
-    test_unit_step.dependOn(&run_tests.step);
-    test_unit_step.dependOn(&run_testcase_tests.step);
-    test_unit_step.dependOn(&run_ws_ctx_tests.step);
-    test_unit_step.dependOn(&run_deferred_tests.step);
-    test_unit_step.dependOn(&run_tool_search_tests.step);
-    test_unit_step.dependOn(&run_skills_lazy_tests.step);
-    test_unit_step.dependOn(&run_connect_tests.step);
-    test_unit_step.dependOn(&run_leak_tests.step);
-    test_unit_step.dependOn(&run_capabilities_tests.step);
-    test_unit_step.dependOn(&run_decision_proto_tests.step);
-    test_unit_step.dependOn(&run_wire_proto_tests.step);
-    test_unit_step.dependOn(&run_chat_proto_tests.step);
-    test_unit_step.dependOn(&run_responses_proto_tests.step);
-    test_unit_step.dependOn(&run_decisions_proto_tests.step);
-    test_unit_step.dependOn(&run_messages_proto_tests.step);
-    test_unit_step.dependOn(&run_adaptive_tests.step);
-    test_unit_step.dependOn(&run_strip_thinking_tests.step);
-    test_unit_step.dependOn(&run_parent_death.step);
-    test_unit_step.dependOn(&run_hook_tool_id_tests.step);
-    test_unit_step.dependOn(&run_metrics_shadow_tests.step);
-    test_unit_step.dependOn(&run_metrics_read_tests.step);
-    test_unit_step.dependOn(&run_metrics_stats_tests.step);
-    test_unit_step.dependOn(&run_metrics_sessions_tests.step);
-    test_unit_step.dependOn(&run_metrics_retention_tests.step);
+    for (unit_deps.items) |dep| test_unit_step.dependOn(dep);
 
     // 3. E2E tests with mock LLM server
     const run_e2e = b.addSystemCommand(&.{
@@ -665,4 +391,57 @@ fn formatBuildTime(alloc: std.mem.Allocator, ts: i64) []const u8 {
         ds.getMinutesIntoHour(),
         ds.getSecondsIntoMinute(),
     }) catch "unknown";
+}
+
+/// Declarative description of one `testcases/*.zig` suite.
+const Suite = struct {
+    file: []const u8,
+    step_name: ?[]const u8 = null,
+    desc: ?[]const u8 = null,
+    build_info: bool = false,
+    link_qjs: bool = false,
+    metrics_step: bool = false,
+    inherit: bool = false,
+    skip_unit: bool = false,
+};
+
+const SuiteOpts = struct {
+    file: []const u8,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    mini_mod: *std.Build.Module,
+    qjs_path: std.Build.LazyPath,
+    qjs_lib: *std.Build.Step.Compile,
+    build_info: ?*std.Build.Step.Options,
+    link_qjs: bool,
+    inherit: bool,
+};
+
+/// Build one testcase suite module and return the step that runs it.
+/// `inherit` suites become executables (stdio inherited) instead of test
+/// binaries, for regressions that spawn child processes.
+fn buildSuite(b: *std.Build, opts: SuiteOpts) *std.Build.Step {
+    const mod = b.createModule(.{
+        .root_source_file = b.path(b.fmt("testcases/{s}", .{opts.file})),
+        .target = opts.target,
+        .optimize = opts.optimize,
+        .link_libc = true,
+    });
+    mod.addImport("mini", opts.mini_mod);
+    if (opts.link_qjs) {
+        mod.addIncludePath(opts.qjs_path);
+        mod.linkLibrary(opts.qjs_lib);
+    }
+    if (opts.build_info) |bi| mod.addOptions("build_info", bi);
+
+    if (opts.inherit) {
+        const run = b.addRunArtifact(b.addExecutable(.{
+            .name = b.fmt("test-{s}", .{std.mem.trim(u8, opts.file, "test_.zig")}),
+            .root_module = mod,
+        }));
+        run.stdio = .inherit;
+        return &run.step;
+    }
+    const run = b.addRunArtifact(b.addTest(.{ .root_module = mod }));
+    return &run.step;
 }

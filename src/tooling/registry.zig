@@ -671,9 +671,7 @@ fn toolSearchAlreadyVisible(alloc: Allocator, query: []const u8, matches: []cons
     const show = @min(matches.len, 5);
     for (matches[0..show], 0..) |m, i| {
         if (i > 0) try out.writeAll(",");
-        const e = try json.escape(alloc, m.def.name);
-        defer alloc.free(e);
-        try out.print("\"{s}\"", .{e});
+        try out.printJsonString(m.def.name);
     }
     try out.writeAll("]}");
     return alloc.dupe(u8, out.list.items);
@@ -869,9 +867,7 @@ fn toolSearchNoMatch(alloc: Allocator, query: []const u8, candidates: []const pr
     const show = @min(ranked.items.len, 5);
     for (ranked.items[0..show], 0..) |r, i| {
         if (i > 0) try out.writeAll(",");
-        const e = try json.escape(alloc, r.name);
-        defer alloc.free(e);
-        try out.print("\"{s}\"", .{e});
+        try out.printJsonString(r.name);
     }
     try out.writeAll("]}");
     return alloc.dupe(u8, out.list.items);

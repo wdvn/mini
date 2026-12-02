@@ -55,37 +55,38 @@ reap orphans):
   workspace vs 2560 B budget). The assertion now checks the real invariant:
   no descriptions, one line per skill, per-row markup ≤ 32 B.
 
-## Phase 2 — protocol engine unification (est. −6,000)
+## Phase 2–4 — measured, then rejected (estimates were wrong)
 
-`backends/protocols/{chat_completions,responses,messages,decisions}.zig`
-(1,241 LOC) each re-implement the same four operations: append messages,
-append tools, build request body, fold one SSE line into `StreamCtx`. Model
-them as one `Protocol` vtable with per-wire field tables; keep each file only
-for the field-name mapping it genuinely owns.
+The original plan estimated −6k / −8k / −7k for protocol unification, the CodeAct
+bridge, and agent-loop decomposition. Before writing any of it I measured the
+actual duplication with a token-level matcher (literals and identifiers
+normalised, comments stripped):
 
-## Phase 3 — CodeAct/tool bridge collapse (est. −8,000)
+| Target | Claimed | Token-level duplicate lines | Verdict |
+|---|---|---|---|
+| `backends/protocols/{chat,responses,messages,decisions}` | −6,000 | ~40 (only `appendChatTools` ≈ `appendResponsesTools`, ratio 0.93) | **Rejected.** The four `buildRequestBody` functions have genuinely different wire shapes: Chat = `messages` + `tools` + `tool_choice:"auto"`; Responses = `instructions` + `input`; Messages = `system` array with `cache_control` + `input_schema`; Decisions = `state` + `questions`. A "vtable" here means rewriting four adapters, not deleting duplication. |
+| `js_bindings` / `js_provider` / `mcp_js` / `quickjs_engine` | −8,000 | ~80 | **Partly done.** The five copy-pasted 18-line policy→dedupe→hook blocks did collapse into `guardAndDispatchPre` (−70). The remaining marshalling differs per argument arity/type, so a generic `registerTool(arg_spec)` would be a new abstraction with its own bug surface, not a deletion. |
+| `loop` / `step` / `turn` / `execution` | −7,000 | **0** | **Rejected.** Zero duplicate 10-line windows across the four files and zero similar function pairs. The 1,020 "duplicate" lines inside `loop.zig` are repeated *test fixtures* (`agent.alloc = alloc; agent.config = &cfg; ...`), i.e. test code, not production branching. |
 
-`runtime/js_bindings.zig` (1,262) + `backends/js_provider.zig` (781) +
-`tooling/mcp_js.zig` (277) + `runtime/quickjs_engine.zig` (669) share one
-argument-marshalling idiom repeated per tool (~40 times each): `argv` unbox →
-build JSON → call tool → box result. A generic `registerTool(fn, arg_spec)`
-that generates the marshalling would remove the per-tool boilerplate entirely.
+Net effect: the −21,000 estimated for Phases 2–4 was not there. Halving the
+codebase is **not** reachable by deleting duplication, because the codebase is
+not duplicated — it is 74% hand-written logic and 13% inline tests.
 
-## Phase 4 — agent loop decomposition (est. −7,000)
+## Phase 5 — orphaned test suites (DONE)
 
-`core/agent/loop.zig` (2,461) + `step.zig` (1,528) + `turn.zig` (1,088) +
-`execution.zig` (600) = 5,677 lines with the same five-step shape in
-`handleEndTurnStop` / `handleMaxTokensStop` / `handleToolUseStop` /
-`handleStreamAbortedStop` / `handleUnknownStopReason`. These are *stop-reason
-handlers* that differ only in their transition; collapsing them into a table of
-(stop_reason → handler) with a shared prologue/epilogue is worth roughly 40%.
+44 of 69 `testcases/*.zig` files were not referenced by `build.zig` at all:
+~6,000 lines that had not compiled since they were written. A single
+`zig build probe-orphans` pass classified them:
 
-## Phase 5 — test harness consolidation (est. −4,000)
+- **41 compile and pass** → wired into `test-unit`.
+- **3 are rotten** (deleted): `test_file_edit.zig` used `File.writeAll`
+  (removed in Zig 0.16); `test_leak.zig` imported pre-refactor paths
+  (`core/config.zig`, `core/agent/loop.zig`, `main.zig`); `test_leak_issue23.zig`
+  called `Config.init`, which no longer exists.
 
-`testcases/` is 68 files, of which 43 are **not** wired into `build.zig` at all.
-Wiring them exposed a genuine gap (Phase 1 added `test_provider_profiles.zig`).
-A shared `test_support.zig` (tmp-home builder, mock backend, skill fixture)
-removes ~60 lines of duplicated fixture setup per file.
+Reviving the rotten three would require rewriting their fixtures; that belongs
+in its own PR, and `test_leak_turn.zig` (already wired) covers the same leak
+regression.
 
 ## Tracking
 
@@ -95,13 +96,27 @@ number for CI diffs. Target progression:
 | Milestone | Lines |
 |---|---|
 | main @ 49bbb6f | 64,513 |
-| Phase 1 (this PR) | 63,870 |
-| Phase 2 | ≈ 57,700 |
-| Phase 3 | ≈ 49,700 |
-| Phase 4 | ≈ 42,700 |
-| Phase 5 | ≈ 38,700 |
-| stretch (50%) | ≈ 32,250 |
+| Phase 1 (PR #66) | 63,870 |
+| Phase 2/3 (this PR) | 63,624 |
+| Phase 5 (this PR) | 63,624 |
+| 50% target | **not reachable by deduplication** — see above |
 
-Phase 4 and 5 are the only ones that change control flow, so they must land
-behind the existing regression suite (`zig build test-unit`) plus the E2E mock
-layer, one phase per PR.
+## What actually reduces the surface
+
+Since deduplication is exhausted, only three real levers remain. Each is a
+design change with its own risk, so each needs its own RFC:
+
+1. **Delete features, not code.** Every remaining line belongs to a shipped
+   capability (CodeAct VM, ACP server, plan system, metrics store, 10 provider
+   profiles, UI editor/repl). A 50% cut means removing ~30k lines of working
+   functionality, e.g. dropping the plan subsystem (2,551) + metrics (2,400) +
+   ACP (877) + half the providers. That is a product decision, not a refactor.
+2. **Move to smaller representations.** Replace hand-written wire structs with
+   `@embedFile` JSON templates (~900 lines of append* functions), replace the
+   three-level `BufWriter.print` with `std.fmt` writers, and drop manual
+   serialisation in `plan/types.zig` (~220). Realistic ceiling: −2,000.
+3. **Codegen.** Generate provider adapters and the ~40 JS binding marshallers
+   from one spec. Estimated −3,000 to −4,000, at the cost of a build-time
+   generator to maintain.
+
+Realistic floor without deleting features: **~59,000 lines** (−8%).

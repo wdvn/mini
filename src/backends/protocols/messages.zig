@@ -46,9 +46,7 @@ pub fn appendClaudeContentBlock(w: *utils.BufWriter, alloc: Allocator, block: pr
 
 pub fn appendClaudeSingleBlock(w: *utils.BufWriter, alloc: Allocator, block: proto.ContentBlock) !void {
     if (block == .text) {
-        const e = try json.escape(alloc, block.text);
-        defer alloc.free(e);
-        try w.print("\"{s}\"", .{e});
+        try w.printJsonString(block.text);
     } else {
         try w.writeByte('[');
         try appendClaudeContentBlock(w, alloc, block);

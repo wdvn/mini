@@ -89,13 +89,10 @@ pub fn build(b: *std.Build) void {
                     "quickjs.c",
                     "libregexp.c",
                     "libunicode.c",
-                    "cutils.c",
-                    "libbf.c",
+                    "dtoa.c",
                 },
                 .flags = &.{
                     "-D_GNU_SOURCE",
-                    "-DCONFIG_VERSION=\"0.8.0\"",
-                    "-DCONFIG_BIGNUM",
                     "-fno-sanitize=undefined",
                 },
             });
@@ -133,13 +130,9 @@ pub fn build(b: *std.Build) void {
     // Also define -DNDEBUG for non-Debug builds so QuickJS debug asserts are off.
     const qjs_flags: []const []const u8 = if (optimize == .Debug) &.{
         "-D_GNU_SOURCE",
-        "-DCONFIG_VERSION=\"0.8.0\"",
-        "-DCONFIG_BIGNUM",
         "-fno-sanitize=undefined",
     } else &.{
         "-D_GNU_SOURCE",
-        "-DCONFIG_VERSION=\"0.8.0\"",
-        "-DCONFIG_BIGNUM",
         "-DNDEBUG",
         "-fno-sanitize=undefined",
     };
@@ -149,8 +142,7 @@ pub fn build(b: *std.Build) void {
             "quickjs.c",
             "libregexp.c",
             "libunicode.c",
-            "cutils.c",
-            "libbf.c",
+            "dtoa.c",
         },
         .flags = qjs_flags,
     });

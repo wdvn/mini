@@ -287,6 +287,21 @@ pub const AgentLoop = struct {
     last_failure_reason: ?proto.FailureReason = null,
     last_act_usage: ?journal_mod.DeltaUsage = null,
     last_act_context_tokens: ?usize = null,
+    /// Measured `usage.input_tokens` of the most recent backend response. The
+    /// Layer 1 clearing trigger reads this instead of estimating, because the
+    /// provider already told us the exact size of the working set (§5.1).
+    last_measured_input_tokens: u64 = 0,
+    /// Cumulative tokens Layer 1 clearing has freed in this session (for /context).
+    clearing_tokens_freed: u64 = 0,
+    /// Number of clearing passes that actually rewrote the working set.
+    clearing_passes: usize = 0,
+    /// Layer 2: total oversized tool results shrunk this session + tokens freed.
+    micro_compact_shrunk: usize = 0,
+    micro_compact_tokens_freed: u64 = 0,
+    /// Layer 3 compaction breaker + counters (layered context proposal §7.5).
+    compaction_state: history_mod.compaction.State = .{},
+    /// Layer 4: how many `memory_write` calls this session has persisted.
+    memory_writes_this_session: usize = 0,
     /// LLM generation wall-clock for the current act (ms). Reported in the
     /// act_completed delta so latency needs no event-pairing on read.
     last_act_gen_ms: u64 = 0,
@@ -1732,6 +1747,15 @@ fn recordSkillLoaded(self: *AgentLoop, tool_name: []const u8, input_json: ?[]con
         return null;
     }
 
+    /// Public wrapper so `/compact` can drive the same summarizer path the
+    /// reactive compaction uses. Returns an owned slice, or an error when the
+    /// model produced no text block — which §7.5 treats as a failed compaction.
+    pub fn summarizeForCompaction(self: *AgentLoop, instruction: []const u8) ![]const u8 {
+        const summary = (try self.requestContextSummary(0, instruction)) orelse
+            return error.CompactionEmptySummary;
+        return summary;
+    }
+
     /// Performs context compaction (MemAct compaction) when model returns context limit error.
     pub fn compactContext(self: *AgentLoop, act_id: usize) !void {
         // PSEUDOCODE:
@@ -1776,6 +1800,240 @@ fn recordSkillLoaded(self: *AgentLoop, tool_name: []const u8, input_json: ?[]con
         // context that would not exist in State A anyway).
         if (self.config.post_compact_reinject and self.config.enable_structured_planning) {
             self.reinjectPostCompactContext(act_id);
+        }
+    }
+
+    /// Layer 1 (proposal §5): clear old tool-result contents when the measured
+    /// working set crosses `MINI_CLEARING_TRIGGER_TOKENS`.
+    ///
+    /// Runs before the request is built, so the model never pays for the tool
+    /// output it already consumed in an earlier turn. The `tool_use` record and
+    /// the pairing id stay intact; only the result text becomes a placeholder.
+    /// No-op unless `clearing_enabled` (default ON) or the trigger is not reached.
+    pub fn runProactiveClearing(self: *AgentLoop, act_id: usize) void {
+        if (!self.config.clearing_enabled) return;
+        if (self.last_measured_input_tokens == 0) return;
+
+        // PSEUDOCODE:
+        // 1. Build the clearing config from the resolved settings.
+        // 2. Bridge the MemAct TokenEstimator into the module's callback form.
+        // 3. Run the pass; if it freed nothing, stop here (cache untouched).
+        // 4. Accumulate session totals and journal the event so `/context` and
+        //    the metrics mirror can prove what was freed.
+        const clearing_mod = history_mod.clearing;
+        const cfg = clearing_mod.Config{
+            .enabled = self.config.clearing_enabled,
+            .trigger_tokens = self.config.clearing_trigger_tokens,
+            .threshold_ratio = self.config.clearing_threshold_ratio,
+            .effective_window = self.config.clearing_effective_window,
+            .keep_tool_uses = self.config.clearing_keep_tool_uses,
+            .clear_at_least = self.config.clearing_clear_at_least,
+            .exclude_tools = self.config.clearing_exclude_tools,
+        };
+        const Est = struct {
+            fn estimate(ctx: *anyopaque, text: []const u8) u64 {
+                const est: *tokens_mod.TokenEstimator = @ptrCast(@alignCast(ctx));
+                return @intCast(est.estimate(text));
+            }
+        };
+        const freed = clearing_mod.clearOldToolResults(
+            &self.history,
+            cfg,
+            self.last_measured_input_tokens,
+            .{ .ctx = @ptrCast(&self.token_estimator), .f = Est.estimate },
+        );
+        if (freed == 0) return;
+
+        self.clearing_tokens_freed += freed;
+        self.clearing_passes += 1;
+
+        if (self.journal) |*j| {
+            var desc_buf: [160]u8 = undefined;
+            const desc = std.fmt.bufPrint(&desc_buf, "Layer 1 clearing freed {d} tokens (input {d}, pass {d})", .{
+                freed, self.last_measured_input_tokens, self.clearing_passes,
+            }) catch "Layer 1 clearing freed tokens";
+            j.recordEvent(self.io, act_id, .context_cleared, desc) catch {};
+        }
+        if (!utils.isSubagent()) main.stderrPrint("[agent] Layer 1 clearing: freed ~{d} tokens (trigger {d}, measured input {d}).\n", .{
+            freed, clearing_mod.effectiveThreshold(cfg), self.last_measured_input_tokens,
+        });
+    }
+
+    /// Layer 2 (proposal §6): shrink *individual* oversized tool results that
+    /// the model can re-fetch. Distinct from Layer 1, which clears many old
+    /// results at once against a session-wide trigger: this one targets the
+    /// single 30k-token `Read` that dominates the window on its own.
+    ///
+    /// Runs after clearing (which may already have removed the body) and before
+    /// compaction. Re-fetchable tools only — an `Edit`/`Write` result describes a
+    /// mutation and cannot be reproduced by re-running, so it is left for Layer 3.
+    pub fn runMicroCompact(self: *AgentLoop, act_id: usize) void {
+        if (!self.config.micro_compact_enabled) return;
+
+        const mc = history_mod.microcompact;
+        const report = mc.shrinkOversizedToolResults(&self.history, .{
+            .enabled = true,
+            .tool_result_threshold = self.config.micro_compact_tool_result_threshold,
+            .min_age_turns = self.config.micro_compact_min_age_turns,
+        }, .{ .ctx = @ptrCast(&self.token_estimator), .f = struct {
+            fn f(ctx: *anyopaque, text: []const u8) u64 {
+                const e: *tokens_mod.TokenEstimator = @ptrCast(@alignCast(ctx));
+                return @intCast(e.estimate(text));
+            }
+        }.f });
+
+        if (report.shrunk == 0) return;
+
+        self.micro_compact_shrunk += report.shrunk;
+        self.micro_compact_tokens_freed += report.tokens_freed;
+
+        if (self.journal) |*j| {
+            var buf: [192]u8 = undefined;
+            const desc = std.fmt.bufPrint(&buf, "Layer 2 micro-compact: shrank {d} oversized result(s), ~{d} tokens freed", .{
+                report.shrunk, report.tokens_freed,
+            }) catch "Layer 2 micro-compact";
+            j.recordEvent(self.io, act_id, .context_micro_compacted, desc) catch {};
+        }
+        if (!utils.isSubagent()) main.stderrPrint(
+            "[agent] Layer 2 micro-compact: shrank {d} oversized tool result(s), freed ~{d} tokens.\n",
+            .{ report.shrunk, report.tokens_freed },
+        );
+    }
+
+    /// Layer 3 (proposal §7): decide whether this act should compact, and if so
+    /// return the summarizer request the caller must satisfy.
+    ///
+    /// This function only *decides*; it never calls the model and never mutates
+    /// history. The caller writes the summary (which costs a full LLM round-trip
+    /// and can fail), then reports back through `applyCompaction` /
+    /// `recordCompactionFailure`. Keeping the decision pure is what makes the
+    /// circuit breaker testable without a backend.
+    pub fn planProactiveCompaction(self: *AgentLoop, trigger: history_mod.compaction.Trigger) ?history_mod.compaction.Plan {
+        if (self.history.msgs.items.len < 4) return null;
+
+        const cfg = self.compactionConfig();
+        const st = &self.compaction_state;
+
+        if (!history_mod.compaction.shouldCompact(cfg, st, trigger, self.last_measured_input_tokens)) {
+            // Surface the trip exactly once, so a silent stop is impossible:
+            // "compaction stopped happening" must never be invisible.
+            if (st.tripped and trigger != .manual) {
+                if (!utils.isSubagent()) main.stderrPrint(
+                    "[agent] Compaction circuit breaker OPEN after {d} consecutive failures — auto-compaction disabled for this session. Use /compact to force.\n",
+                    .{cfg.max_consecutive_failures},
+                );
+            }
+            return null;
+        }
+
+        const est = struct {
+            fn f(ctx: *anyopaque, text: []const u8) u64 {
+                const e: *tokens_mod.TokenEstimator = @ptrCast(@alignCast(ctx));
+                return @intCast(e.estimate(text));
+            }
+        }.f;
+
+        const plan = history_mod.compaction.planCompaction(&self.history, cfg, est, @ptrCast(&self.token_estimator));
+        if (plan.dropped == 0) return null;
+        return plan;
+    }
+
+    /// Resolve the Layer 3 config from the resolved settings.
+    pub fn compactionConfig(self: *const AgentLoop) history_mod.compaction.Config {
+        return .{
+            .enabled = self.config.compaction_enabled,
+            .threshold_ratio = self.config.ctx_compact_threshold,
+            .effective_window = self.config.context_window,
+            .keep_recent_tokens = self.config.compaction_keep_recent_tokens,
+            .keep_recent_min_turns = self.config.compaction_keep_recent_min_turns,
+            .summary_max_tokens = self.config.compaction_summary_max_tokens,
+            .max_consecutive_failures = self.config.compaction_max_consecutive_failures,
+        };
+    }
+
+    /// The summary prompt. A custom instruction **replaces** the default
+    /// entirely — never appends — because a user who supplies an instruction is
+    /// describing what to keep, and the default's "keep everything" list would
+    /// drown that out (§7.3).
+    pub fn compactionInstruction(self: *const AgentLoop, out: *std.ArrayList(u8)) !void {
+        const custom = self.config.compaction_custom_instruction;
+        if (std.mem.trim(u8, custom, " \t\r\n").len > 0) {
+            try out.appendSlice(self.alloc, custom);
+            return;
+        }
+        try out.appendSlice(self.alloc,
+            \\Summarize the conversation so far so work can continue in a fresh context window.
+            \\Do not call any tools. Write only the summary.
+            \\
+            \\Keep: current goal, active plan status, key decisions and why,
+            \\failing tests and the current error, files currently being edited,
+            \\user messages that are still binding, what was tried and what failed.
+            \\
+            \\Drop: verbatim tool output that can be re-fetched, redundant reasoning.
+            \\
+            \\End with a section "User messages (verbatim)" copying binding user instructions.
+        );
+    }
+
+    /// Record a successful compaction and rewrite history around the boundary.
+    pub fn applyCompaction(self: *AgentLoop, act_id: usize, plan: history_mod.compaction.Plan, summary: []const u8) !void {
+        const summary_tokens: u64 = @intCast(self.token_estimator.estimate(summary));
+        const cfg = self.compactionConfig();
+
+        if (!history_mod.compaction.summaryWithinCap(cfg, summary_tokens)) {
+            // §7.5: an oversized summary is a failure, not a bigger context.
+            _ = self.recordCompactionFailure(act_id, "summary exceeded cap");
+            return error.CompactionSummaryTooLarge;
+        }
+
+        const before = self.last_measured_input_tokens;
+        try history_mod.compact.compactAtBoundary(&self.history, plan.tail_start, summary);
+        self.last_measured_input_tokens = 0; // re-measure on the next response
+        self.compaction_state.recordSuccess(summary_tokens);
+        self.compaction_state.last_input_before = before;
+
+        if (self.journal) |*j| {
+            var buf: [192]u8 = undefined;
+            const desc = std.fmt.bufPrint(&buf, "Layer 3 compacted: dropped {d} msgs, kept {d} turns, summary {d} tok (input before {d})", .{
+                plan.dropped, plan.kept_turns, summary_tokens, before,
+            }) catch "Layer 3 compacted";
+            j.recordEvent(self.io, act_id, .context_compacted, desc) catch {};
+        }
+        if (!utils.isSubagent()) main.stderrPrint(
+            "[agent] Layer 3 compaction: dropped {d} messages, kept {d} turns verbatim, summary {d} tokens.\n",
+            .{ plan.dropped, plan.kept_turns, summary_tokens },
+        );
+    }
+
+    /// Record a failed compaction attempt; returns true if the breaker tripped.
+    pub fn recordCompactionFailure(self: *AgentLoop, act_id: usize, reason: []const u8) bool {
+        const cfg = self.compactionConfig();
+        const tripped = self.compaction_state.recordFailure(cfg.max_consecutive_failures);
+        if (self.journal) |*j| {
+            var buf: [192]u8 = undefined;
+            const desc = std.fmt.bufPrint(&buf, "Layer 3 compaction failed ({d}/{d}): {s}", .{
+                self.compaction_state.consecutive_failures, cfg.max_consecutive_failures, reason,
+            }) catch "Layer 3 compaction failed";
+            j.recordEvent(self.io, act_id, .context_compacted, desc) catch {};
+        }
+        if (tripped) {
+            if (!utils.isSubagent()) main.stderrPrint(
+                "[agent] Compaction circuit breaker TRIPPED after {d} failures: {s}. Auto-compaction is now disabled; history is left untouched.\n",
+                .{ cfg.max_consecutive_failures, reason },
+            );
+        }
+        return tripped;
+    }
+
+    /// Layer 4: count a persisted memory write.
+    pub fn recordMemoryWrite(self: *AgentLoop, act_id: usize, kind: []const u8) void {
+        self.memory_writes_this_session += 1;
+        if (self.journal) |*j| {
+            var buf: [128]u8 = undefined;
+            const desc = std.fmt.bufPrint(&buf, "memory_write accepted ({s}, {d}/{d} this session)", .{
+                kind, self.memory_writes_this_session, self.config.memory_max_writes_per_session,
+            }) catch "memory_write accepted";
+            j.recordEvent(self.io, act_id, .memory_written, desc) catch {};
         }
     }
 

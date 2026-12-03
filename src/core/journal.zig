@@ -62,6 +62,18 @@ pub const ActEventType = enum {
     skill_loaded,
     /// Plan/skill/task context re-injected after MemAct compaction.
     post_compact_reinject,
+    /// Layer 1 proactive clearing rewrote old tool-result contents. Carries the
+    /// freed token count in the description so `/context` can report it without
+    /// a separate counter column.
+    context_cleared,
+    /// Layer 2 micro-compact shrank one or more oversized tool results.
+    context_micro_compacted,
+    /// Layer 3 compaction replaced the pre-boundary region with a summary.
+    /// Carries before/after input tokens plus the summary size so §11 metrics
+    /// can be computed from the journal alone.
+    context_compacted,
+    /// Layer 4 memory policy accepted a `memory_write` (add or dedup-update).
+    memory_written,
     /// Act generation latency exceeded slow turn threshold.
     act_generation_slow,
     /// A conversational turn opened: carries the user prompt and its turn index.

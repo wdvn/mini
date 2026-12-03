@@ -60,6 +60,7 @@ pub const process_manager = @import("runtime/process_manager.zig");
 pub const graph_mod = @import("lib/graph.zig");
 pub const graph_store_mod = @import("core/memact/graph_store.zig");
 pub const tokens_mod = @import("core/memact/tokens.zig");
+pub const policy_mod = @import("core/memact/policy.zig");
 pub const media_lib = @import("lib/media.zig");
 pub const media_protocol = @import("core/media_protocol.zig");
 pub const media_gen_tool = @import("tools/media_gen.zig");
@@ -735,6 +736,9 @@ test {
     _ = @import("core/history/types.zig");
     _ = @import("core/history/append.zig");
     _ = @import("core/history/compact.zig");
+    _ = @import("core/history/clearing.zig");
+    _ = @import("core/history/microcompact.zig");
+    _ = @import("core/history/compaction.zig");
     _ = @import("core/history/compat.zig");
     _ = @import("backends/adaptive.zig");
     _ = @import("backends/protocols/mod.zig");
@@ -749,6 +753,7 @@ test {
     _ = @import("core/config/dotenv.zig");
     _ = @import("core/config/resolvers.zig");
     _ = @import("core/memact/tokens.zig");
+    _ = @import("core/memact/policy.zig");
     _ = @import("core/memact/store.zig");
     _ = @import("core/memact/graph_store.zig");
     _ = @import("core/memact/bm25.zig");

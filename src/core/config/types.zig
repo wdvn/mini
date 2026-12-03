@@ -129,6 +129,65 @@ pub const Config = struct {
     /// Automatically learn and persist frequent tool transitions (N >= 3).
     memact_pg_auto_populate: bool = true,
 
+    // History
+    /// Layer 1 proactive tool-result clearing (off by default; opt-in).
+    clearing_enabled: bool = true,
+    /// Absolute input-token ceiling that arms clearing. 0 disables the
+    /// absolute arm, leaving only `clearing_threshold_ratio`.
+    clearing_trigger_tokens: u64 = 0,
+    /// Fraction of the context window that arms clearing. The smaller of this
+    /// and the absolute arm wins, so a small window clears earlier.
+    ///
+    /// 0.55 leaves room for the tool result that triggered the measure to be
+    /// re-fetched before Layer 3 (0.80) and the MemAct guard (0.85) fire, so no
+    /// two passes collapse into the same act (§12 ordering).
+    clearing_threshold_ratio: f32 = 0.55,
+    /// Window used to interpret `clearing_threshold_ratio`. 0 means "derive
+    /// from `context_window`".
+    clearing_effective_window: u64 = 0,
+    /// Most-recent tool results that always survive a clearing pass.
+    clearing_keep_tool_uses: usize = 3,
+    /// Minimum tokens a single clearing pass must free, else it is a no-op.
+    clearing_clear_at_least: u64 = 5_000,
+    /// Comma-separated tool names whose results are never cleared.
+    clearing_exclude_tools: []const u8 = "memory_write,plan_update,compact",
+
+    // Layer 2 — micro-compact (layered context proposal §6)
+    /// Layer 2 micro-compaction. Off by default (opt-in).
+    micro_compact_enabled: bool = true,
+    /// A single tool result above this many tokens is a shrink candidate.
+    micro_compact_tool_result_threshold: u64 = 8_000,
+    /// The result must have aged this many user turns without re-request.
+    micro_compact_min_age_turns: usize = 3,
+
+    // Layer 3 — compaction (layered context proposal §7)
+    /// Layer 3 compaction. Off by default until the §11 experiment is run.
+    compaction_enabled: bool = true,
+    /// Layer 3 shares the single `ctx_compact_threshold` ratio with MemAct.
+    /// No parallel absolute-token field: it always lost to the ratio arm (min
+    /// of 150_000 vs 0.80 * 128_000 = 102_400), so it only ever added a second
+    /// knob that had to be kept in sync with `context_window`.
+    /// Tokens of tail kept verbatim after the boundary.
+    compaction_keep_recent_tokens: u64 = 20_000,
+    /// Never compact below this many recent turns.
+    compaction_keep_recent_min_turns: usize = 3,
+    /// Hard cap on the summary itself.
+    compaction_summary_max_tokens: u64 = 8_000,
+    /// Consecutive failed compactions before the breaker disables auto mode.
+    compaction_max_consecutive_failures: usize = 3,
+    /// Replaces the default summary prompt entirely (empty = use default).
+    compaction_custom_instruction: []const u8 = "",
+    /// Opt-in cheaper summarizer; defaults off because a weak summary ruins long tasks.
+    compaction_cheap_summarizer: bool = false,
+
+    // Layer 4 — memory policy (layered context proposal §8)
+    /// Per-entry memory token cap.
+    memory_max_entry_tokens: u64 = 800,
+    /// Per-session memory write cap.
+    memory_max_writes_per_session: usize = 10,
+    /// Similarity above which a write updates instead of adding.
+    memory_dedup_similarity: f32 = 0.90,
+
     // Budget Limits
     budget_max_tokens: usize,
 
@@ -315,6 +374,16 @@ pub const JsonConfig = struct {
     memact_pg_h: ?u32 = null,
     memact_pg_w: ?u32 = null,
     memact_pg_auto_populate: ?bool = null,
+    // Layer 2 — micro-compact
+    micro_compact_enabled: ?bool = null,
+    micro_compact_tool_result_threshold: ?u64 = null,
+    micro_compact_min_age_turns: ?usize = null,
+    // History clearing
+    clearing_enabled: ?bool = null,
+    clearing_trigger_tokens: ?u64 = null,
+    clearing_keep_tool_uses: ?usize = null,
+    clearing_clear_at_least: ?u64 = null,
+    clearing_exclude_tools: ?[]const u8 = null,
     // Budget Limits
     budget_max_tokens: ?usize = null,
     // Execution & Action Loop Limits

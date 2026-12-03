@@ -39,6 +39,7 @@ const http_tool = @import("../tools/http.zig");
 const subagent = @import("../tools/subagent.zig");
 const batch_subagent = @import("../tools/batch_subagent.zig");
 const compress = @import("../tools/compress.zig");
+const memory_tool = @import("../tools/memory.zig");
 const artifact_tool = @import("../tools/artifact.zig");
 const session_diag = @import("../tools/session_diagnostics.zig");
 const media_gen_tool = @import("../tools/media_gen.zig");
@@ -112,6 +113,7 @@ fn executeToolInternal(alloc: Allocator, io: std.Io, name: []const u8, input_jso
     if (std.mem.eql(u8, name, "artifact_read")) return artifact_tool.readTool(alloc, io, input_json);
     if (std.mem.eql(u8, name, "artifact_list")) return artifact_tool.listTool(alloc, io, input_json);
     if (std.mem.eql(u8, name, "compress_done")) return compress.compressDoneTool(alloc, io, input_json);
+    if (std.mem.eql(u8, name, "memory_write")) return memory_tool.memoryWriteTool(alloc, io, input_json);
     if (std.mem.eql(u8, name, "session_diagnostics")) return session_diag.executeTool(alloc, io, input_json);
     if (std.mem.eql(u8, name, "generate_image")) return media_gen_tool.generateImageTool(alloc, io, input_json);
     if (std.mem.eql(u8, name, "generate_video")) return media_gen_tool.generateVideoTool(alloc, io, input_json);
@@ -300,6 +302,13 @@ pub const definitions = [_]proto.ToolDefinition{
         ,
     },
     .{
+        .name = "memory_write",
+        .description = "Persist ONE durable fact worth surviving this session: an architecture decision and why, a binding user constraint, a failing-test pattern, or an important file path. The harness applies dedup, a per-entry token cap, and a per-session write cap. Do NOT write verbatim tool output, temporary reasoning, or anything containing credentials/keys.",
+        .input_schema_json =
+        \\{"type":"object","properties":{"content":{"type":"string","description":"The fact to remember, self-contained (a future reader has no access to this conversation)."},"kind":{"type":"string","description":"Optional label: decision|constraint|failing_test|file_state."}},"required":["content"]}
+        ,
+    },
+    .{
         .name = "skills",
         .description = "Inspect available skills (from ~/.mini/skills and .agent/skills) and tools. operation=\"list\" lists all, operation=\"detail\" with name=<skill|tool> shows details. Optional file_path loads sub-resources (references/, templates/, scripts/). Skills are directories containing SKILL.md with YAML frontmatter.",
         .input_schema_json =
@@ -374,7 +383,7 @@ const core_tools = [_][]const u8{
     "file_edit",      "http_request",        "invoke_subagent",
     "batch_invoke_subagents", "skills",      "session_diagnostics",
     "artifact_write", "artifact_read",       "artifact_list",
-    "compress_done",
+    "compress_done",  "memory_write",
     "generate_image", "generate_video",      "image_attach",
 };
 
@@ -386,7 +395,7 @@ const core_tools = [_][]const u8{
 const essential_tools = [_][]const u8{
     "bash",       "file_write", "file_edit",
     "http_request", "skills",   "tool_search",
-    "compress_done", "invoke_subagent",
+    "compress_done", "invoke_subagent", "memory_write",
 };
 
 /// Built-in tools that are hidden until promoted.

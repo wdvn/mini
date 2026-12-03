@@ -181,6 +181,41 @@ pub fn planPhaseCompression(self: *const History, keep_head: usize, keep_tail: u
 /// Phase compression (issue #11 / #50): keep the active turn's user prompt and
 /// an aligned tail of the last `keep_tail` messages, replacing dropped prior/middle
 /// messages with a single `[Phase Summary]` user message.
+/// Layer 3 boundary compaction (proposal §7.2).
+///
+/// Unlike `compressPhase`, the boundary is **given**, not re-derived: the caller
+/// already ran `compaction.planCompaction`, which applies the turn/token floors
+/// and the snap-to-user-turn rule. Re-planning here would let a second, different
+/// boundary be chosen and break the §12 acceptance criterion that the verbatim
+/// tail after the boundary is byte-identical before and after compaction.
+///
+/// Layout produced:
+///     [summary (.user, .summarized)] [boundary..n verbatim]
+///
+/// The original prompt is *inside* the verbatim tail when the plan anchored on
+/// it, so it survives untouched.
+pub fn compactAtBoundary(self: *History, boundary: usize, summary: []const u8) !void {
+    const n = self.msgs.items.len;
+    if (boundary == 0 or boundary > n) return;
+
+    const summary_copy = try self.alloc.dupe(u8, summary);
+    errdefer self.alloc.free(summary_copy);
+    const blocks = try self.alloc.alloc(proto.ContentBlock, 1);
+    errdefer self.alloc.free(blocks);
+    blocks[0] = .{ .text = summary_copy };
+    const sum_msg = proto.Message{ .role = .user, .content = blocks, .tier = .summarized };
+
+    // Free only what is being replaced by the summary.
+    for (self.msgs.items[0..boundary]) |msg| types.History.freeContentBlocks(self.alloc, msg.content);
+
+    // Shift the verbatim tail left by one slot to make room for the summary.
+    const tail_len = n - boundary;
+    std.mem.copyForwards(proto.Message, self.msgs.items[1 .. 1 + tail_len], self.msgs.items[boundary..n]);
+    self.msgs.items[0] = sum_msg;
+    self.msgs.items.len = 1 + tail_len;
+    self.active_turn_start = 1;
+}
+
 pub fn compressPhase(self: *History, keep_head: usize, keep_tail: usize, summary: []const u8) !void {
     const n = self.msgs.items.len;
     const plan = planPhaseCompression(self, keep_head, keep_tail);
@@ -220,4 +255,95 @@ pub fn compressPhase(self: *History, keep_head: usize, keep_tail: usize, summary
 
     const kept_head: usize = if (plan.keep_anchor != null) 1 else 0;
     if (!utils.isSubagent()) main.stderrPrint("\n[history] compressPhase: kept {d} head + summary + {d} tail, dropped {d} raw messages.\n", .{ kept_head, tail_len, plan.dropped_count });
+}
+
+// ---------------------------------------------------------------------------
+// Layer 3 boundary compaction tests (proposal §12 acceptance criteria)
+// ---------------------------------------------------------------------------
+
+const clearing_mod = @import("clearing.zig");
+const compaction_mod = @import("compaction.zig");
+
+fn p2Est(ctx: *anyopaque, text: []const u8) u64 {
+    _ = ctx;
+    return @intCast(text.len / 4);
+}
+
+fn p2BuildTurns(h: *History, alloc: std.mem.Allocator, turns: usize, body_len: usize) !void {
+    var t: usize = 0;
+    while (t < turns) : (t += 1) {
+        const u_text = try std.fmt.allocPrint(alloc, "user turn number {d}", .{t});
+        const ub = try alloc.alloc(proto.ContentBlock, 1);
+        ub[0] = .{ .text = u_text };
+        try h.msgs.append(alloc, .{ .role = .user, .content = ub });
+
+        const padded = try alloc.alloc(u8, body_len);
+        @memset(padded, 'x');
+        const prefix = try std.fmt.allocPrint(alloc, "assistant turn {d} ", .{t});
+        @memcpy(padded[0..prefix.len], prefix);
+        alloc.free(prefix);
+        const ab = try alloc.alloc(proto.ContentBlock, 1);
+        ab[0] = .{ .text = padded };
+        try h.msgs.append(alloc, .{ .role = .assistant, .content = ab });
+    }
+}
+
+test "§12: the verbatim tail is byte-identical before and after boundary compaction" {
+    const alloc = std.testing.allocator;
+    var h = History.init(alloc);
+    defer h.deinit();
+    try p2BuildTurns(&h, alloc, 8, 200);
+
+    const cfg = compaction_mod.Config{ .keep_recent_min_turns = 3, .keep_recent_tokens = 0, .summary_max_tokens = 8_000 };
+    const plan = compaction_mod.planCompaction(&h, cfg, p2Est, undefined);
+    try std.testing.expect(plan.dropped > 0);
+
+    // Snapshot every surviving message's text, msg by msg.
+    const tail_snapshot = h.msgs.items[plan.tail_start..];
+    const tail_msgs = try alloc.dupe(proto.Message, tail_snapshot);
+    defer alloc.free(tail_msgs);
+    const texts = try alloc.alloc([]const u8, tail_msgs.len);
+    defer alloc.free(texts);
+    for (tail_msgs, 0..) |msg, i| {
+        try std.testing.expect(msg.content.len == 1);
+        try std.testing.expect(msg.content[0] == .text);
+        texts[i] = msg.content[0].text;
+    }
+
+    try compactAtBoundary(&h, plan.tail_start, "SUMMARY REPLACING THE HEAD");
+
+    // Layout: [summary][verbatim tail...]
+    try std.testing.expectEqual(@as(usize, 1) + tail_msgs.len, h.msgs.items.len);
+    for (texts, 0..) |want, i| {
+        const msg = h.msgs.items[1 + i];
+        try std.testing.expectEqual(tail_msgs[i].role, msg.role);
+        try std.testing.expect(msg.content.len == 1);
+        try std.testing.expect(msg.content[0] == .text);
+        try std.testing.expectEqualStrings(want, msg.content[0].text);
+    }
+}
+
+test "§12: boundary compaction replaces the head with one summarized user message" {
+    const alloc = std.testing.allocator;
+    var h = History.init(alloc);
+    defer h.deinit();
+    try p2BuildTurns(&h, alloc, 6, 100);
+
+    try compactAtBoundary(&h, 4, "the summary");
+
+    try std.testing.expect(h.msgs.items[0].role == .user);
+    try std.testing.expect(h.msgs.items[0].tier != null);
+    try std.testing.expect(h.msgs.items[0].tier.? == .summarized);
+    try std.testing.expectEqualStrings("the summary", h.msgs.items[0].content[0].text);
+}
+
+test "boundary compaction is a no-op at boundary 0" {
+    const alloc = std.testing.allocator;
+    var h = History.init(alloc);
+    defer h.deinit();
+    try p2BuildTurns(&h, alloc, 3, 50);
+
+    const len_before = h.msgs.items.len;
+    try compactAtBoundary(&h, 0, "nope");
+    try std.testing.expectEqual(len_before, h.msgs.items.len);
 }

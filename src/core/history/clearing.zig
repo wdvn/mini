@@ -26,8 +26,12 @@ pub const default_exclude_tools = "memory_write,plan_update,compact";
 
 pub const Config = struct {
     enabled: bool = false,
-    /// Measured input tokens that arm clearing.
-    trigger_tokens: u64 = 100_000,
+    /// Absolute input-token ceiling that arms clearing. 0 disables it.
+    trigger_tokens: u64 = 0,
+    /// Fraction of `effective_window` that arms clearing. 0 disables it.
+    threshold_ratio: f32 = 0.55,
+    /// Window used to interpret `threshold_ratio`.
+    effective_window: u64 = 128_000,
     /// Number of most-recent tool results that always survive.
     keep_tool_uses: usize = 3,
     /// Minimum tokens a single pass must free, else the pass is a no-op.
@@ -35,6 +39,20 @@ pub const Config = struct {
     /// Comma-separated tool names whose results are never cleared.
     exclude_tools: []const u8 = default_exclude_tools,
 };
+
+/// The threshold actually in force. Ratio and absolute are both honoured; the
+/// smaller wins so a small window clears earlier than the absolute number says.
+pub fn effectiveThreshold(cfg: Config) u64 {
+    const ratio_arm: u64 = if (cfg.threshold_ratio > 0 and cfg.effective_window > 0)
+        @intFromFloat(@as(f64, cfg.threshold_ratio) * @as(f64, @floatFromInt(cfg.effective_window)))
+    else
+        0;
+    const abs_arm: u64 = cfg.trigger_tokens;
+
+    if (ratio_arm == 0) return abs_arm;
+    if (abs_arm == 0) return ratio_arm;
+    return @min(abs_arm, ratio_arm);
+}
 
 /// Token estimator callback, kept as a function pointer so this module never
 /// depends on the MemAct tokenizer (and stays trivially unit-testable).
@@ -72,7 +90,7 @@ pub fn isExcluded(list: []const u8, name: []const u8) bool {
 /// 4. Return the tokens freed.
 pub fn clearOldToolResults(self: *History, cfg: Config, input_tokens: u64, est: Estimator) u64 {
     if (!cfg.enabled) return 0;
-    if (input_tokens < cfg.trigger_tokens) return 0;
+    if (input_tokens < effectiveThreshold(cfg)) return 0;
     if (self.msgs.items.len < 4) return 0;
 
     var protected = std.StringHashMap(void).init(self.alloc);
@@ -215,6 +233,7 @@ test "clearing is a no-op when disabled or below trigger" {
 
     cfg.enabled = true;
     cfg.trigger_tokens = 100_000;
+    cfg.threshold_ratio = 0;
     try testing.expectEqual(@as(u64, 0), clearOldToolResults(&h, cfg, 99_999, testEst()));
 }
 
@@ -223,7 +242,7 @@ test "keeps the most recent N tool results untouched" {
     var h = try buildHistory(alloc, 6);
     defer h.deinit();
 
-    const cfg = Config{ .enabled = true, .trigger_tokens = 0, .keep_tool_uses = 3, .clear_at_least = 1 };
+    const cfg = Config{ .enabled = true, .trigger_tokens = 0, .threshold_ratio = 0, .keep_tool_uses = 3, .clear_at_least = 1 };
     const freed = clearOldToolResults(&h, cfg, 1, testEst());
     try testing.expect(freed > 0);
 
@@ -244,7 +263,7 @@ test "clear_at_least floor makes a small pass a no-op" {
     var h = try buildHistory(alloc, 2);
     defer h.deinit();
 
-    const cfg = Config{ .enabled = true, .trigger_tokens = 0, .keep_tool_uses = 0, .clear_at_least = 1_000_000 };
+    const cfg = Config{ .enabled = true, .trigger_tokens = 0, .threshold_ratio = 0, .keep_tool_uses = 0, .clear_at_least = 1_000_000 };
     try testing.expectEqual(@as(u64, 0), clearOldToolResults(&h, cfg, 1, testEst()));
     for (h.msgs.items) |msg| {
         for (msg.content) |block| {
@@ -259,7 +278,7 @@ test "second pass frees nothing because placeholders are marked" {
     var h = try buildHistory(alloc, 6);
     defer h.deinit();
 
-    const cfg = Config{ .enabled = true, .trigger_tokens = 0, .keep_tool_uses = 1, .clear_at_least = 1 };
+    const cfg = Config{ .enabled = true, .trigger_tokens = 0, .threshold_ratio = 0, .keep_tool_uses = 1, .clear_at_least = 1 };
     try testing.expect(clearOldToolResults(&h, cfg, 1, testEst()) > 0);
     try testing.expectEqual(@as(u64, 0), clearOldToolResults(&h, cfg, 1, testEst()));
 }
@@ -269,7 +288,7 @@ test "tool_use records are never cleared" {
     var h = try buildHistory(alloc, 6);
     defer h.deinit();
 
-    const cfg = Config{ .enabled = true, .trigger_tokens = 0, .keep_tool_uses = 3, .clear_at_least = 1 };
+    const cfg = Config{ .enabled = true, .trigger_tokens = 0, .threshold_ratio = 0, .keep_tool_uses = 3, .clear_at_least = 1 };
     _ = clearOldToolResults(&h, cfg, 1, testEst());
 
     // The tool_use record must survive verbatim: the model still needs to know
@@ -311,7 +330,7 @@ test "allowlisted tool results are never cleared" {
     }
 
     // keep_tool_uses = 1 protects only the newest (toolu_5, allowlisted anyway).
-    const cfg = Config{ .enabled = true, .trigger_tokens = 0, .keep_tool_uses = 1, .clear_at_least = 1 };
+    const cfg = Config{ .enabled = true, .trigger_tokens = 0, .threshold_ratio = 0, .keep_tool_uses = 1, .clear_at_least = 1 };
     try testing.expect(clearOldToolResults(&h, cfg, 1, testEst()) > 0);
 
     var cleared_bash: usize = 0;

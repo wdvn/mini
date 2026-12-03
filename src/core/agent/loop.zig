@@ -1824,6 +1824,8 @@ fn recordSkillLoaded(self: *AgentLoop, tool_name: []const u8, input_json: ?[]con
         const cfg = clearing_mod.Config{
             .enabled = self.config.clearing_enabled,
             .trigger_tokens = self.config.clearing_trigger_tokens,
+            .threshold_ratio = self.config.clearing_threshold_ratio,
+            .effective_window = self.config.clearing_effective_window,
             .keep_tool_uses = self.config.clearing_keep_tool_uses,
             .clear_at_least = self.config.clearing_clear_at_least,
             .exclude_tools = self.config.clearing_exclude_tools,
@@ -1853,7 +1855,7 @@ fn recordSkillLoaded(self: *AgentLoop, tool_name: []const u8, input_json: ?[]con
             j.recordEvent(self.io, act_id, .context_cleared, desc) catch {};
         }
         if (!utils.isSubagent()) main.stderrPrint("[agent] Layer 1 clearing: freed ~{d} tokens (trigger {d}, measured input {d}).\n", .{
-            freed, self.config.clearing_trigger_tokens, self.last_measured_input_tokens,
+            freed, clearing_mod.effectiveThreshold(cfg), self.last_measured_input_tokens,
         });
     }
 
@@ -1940,9 +1942,8 @@ fn recordSkillLoaded(self: *AgentLoop, tool_name: []const u8, input_json: ?[]con
     pub fn compactionConfig(self: *const AgentLoop) history_mod.compaction.Config {
         return .{
             .enabled = self.config.compaction_enabled,
-            .trigger_tokens = self.config.compaction_trigger_tokens,
-            .threshold_ratio = self.config.compaction_threshold_ratio,
-            .effective_window = self.config.compaction_effective_window,
+            .threshold_ratio = self.config.ctx_compact_threshold,
+            .effective_window = self.config.context_window,
             .keep_recent_tokens = self.config.compaction_keep_recent_tokens,
             .keep_recent_min_turns = self.config.compaction_keep_recent_min_turns,
             .summary_max_tokens = self.config.compaction_summary_max_tokens,

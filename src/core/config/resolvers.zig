@@ -160,6 +160,8 @@ pub const LoopAndExecutionSettings = struct {
     // Layer 1 clearing
     clearing_enabled: bool,
     clearing_trigger_tokens: u64,
+    clearing_threshold_ratio: f32,
+    clearing_effective_window: u64,
     clearing_keep_tool_uses: usize,
     clearing_clear_at_least: u64,
     clearing_exclude_tools: []const u8,
@@ -169,9 +171,6 @@ pub const LoopAndExecutionSettings = struct {
     micro_compact_min_age_turns: usize,
     // Layer 3 — compaction
     compaction_enabled: bool,
-    compaction_trigger_tokens: u64,
-    compaction_threshold_ratio: f32,
-    compaction_effective_window: u64,
     compaction_keep_recent_tokens: u64,
     compaction_keep_recent_min_turns: usize,
     compaction_summary_max_tokens: u64,
@@ -197,7 +196,9 @@ pub fn resolveLoopAndExecutionSettings(env_map: *const std.process.Environ.Map) 
     return .{
         // Default ON (layered context proposal §13 rollout); only an explicit "0"/"false" disables.
         .clearing_enabled = if (env_map.get("MINI_CLEARING_ENABLED")) |v| (std.mem.eql(u8, v, "0") == false and std.mem.eql(u8, v, "false") == false) else true,
-        .clearing_trigger_tokens = if (env_map.get("MINI_CLEARING_TRIGGER_TOKENS")) |s| std.fmt.parseInt(u64, s, 10) catch 100_000 else 100_000,
+        .clearing_trigger_tokens = if (env_map.get("MINI_CLEARING_TRIGGER_TOKENS")) |s| std.fmt.parseInt(u64, s, 10) catch 0 else 0,
+        .clearing_threshold_ratio = if (env_map.get("MINI_CLEARING_THRESHOLD_RATIO")) |s| std.fmt.parseFloat(f32, s) catch 0.55 else 0.55,
+        .clearing_effective_window = if (env_map.get("MINI_CLEARING_EFFECTIVE_WINDOW")) |s| std.fmt.parseInt(u64, s, 10) catch 0 else 0,
         .clearing_keep_tool_uses = if (env_map.get("MINI_CLEARING_KEEP_TOOL_USES")) |s| std.fmt.parseInt(usize, s, 10) catch 3 else 3,
         .clearing_clear_at_least = if (env_map.get("MINI_CLEARING_CLEAR_AT_LEAST")) |s| std.fmt.parseInt(u64, s, 10) catch 5_000 else 5_000,
         .clearing_exclude_tools = env_map.get("MINI_CLEARING_EXCLUDE_TOOLS") orelse "memory_write,plan_update,compact",
@@ -207,9 +208,7 @@ pub fn resolveLoopAndExecutionSettings(env_map: *const std.process.Environ.Map) 
         .micro_compact_min_age_turns = if (env_map.get("MINI_MICRO_COMPACT_MIN_AGE_TURNS")) |v| std.fmt.parseInt(usize, v, 10) catch 3 else 3,
         // Default ON (layered context proposal §13 rollout); only an explicit "0"/"false" disables.
         .compaction_enabled = if (env_map.get("MINI_COMPACTION_ENABLED")) |v| (std.mem.eql(u8, v, "0") == false and std.mem.eql(u8, v, "false") == false) else true,
-        .compaction_trigger_tokens = if (env_map.get("MINI_COMPACTION_TRIGGER_TOKENS")) |v| std.fmt.parseInt(u64, v, 10) catch 150_000 else 150_000,
-        .compaction_threshold_ratio = if (env_map.get("MINI_COMPACTION_THRESHOLD_RATIO")) |v| std.fmt.parseFloat(f32, v) catch 0.80 else 0.80,
-        .compaction_effective_window = if (env_map.get("MINI_COMPACTION_EFFECTIVE_WINDOW")) |v| std.fmt.parseInt(u64, v, 10) catch 128_000 else 128_000,
+        // 0 means "derive from context_window" — resolved below, once the window is known.
         .compaction_keep_recent_tokens = if (env_map.get("MINI_COMPACTION_KEEP_RECENT_TOKENS")) |v| std.fmt.parseInt(u64, v, 10) catch 20_000 else 20_000,
         .compaction_keep_recent_min_turns = if (env_map.get("MINI_COMPACTION_KEEP_RECENT_MIN_TURNS")) |v| std.fmt.parseInt(usize, v, 10) catch 3 else 3,
         .compaction_summary_max_tokens = if (env_map.get("MINI_COMPACTION_SUMMARY_MAX_TOKENS")) |v| std.fmt.parseInt(u64, v, 10) catch 8_000 else 8_000,
@@ -429,6 +428,12 @@ pub fn applyBackendAndMemActToConfig(
     };
     cfg.memact_enabled = m.enabled;
     cfg.context_window = m.context_window;
+    // Derive every ratio-interpreted threshold from the one window we actually
+    // know. Without this `clearing_effective_window` stayed at its literal 128k
+    // default while `context_window` could be 200k (Anthropic), and the two
+    // silently disagreed. Layer 3 no longer needs an entry here: it reads
+    // `ctx_compact_threshold` against `context_window` directly.
+    if (cfg.clearing_effective_window == 0) cfg.clearing_effective_window = m.context_window;
     cfg.ctx_safety_margin = m.ctx_safety_margin;
     cfg.ctx_compact_threshold = m.ctx_compact_threshold;
     cfg.memact_top_k = m.top_k;
@@ -467,9 +472,6 @@ pub fn applyLoopAndSessionToConfig(
     cfg.micro_compact_tool_result_threshold = l.micro_compact_tool_result_threshold;
     cfg.micro_compact_min_age_turns = l.micro_compact_min_age_turns;
     cfg.compaction_enabled = l.compaction_enabled;
-    cfg.compaction_trigger_tokens = l.compaction_trigger_tokens;
-    cfg.compaction_threshold_ratio = l.compaction_threshold_ratio;
-    cfg.compaction_effective_window = l.compaction_effective_window;
     cfg.compaction_keep_recent_tokens = l.compaction_keep_recent_tokens;
     cfg.compaction_keep_recent_min_turns = l.compaction_keep_recent_min_turns;
     cfg.compaction_summary_max_tokens = l.compaction_summary_max_tokens;

@@ -132,8 +132,19 @@ pub const Config = struct {
     // History
     /// Layer 1 proactive tool-result clearing (off by default; opt-in).
     clearing_enabled: bool = true,
-    /// Measured input tokens that arm clearing.
-    clearing_trigger_tokens: u64 = 100_000,
+    /// Absolute input-token ceiling that arms clearing. 0 disables the
+    /// absolute arm, leaving only `clearing_threshold_ratio`.
+    clearing_trigger_tokens: u64 = 0,
+    /// Fraction of the context window that arms clearing. The smaller of this
+    /// and the absolute arm wins, so a small window clears earlier.
+    ///
+    /// 0.55 leaves room for the tool result that triggered the measure to be
+    /// re-fetched before Layer 3 (0.80) and the MemAct guard (0.85) fire, so no
+    /// two passes collapse into the same act (§12 ordering).
+    clearing_threshold_ratio: f32 = 0.55,
+    /// Window used to interpret `clearing_threshold_ratio`. 0 means "derive
+    /// from `context_window`".
+    clearing_effective_window: u64 = 0,
     /// Most-recent tool results that always survive a clearing pass.
     clearing_keep_tool_uses: usize = 3,
     /// Minimum tokens a single clearing pass must free, else it is a no-op.
@@ -152,12 +163,10 @@ pub const Config = struct {
     // Layer 3 — compaction (layered context proposal §7)
     /// Layer 3 compaction. Off by default until the §11 experiment is run.
     compaction_enabled: bool = true,
-    /// Absolute input-token trigger. 0 disables the absolute arm.
-    compaction_trigger_tokens: u64 = 150_000,
-    /// Fraction of the effective window; the smaller of this and the absolute wins.
-    compaction_threshold_ratio: f32 = 0.80,
-    /// Context window used to interpret the ratio.
-    compaction_effective_window: u64 = 128_000,
+    /// Layer 3 shares the single `ctx_compact_threshold` ratio with MemAct.
+    /// No parallel absolute-token field: it always lost to the ratio arm (min
+    /// of 150_000 vs 0.80 * 128_000 = 102_400), so it only ever added a second
+    /// knob that had to be kept in sync with `context_window`.
     /// Tokens of tail kept verbatim after the boundary.
     compaction_keep_recent_tokens: u64 = 20_000,
     /// Never compact below this many recent turns.

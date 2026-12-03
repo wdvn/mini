@@ -39,11 +39,12 @@ pub const Trigger = enum {
 
 pub const Config = struct {
     enabled: bool = false,
-    /// Absolute input-token trigger. 0 disables the absolute arm.
-    trigger_tokens: u64 = 150_000,
-    /// Fraction of the effective window (0.80 = 80%). 0 disables the ratio arm.
+    /// Single ratio threshold, shared with MemAct (`ctx_compact_threshold`).
+    /// 0.80 = compact once the window is 80% full. 0 disables auto-compaction
+    /// on the ratio arm, leaving only `manual` and `task_boundary` triggers.
     threshold_ratio: f32 = 0.80,
-    /// Size of the context window used to interpret `threshold_ratio`.
+    /// Window used to interpret `threshold_ratio`. Callers pass
+    /// `Config.context_window`, which is the one value the runtime knows.
     effective_window: u64 = 128_000,
     /// Tokens of tail to keep verbatim; the turn floor still wins if larger.
     keep_recent_tokens: u64 = 20_000,
@@ -98,15 +99,8 @@ pub const State = struct {
 /// The threshold actually in force. Ratio and absolute are both honoured; the
 /// smaller wins so a small window compacts earlier than the absolute number says.
 pub fn effectiveThreshold(cfg: Config) u64 {
-    const ratio_arm: u64 = if (cfg.threshold_ratio > 0 and cfg.effective_window > 0)
-        @intFromFloat(@as(f64, cfg.threshold_ratio) * @as(f64, @floatFromInt(cfg.effective_window)))
-    else
-        0;
-    const abs_arm: u64 = cfg.trigger_tokens;
-
-    if (ratio_arm == 0) return abs_arm;
-    if (abs_arm == 0) return ratio_arm;
-    return @min(abs_arm, ratio_arm);
+    if (cfg.threshold_ratio <= 0 or cfg.effective_window == 0) return 0;
+    return @intFromFloat(@as(f64, cfg.threshold_ratio) * @as(f64, @floatFromInt(cfg.effective_window)));
 }
 
 /// Pure trigger decision. `manual` always fires; auto triggers respect the
@@ -250,18 +244,22 @@ fn buildTurn(h: *History, alloc: std.mem.Allocator, tag: usize, body_len: usize)
     try h.msgs.append(alloc, .{ .role = .assistant, .content = ab });
 }
 
-test "effectiveThreshold takes the smaller of ratio and absolute" {
-    const smaller_abs = Config{ .trigger_tokens = 50_000, .threshold_ratio = 0.80, .effective_window = 128_000 };
-    try testing.expectEqual(@as(u64, 50_000), effectiveThreshold(smaller_abs));
+test "effectiveThreshold is the ratio applied to the live window" {
+    // 0.80 * 128k = 102_400 — the value the old min(abs, ratio) arm always won with.
+    const dflt = Config{ .threshold_ratio = 0.80, .effective_window = 128_000 };
+    try testing.expectEqual(@as(u64, 102_400), effectiveThreshold(dflt));
 
-    const smaller_ratio = Config{ .trigger_tokens = 200_000, .threshold_ratio = 0.80, .effective_window = 128_000 };
-    try testing.expectEqual(@as(u64, 102_400), effectiveThreshold(smaller_ratio));
+    // The threshold tracks the window instead of a literal 128k.
+    const big = Config{ .threshold_ratio = 0.80, .effective_window = 200_000 };
+    try testing.expectEqual(@as(u64, 160_000), effectiveThreshold(big));
 
-    const abs_only = Config{ .trigger_tokens = 150_000, .threshold_ratio = 0 };
-    try testing.expectEqual(@as(u64, 150_000), effectiveThreshold(abs_only));
+    // Same ratio as MemAct's ctx_compact_threshold default (0.85).
+    const memact = Config{ .threshold_ratio = 0.85, .effective_window = 128_000 };
+    try testing.expectEqual(@as(u64, 108_800), effectiveThreshold(memact));
 
-    const ratio_only = Config{ .trigger_tokens = 0, .threshold_ratio = 0.5, .effective_window = 100_000 };
-    try testing.expectEqual(@as(u64, 50_000), effectiveThreshold(ratio_only));
+    // 0 disables the ratio arm entirely.
+    const off = Config{ .threshold_ratio = 0, .effective_window = 128_000 };
+    try testing.expectEqual(@as(u64, 0), effectiveThreshold(off));
 }
 
 test "shouldCompact: disabled blocks auto but manual always runs" {
@@ -278,7 +276,7 @@ test "shouldCompact: task boundary fires without a threshold breach" {
 }
 
 test "circuit breaker trips after the configured failures and blocks auto" {
-    const cfg = Config{ .enabled = true, .trigger_tokens = 100 };
+    const cfg = Config{ .enabled = true };
     var st = State{};
 
     try testing.expect(!st.recordFailure(cfg.max_consecutive_failures));

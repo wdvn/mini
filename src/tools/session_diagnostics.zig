@@ -11,6 +11,7 @@ const Allocator = std.mem.Allocator;
 const json = @import("../core/json.zig");
 const utils = @import("../core/utils.zig");
 const metrics_mod = @import("../core/metrics.zig");
+const process_manager = @import("../runtime/process_manager.zig");
 
 extern fn kill(pid: std.c.pid_t, sig: c_int) c_int;
 
@@ -91,9 +92,16 @@ pub const SessionSummary = struct {
     }
 };
 
-fn checkIsAlive(pid: i32) bool {
+/// Liveness probe for a session PID.
+///
+/// Delegates to `process_manager.isProcessAlive`, which rejects zombies by
+/// reading the process state from `/proc/<pid>/stat`. A bare `kill(pid, 0)`
+/// succeeds for zombie processes (they still own their PID slot until reaped),
+/// so a finished-but-unreaped session would be reported as "running" forever
+/// and never swept — the leak described in wdvn/mini#75.
+fn checkIsAlive(io: std.Io, pid: i32) bool {
     if (pid <= 0) return false;
-    return kill(pid, 0) == 0;
+    return process_manager.isProcessAlive(io, pid);
 }
 
 fn detectSessionMode(alloc: Allocator, io: std.Io, pid: i32) SessionMode {
@@ -235,7 +243,7 @@ pub fn analyzeJournal(alloc: Allocator, io: std.Io, file_path: []const u8, pid: 
     // 2. Open journal file and handle empty file.
     // 3. Scan lines for event counts, timestamps, and error details.
     // 4. Evaluate operational state and description.
-    const is_alive = checkIsAlive(pid);
+    const is_alive = checkIsAlive(io, pid);
     const mode = if (is_alive) detectSessionMode(alloc, io, pid) else .unknown;
 
     const file = try std.Io.Dir.cwd().openFile(io, file_path, .{});
@@ -287,7 +295,7 @@ pub fn analyzeJournal(alloc: Allocator, io: std.Io, file_path: []const u8, pid: 
 ///     or a subagent; `session.mode` records what the *backend* was started as
 ///     and is stale the moment the process exits.
 fn summaryFromStore(alloc: Allocator, io: std.Io, pid: i32, stored: *const metrics_mod.sessions.StoreSession) SessionSummary {
-    const is_alive = checkIsAlive(pid);
+    const is_alive = checkIsAlive(io, pid);
     const mode: SessionMode = if (is_alive) detectSessionMode(alloc, io, pid) else .unknown;
 
     var summary = SessionSummary{
@@ -904,13 +912,14 @@ pub fn detailSession(alloc: Allocator, io: std.Io, pid: i32) ![]u8 {
     return alloc.dupe(u8, w.list.items);
 }
 
-/// Terminate a session / process by PID
-pub fn killSession(alloc: Allocator, pid: i32, signal: ?[]const u8) ![]u8 {
+/// Terminate a session / process by PID.
+/// `io` is required only for the liveness probe (zombie-aware, see #75).
+pub fn killSession(alloc: Allocator, io: std.Io, pid: i32, signal: ?[]const u8) ![]u8 {
     if (pid <= 0) {
         return std.fmt.allocPrint(alloc, "Invalid PID: {d}", .{pid});
     }
 
-    if (!checkIsAlive(pid)) {
+    if (!checkIsAlive(io, pid)) {
         return std.fmt.allocPrint(alloc, "Process PID {d} already terminated (no longer active).", .{pid});
     }
 
@@ -994,7 +1003,7 @@ pub fn executeTool(alloc: Allocator, io: std.Io, input_json: []const u8) ![]u8 {
         const pid = json.findInt(input_json, "pid", i32) orelse
             return std.fmt.allocPrint(alloc, "Error: operation='kill' requires integer 'pid' parameter.", .{});
         const sig = json.findString(input_json, "signal");
-        return killSession(alloc, pid, sig);
+        return killSession(alloc, io, pid, sig);
     } else if (std.mem.eql(u8, op, "stats")) {
         return statsReport(alloc, io, parseStatsFilter(alloc, input_json));
     }

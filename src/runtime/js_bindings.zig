@@ -883,7 +883,7 @@ fn jsMiniSessionKill(ctx: ?*c.JSContext, this_val: c.JSValue, argc: c_int, argv:
         null;
     defer if (signal) |s| engine.alloc.free(s);
 
-    const res = session_diag.killSession(engine.alloc, pid, signal) catch |e| {
+    const res = session_diag.killSession(engine.alloc, engine.io, pid, signal) catch |e| {
         return c.JS_ThrowInternalError(ctx, "sessionKill error: %s", @errorName(e).ptr);
     };
     defer engine.alloc.free(res);

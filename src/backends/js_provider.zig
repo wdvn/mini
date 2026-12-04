@@ -18,33 +18,33 @@ pub const c = @cImport({
 });
 
 pub const JS_UNDEFINED = c.JSValue{
-    .u = .{ .int32 = 0 },
+    .u = .{ .short_big_int = 0 },
     .tag = c.JS_TAG_UNDEFINED,
 };
 
 pub const JS_NULL = c.JSValue{
-    .u = .{ .int32 = 0 },
+    .u = .{ .short_big_int = 0 },
     .tag = c.JS_TAG_NULL,
 };
 
 fn isException(v: c.JSValue) bool {
-    return c.JS_IsException(v) != 0;
+    return c.JS_IsException(v);
 }
 
 fn isObject(v: c.JSValue) bool {
-    return c.JS_IsObject(v) != 0;
+    return c.JS_IsObject(v);
 }
 
 fn isString(v: c.JSValue) bool {
-    return c.JS_IsString(v) != 0;
+    return c.JS_IsString(v);
 }
 
 fn isFunction(ctx: *c.JSContext, v: c.JSValue) bool {
-    return c.JS_IsFunction(ctx, v) != 0;
+    return c.JS_IsFunction(ctx, v);
 }
 
 fn isBoolean(v: c.JSValue) bool {
-    return c.JS_IsBool(v) != 0;
+    return c.JS_IsBool(v);
 }
 
 /// Heuristic: input looks like a file path if it ends with .js or .json and
@@ -122,7 +122,7 @@ fn logJsException(ctx: *c.JSContext, prefix: []const u8) void {
 
     const stack_val = c.JS_GetPropertyStr(ctx, exc, "stack");
     defer c.JS_FreeValue(ctx, stack_val);
-    if (c.JS_IsUndefined(stack_val) == 0 and c.JS_IsNull(stack_val) == 0) {
+    if (!c.JS_IsUndefined(stack_val) and !c.JS_IsNull(stack_val)) {
         const stack_str = c.JS_ToCString(ctx, stack_val);
         if (stack_str != null) {
             defer c.JS_FreeCString(ctx, stack_str);
@@ -152,7 +152,7 @@ pub const JsProviderAdapter = struct {
         return @as(i64, @intCast(ts.sec)) * 1000 + @divTrunc(ts.nsec, 1000000);
     }
 
-    fn interrupt(_: ?*c.JSRuntime, opaque_ptr: ?*anyopaque) callconv(.c) c_int {
+    fn interrupt(_: ?*c.JSContext, opaque_ptr: ?*anyopaque) callconv(.c) c_int {
         const deadline: *i64 = @ptrCast(@alignCast(opaque_ptr orelse return 1));
         return if (nowMs() >= deadline.*) 1 else 0;
     }

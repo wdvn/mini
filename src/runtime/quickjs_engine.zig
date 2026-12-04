@@ -17,17 +17,17 @@ pub const c = @cImport({
 });
 
 pub const JS_UNDEFINED = c.JSValue{
-    .u = .{ .int32 = 0 },
+    .u = .{ .short_big_int = 0 },
     .tag = c.JS_TAG_UNDEFINED,
 };
 
 pub const JS_NULL = c.JSValue{
-    .u = .{ .int32 = 0 },
+    .u = .{ .short_big_int = 0 },
     .tag = c.JS_TAG_NULL,
 };
 
 pub const JS_EXCEPTION = c.JSValue{
-    .u = .{ .int32 = 0 },
+    .u = .{ .short_big_int = 0 },
     .tag = c.JS_TAG_EXCEPTION,
 };
 
@@ -57,10 +57,14 @@ pub const Engine = struct {
     is_paused: bool = false,
     is_interrupted: bool = false,
     max_cpu_burst_ms: i64 = 5000,
+    /// JS heap ceiling enforced via JS_SetMemoryLimit on every resetContext().
+    /// Overridable so tests can exercise the OOM path without allocating 128 MB.
+    max_memory_bytes: usize = DEFAULT_MEMORY_LIMIT,
     /// Same-response dedup guard for CodeAct JS tool calls.
     seen_calls: std.ArrayListUnmanaged(SeenCall) = .empty,
 
     const MAX_OUTPUT_BUFFER = 64 * 1024;
+    pub const DEFAULT_MEMORY_LIMIT = 128 * 1024 * 1024;
     const SeenCall = struct { name: []const u8, args_hash: u64 };
 
     pub fn deinitSeenCalls(self: *Engine, alloc: Allocator) void {
@@ -98,6 +102,7 @@ pub const Engine = struct {
             .is_paused = false,
             .is_interrupted = false,
             .max_cpu_burst_ms = 5000,
+            .max_memory_bytes = DEFAULT_MEMORY_LIMIT,
         };
 
         // Initialize fresh runtime & context initially
@@ -121,7 +126,7 @@ pub const Engine = struct {
         const rt = c.JS_NewRuntime() orelse return error.QuickJSRuntimeInitFailed;
         errdefer c.JS_FreeRuntime(rt);
 
-        c.JS_SetMemoryLimit(rt, 128 * 1024 * 1024);
+        c.JS_SetMemoryLimit(rt, self.max_memory_bytes);
         c.JS_SetMaxStackSize(rt, 1024 * 1024);
 
         const ctx = c.JS_NewContext(rt) orelse return error.QuickJSContextInitFailed;
@@ -190,8 +195,8 @@ pub const Engine = struct {
         hooks.appendExecutionOutput(text);
     }
 
-    fn interruptCallback(rt: ?*c.JSRuntime, opaque_ptr: ?*anyopaque) callconv(.c) c_int {
-        _ = rt;
+    fn interruptCallback(ctx: ?*c.JSContext, opaque_ptr: ?*anyopaque) callconv(.c) c_int {
+        _ = ctx;
         const self: *Engine = @ptrCast(@alignCast(opaque_ptr orelse return 0));
         if (self.is_interrupted) return 1;
         if (self.is_paused) return 0;
@@ -261,19 +266,38 @@ pub const Engine = struct {
         var err_msg: ?[]u8 = null;
         var stack_trace: ?[]u8 = null;
 
-        const exc_str = c.JS_ToCString(ctx, exc);
-        if (exc_str != null) {
-            defer c.JS_FreeCString(ctx, exc_str);
-            err_msg = try self.alloc.dupe(u8, std.mem.span(exc_str));
-        }
+        // quickjs-ng >= v0.16 reports OOM as an *uncatchable* InternalError that
+        // reaches the host as JS_NULL (JS_ThrowOutOfMemory sets rt->in_out_of_memory,
+        // so the Error object itself can no longer be built). Stringifying JS_NULL
+        // yields the literal "null" and JS_GetPropertyStr(exc, "stack") throws,
+        // leaving the agent with no clue that it blew the heap limit. Synthesize a
+        // message the model can self-correct from instead.
+        if (c.JS_IsNull(exc)) {
+            // NOTE: JS_NULL is ambiguous — it is either the OOM marker above or a
+            // script that literally did `throw null`. Name both causes so the model
+            // cannot be sent chasing the wrong one.
+            err_msg = try std.fmt.allocPrint(
+                self.alloc,
+                "InternalError: out of memory — the JS heap limit ({d} MB) was exceeded. " ++
+                    "quickjs-ng reports OOM as an uncatchable null exception; if the script " ++
+                    "threw null explicitly, that is the actual cause.",
+                .{self.max_memory_bytes / (1024 * 1024)},
+            );
+        } else {
+            const exc_str = c.JS_ToCString(ctx, exc);
+            if (exc_str != null) {
+                defer c.JS_FreeCString(ctx, exc_str);
+                err_msg = try self.alloc.dupe(u8, std.mem.span(exc_str));
+            }
 
-        const stack_val = c.JS_GetPropertyStr(ctx, exc, "stack");
-        defer c.JS_FreeValue(ctx, stack_val);
-        if (c.JS_IsUndefined(stack_val) == 0 and c.JS_IsNull(stack_val) == 0) {
-            const stack_str = c.JS_ToCString(ctx, stack_val);
-            if (stack_str != null) {
-                defer c.JS_FreeCString(ctx, stack_str);
-                stack_trace = try self.alloc.dupe(u8, std.mem.span(stack_str));
+            const stack_val = c.JS_GetPropertyStr(ctx, exc, "stack");
+            defer c.JS_FreeValue(ctx, stack_val);
+            if (!c.JS_IsUndefined(stack_val) and !c.JS_IsNull(stack_val)) {
+                const stack_str = c.JS_ToCString(ctx, stack_val);
+                if (stack_str != null) {
+                    defer c.JS_FreeCString(ctx, stack_str);
+                    stack_trace = try self.alloc.dupe(u8, std.mem.span(stack_str));
+                }
             }
         }
 
@@ -289,10 +313,10 @@ pub const Engine = struct {
     }
 
     fn stringifyReturnValue(self: *Engine, ctx: *c.JSContext, val: c.JSValue) !?[]u8 {
-        if (c.JS_IsUndefined(val) != 0) return null;
+        if (c.JS_IsUndefined(val)) return null;
         const json_val = c.JS_JSONStringify(ctx, val, JS_UNDEFINED, JS_UNDEFINED);
         defer c.JS_FreeValue(ctx, json_val);
-        if (c.JS_IsException(json_val) != 0) return null;
+        if (c.JS_IsException(json_val)) return null;
 
         const json_str = c.JS_ToCString(ctx, json_val);
         if (json_str == null) return null;
@@ -324,7 +348,7 @@ pub const Engine = struct {
 
         drainPendingJobs(self);
 
-        if (c.JS_IsException(val) != 0) {
+        if (c.JS_IsException(val)) {
             return extractExceptionResult(self, ctx);
         }
         defer c.JS_FreeValue(ctx, val);
@@ -666,4 +690,94 @@ test "codeact metadata properties - workspaceRoot, sessionId, and home" {
     } else {
         return error.ExpectedReturnValue;
     }
+}
+
+// ---------------------------------------------------------------------------
+// quickjs-ng v0.8.0 -> v0.18.0 regressions (issue #55)
+// ---------------------------------------------------------------------------
+
+test "quickjs_engine - ReDoS is interruptible by the watchdog (issue #55)" {
+    // On quickjs-ng v0.8.0 the regexp engine never called the interrupt handler,
+    // so catastrophic backtracking wedged the VM forever: neither the act
+    // watchdog (max_cpu_burst_ms) nor Ctrl+C could break out. v0.18.0 polls the
+    // handler from the regexp execution loop (lre_poll_timeout).
+    //
+    // This test is unwritable against v0.8.0 -- it hangs. That is the point.
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var engine = try Engine.init(alloc, io);
+    defer engine.deinit();
+
+    // A starved/armed watchdog is what the act layer uses to cap CPU bursts.
+    engine.max_cpu_burst_ms = 0;
+
+    const start_ms = utils.milliTimestamp();
+    var res = try engine.eval(
+        \\var s = 'a'.repeat(40) + 'X';
+        \\/(a+)+b/.test(s);
+    , "test_redos.js");
+    defer res.deinit();
+    const elapsed_ms = utils.milliTimestamp() - start_ms;
+
+    try std.testing.expect(res.is_error);
+    try std.testing.expect(res.error_message != null);
+    try std.testing.expect(std.mem.indexOf(u8, res.error_message.?, "interrupted") != null);
+    // The watchdog must have fired long before any human-noticeable stall.
+    try std.testing.expect(elapsed_ms < 5000);
+}
+
+test "quickjs_engine - OOM surfaces a readable message, not \"null\" (issue #55)" {
+    // v0.18.0 made OOM uncatchable by JS, and the error object can no longer be
+    // constructed (rt->in_out_of_memory is set), so the host receives JS_NULL.
+    // Stringifying that yields the literal "null"; the agent must instead be
+    // told what actually happened so it can self-correct.
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var engine = try Engine.init(alloc, io);
+    defer engine.deinit();
+    // Small ceiling so the test allocates a few MB, not 128 MB.
+    engine.max_memory_bytes = 8 * 1024 * 1024;
+
+    var res = try engine.eval(
+        \\var a = [];
+        \\for (var i = 0; i < 4000000; i++) a.push('xxxxxxxxxxxxxxxxxxxxxxxxxxxx' + i);
+        \\'OK';
+    , "test_oom.js");
+    defer res.deinit();
+
+    try std.testing.expect(res.is_error);
+    const msg = res.error_message orelse return error.ExpectedErrorMessage;
+    try std.testing.expect(!std.mem.eql(u8, msg, "null"));
+    try std.testing.expect(std.mem.indexOf(u8, msg, "out of memory") != null);
+    // The synthesized text proves the JS_IsNull branch ran (a real Error object
+    // would stringify to plain "InternalError: out of memory").
+    try std.testing.expect(std.mem.indexOf(u8, msg, "heap limit") != null);
+
+    // resetContext() rebuilds the runtime per act, so the VM must stay usable.
+    var ok_res = try engine.eval("1 + 1;", "test_oom_recover.js");
+    defer ok_res.deinit();
+    try std.testing.expect(!ok_res.is_error);
+    if (ok_res.return_value_json) |rv| {
+        try std.testing.expectEqualStrings("2", rv);
+    } else return error.ExpectedReturnValue;
+}
+
+test "quickjs_engine - explicit `throw null` still reaches the model (issue #55)" {
+    // `throw null` produces the same JS_NULL host value as an OOM, so the
+    // synthesized message must name both causes instead of hard-claiming OOM.
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var engine = try Engine.init(alloc, io);
+    defer engine.deinit();
+
+    var res = try engine.eval("throw null;", "test_throw_null.js");
+    defer res.deinit();
+
+    try std.testing.expect(res.is_error);
+    const msg = res.error_message orelse return error.ExpectedErrorMessage;
+    try std.testing.expect(!std.mem.eql(u8, msg, "null"));
+    try std.testing.expect(std.mem.indexOf(u8, msg, "null") != null);
 }

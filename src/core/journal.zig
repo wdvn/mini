@@ -552,31 +552,48 @@ pub const ActJournal = struct {
     /// Maximum length of raw body stored in journal (byte size).
     const max_raw_snippet_len = 2048;
 
+    /// Serializes concurrent in-process writers (threads) in addition to the
+    /// OS-level exclusive file lock that coordinates cross-process subagent
+    /// mirrors (#72).
+    var write_mu: std.atomic.Mutex = .unlocked;
+
     /// Writes 1 line (ending with '\n') to the end of JSONL file + fsync.
     /// Creates file if it doesn't exist (parent journal might not be initialized yet).
     /// Kept separate as a helper for independent testing and reuse for mirroring to parent journal.
     pub fn writeLineTo(alloc: Allocator, io: std.Io, path: []const u8, line: []const u8) !void {
         _ = alloc;
-        // Open file in read_write mode to append; create new if not found.
-        // On Unix operating systems, writing to end of file can be simulated with seek.
-        // Use plain `cwd.openFile` safely since fsync blocks the thread anyway.
+        // PSEUDOCODE:
+        // 1. Acquire in-process mutex so threads within the same process never interleave.
+        // 2. Open or create the file without truncating and with an OS-level exclusive
+        //    file lock (flock) so cross-process subagent mirrors cannot race.
+        // 3. Measure current end_offset while holding the lock, write the full line, and fsync.
+        while (!write_mu.tryLock()) {
+            std.atomic.spinLoopHint();
+        }
+        defer write_mu.unlock();
+
         const cwd = std.Io.Dir.cwd();
-        const file = cwd.openFile(io, path, .{ .mode = .read_write }) catch |err| blk: {
+        const file = cwd.createFile(io, path, .{
+            .read = true,
+            .truncate = false,
+            .lock = .exclusive,
+        }) catch |err| blk: {
             if (err != error.FileNotFound) return err;
             // Create parent directory if needed (parent journal may be in another folder)
             if (std.fs.path.dirname(path)) |dir| {
                 cwd.createDirPath(io, dir) catch {};
             }
-            break :blk try cwd.createFile(io, path, .{});
+            break :blk try cwd.createFile(io, path, .{
+                .read = true,
+                .truncate = false,
+                .lock = .exclusive,
+            });
         };
         defer file.close(io);
 
-        // Zig 0.16: Io.File no longer has seek/writeAll directly.
-        // Get end offset of file and do positional write to ensure append.
         const end_offset = try file.length(io);
         try file.writePositionalAll(io, line, end_offset);
         try file.sync(io); // Ensure flushed to disk (WAL fsync)
-        _ = alloc;
     }
 
     fn appendEvent(self: *ActJournal, io: std.Io, event_in: ActEvent) !void {
@@ -797,6 +814,49 @@ test "writeLineTo appends at correct position and generates sequential content" 
     const content = try readWholeFile(alloc, io, path);
     defer alloc.free(content);
     try std.testing.expectEqualStrings("line1\nline2\n", content);
+}
+
+test "writeLineTo concurrent appends never tear or drop JSONL lines (#72)" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const path = "/tmp/test_mini_journal_concurrent_72.jsonl";
+    std.Io.Dir.deleteFileAbsolute(io, path) catch {};
+    defer std.Io.Dir.deleteFileAbsolute(io, path) catch {};
+
+    const num_threads = 6;
+    const per_thread = 15;
+
+    const Worker = struct {
+        fn run(tid: usize, io_arg: std.Io, p: []const u8) void {
+            var buf: [128]u8 = undefined;
+            var i: usize = 0;
+            while (i < per_thread) : (i += 1) {
+                const line = std.fmt.bufPrint(&buf, "{{\"thread\":{d},\"seq\":{d},\"event_type\":\"tool_completed\"}}\n", .{ tid, i }) catch unreachable;
+                ActJournal.writeLineTo(std.heap.page_allocator, io_arg, p, line) catch unreachable;
+            }
+        }
+    };
+
+    var threads: [num_threads]std.Thread = undefined;
+    for (&threads, 0..) |*t, idx| {
+        t.* = try std.Thread.spawn(.{}, Worker.run, .{ idx, io, path });
+    }
+    for (threads) |t| t.join();
+
+    const content = try readWholeFile(alloc, io, path);
+    defer alloc.free(content);
+
+    const Row = struct { thread: usize, seq: usize, event_type: []const u8 };
+    var count: usize = 0;
+    var it = std.mem.splitScalar(u8, content, '\n');
+    while (it.next()) |raw_line| {
+        if (raw_line.len == 0) continue;
+        const parsed = try std.json.parseFromSlice(Row, alloc, raw_line, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("tool_completed", parsed.value.event_type);
+        count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, num_threads * per_thread), count);
 }
 
 test "recordActComplete records usage and context_tokens in delta" {

@@ -750,7 +750,11 @@ fn extractTextFromArray(alloc: Allocator, arr: []const u8) !?[]u8 {
         }
         if (i < arr.len) {
             const item_json = arr[obj_start .. i + 1];
-            if (json_mod.findString(item_json, "text")) |txt| {
+            // PSEUDOCODE:
+            // 1. Decode JSON string escapes via findStringOwned so \r\n, \n, \" become real characters.
+            // 2. Join multiple text blocks with a single newline.
+            if (try json_mod.findStringOwned(alloc, item_json, "text")) |txt| {
+                defer alloc.free(txt);
                 if (result.list.items.len > 0) try result.writeAll("\n");
                 try result.writeAll(txt);
             }
@@ -765,6 +769,9 @@ fn extractTextFromArray(alloc: Allocator, arr: []const u8) !?[]u8 {
 
 /// Extract text from prompt in params (supports prompt array, content array, or plain string).
 pub fn extractPromptText(alloc: Allocator, params_json: []const u8) ![]u8 {
+    // PSEUDOCODE:
+    // 1. Prefer array payloads ("prompt" or "content") and decode each block's "text".
+    // 2. Fallback to plain string fields ("prompt", "message", "text") with full JSON unescaping.
     const arr_json = json_mod.findArray(params_json, "prompt") orelse
         json_mod.findArray(params_json, "content") orelse null;
 
@@ -772,9 +779,9 @@ pub fn extractPromptText(alloc: Allocator, params_json: []const u8) ![]u8 {
         if (try extractTextFromArray(alloc, arr)) |txt| return txt;
     }
 
-    if (json_mod.findString(params_json, "prompt")) |pr| return try alloc.dupe(u8, pr);
-    if (json_mod.findString(params_json, "message")) |msg| return try alloc.dupe(u8, msg);
-    if (json_mod.findString(params_json, "text")) |txt| return try alloc.dupe(u8, txt);
+    if (try json_mod.findStringOwned(alloc, params_json, "prompt")) |pr| return pr;
+    if (try json_mod.findStringOwned(alloc, params_json, "message")) |msg| return msg;
+    if (try json_mod.findStringOwned(alloc, params_json, "text")) |txt| return txt;
 
     return try alloc.dupe(u8, "");
 }
@@ -874,4 +881,24 @@ test "ACP extractPromptText variants" {
     const res2 = try extractPromptText(alloc, p2);
     defer alloc.free(res2);
     try std.testing.expectEqualStrings("First line\nSecond line", res2);
+}
+
+test "ACP extractPromptText unescapes newlines and quotes (#77)" {
+    const alloc = std.testing.allocator;
+
+    // Array content block with \r\n and escaped quotes
+    const p_arr =
+        \\{"sessionId":"s1","prompt":[{"type":"text","text":"line 1\r\n{\"task\":\"fix\"}\nline 3"}]}
+    ;
+    const res_arr = try extractPromptText(alloc, p_arr);
+    defer alloc.free(res_arr);
+    try std.testing.expectEqualStrings("line 1\r\n{\"task\":\"fix\"}\nline 3", res_arr);
+
+    // Plain string prompt with escapes
+    const p_str =
+        \\{"sessionId":"s1","prompt":"hello\r\n\"world\""}
+    ;
+    const res_str = try extractPromptText(alloc, p_str);
+    defer alloc.free(res_str);
+    try std.testing.expectEqualStrings("hello\r\n\"world\"", res_str);
 }

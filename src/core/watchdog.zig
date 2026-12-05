@@ -174,8 +174,13 @@ pub const Watchdog = struct {
     }
 
     fn consultAndApplyTimeoutDecision(self: *Watchdog, state: act_queue.ActMonitorState, elapsed_s: u32, effective_timeout: u32) void {
-        // PSEUDOCODE: Consult LLM supervisor on timeout and either extend deadline or trigger interrupt.
+        // PSEUDOCODE:
+        // 1. Consult LLM supervisor (if configured) on timeout.
+        // 2. Extend deadline when supervisor chooses WAIT and extensions remain.
+        // 3. Classify the exact kill cause (.hard_timeout | .supervisor_kill | .extension_limit)
+        //    so downstream journal telemetry distinguishes model decisions from real hangs (#73).
         var decision = TimeoutDecision{ .should_kill = true };
+        const consulted_supervisor = self.decision_fn != null;
         if (self.decision_fn) |dec_fn| {
             self.is_consulting_decision = true;
             defer self.is_consulting_decision = false;
@@ -208,13 +213,26 @@ pub const Watchdog = struct {
             return;
         }
 
+        const kill_cause: act_queue.WatchdogKillCause = if (!consulted_supervisor)
+            .hard_timeout
+        else if (decision.should_kill)
+            .supervisor_kill
+        else
+            .extension_limit;
+
         self.coordinator.setTimedOut(true);
+        self.coordinator.setPendingTimeoutCause(kill_cause);
         signals.setInterrupted(true);
         const reason_str = if (decision.reason_len > 0) decision.reason() else "Timed out";
         self.coordinator.setPendingTimeoutContext(reason_str) catch {};
         if (self.interrupt_fn) |int_fn| int_fn();
         if (self.config.verbose_stderr) {
-            emitNotice(self, self.io, "\n\x1b[31m[watchdog] 🛑 LLM decided to KILL Act {d} action: {s}. Triggering interrupt.\x1b[0m\n", .{ state.act_id, reason_str });
+            const label: []const u8 = switch (kill_cause) {
+                .supervisor_kill => "LLM decided to KILL",
+                .extension_limit => "Max extensions reached, stopping",
+                .hard_timeout => "Hard timeout reached, stopping",
+            };
+            emitNotice(self, self.io, "\n\x1b[31m[watchdog] 🛑 {s} Act {d} action: {s}. Triggering interrupt.\x1b[0m\n", .{ label, state.act_id, reason_str });
         }
     }
 

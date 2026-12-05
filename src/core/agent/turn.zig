@@ -19,6 +19,7 @@ const task_retention_mod = @import("../task/retention.zig");
 const prompts_mod = @import("../prompts.zig");
 const media_gen_tool = @import("../../tools/media_gen.zig");
 const hooks_mod = @import("../hooks.zig");
+const act_queue = @import("../act_queue.zig");
 const loop_mod = @import("loop.zig");
 const AgentLoop = loop_mod.AgentLoop;
 
@@ -422,13 +423,31 @@ pub fn closeActIfDangling(self: *AgentLoop, act_id: usize) void {
     j.recordEvent(self.io, act_id, .act_cancelled, "Act cancelled (interrupted before completion)") catch {};
 }
 
+fn watchdogErrorName(cause: act_queue.WatchdogKillCause) []const u8 {
+    return switch (cause) {
+        .hard_timeout => "WatchdogTimeout",
+        .supervisor_kill => "SupervisorAbort",
+        .extension_limit => "WatchdogExtensionLimit",
+    };
+}
+
+fn watchdogEventDescription(cause: act_queue.WatchdogKillCause) []const u8 {
+    return switch (cause) {
+        .hard_timeout => "Act killed by Watchdog (timeout)",
+        .supervisor_kill => "Act killed by Watchdog supervisor decision",
+        .extension_limit => "Act killed by Watchdog (max extensions reached)",
+    };
+}
+
 fn handleInterruptedActError(self: *AgentLoop, act_id: usize) !ActErrorResolution {
     // PSEUDOCODE:
     // 1. Both interrupt flavours (watchdog KILL, user Ctrl+C) must close the
     //    act in the journal — otherwise `act_started` is left dangling (#30).
-    // 2. Watchdog path: feed the reason to the next act, then continue.
+    // 2. Watchdog path: distinguish hard timeout vs supervisor LLM KILL vs
+    //    extension cap in journal `error_name` (#73), feed reason to next act.
     // 3. User path: stop the turn.
     if (self.coordinator.isTimedOut()) {
+        const kill_cause = self.coordinator.popPendingTimeoutCause();
         const timeout_ctx = self.coordinator.popPendingTimeoutContext();
         defer if (timeout_ctx) |ctx| self.alloc.free(ctx);
         const reason = if (timeout_ctx) |ctx| ctx else "Action timed out and was killed by Watchdog";
@@ -438,9 +457,13 @@ fn handleInterruptedActError(self: *AgentLoop, act_id: usize) !ActErrorResolutio
             if (r.is_thinking) r.endThinking();
             r.clearInplaceLine();
             r.ensureNewline();
-            r.write(" \x1b[31m[Watchdog Timeout: Action terminated by LLM decision]\x1b[0m\n");
+            r.write(switch (kill_cause) {
+                .supervisor_kill => " \x1b[31m[Watchdog: Action terminated by supervisor decision]\x1b[0m\n",
+                .extension_limit => " \x1b[31m[Watchdog Timeout: Max extensions reached]\x1b[0m\n",
+                .hard_timeout => " \x1b[31m[Watchdog Timeout: Action terminated]\x1b[0m\n",
+            });
         } else {
-            main.stderrPrint("\n\x1b[31m[Watchdog Timeout: Action terminated by LLM decision: {s}]\x1b[0m\n", .{reason});
+            main.stderrPrint("\n\x1b[31m[{s}: {s}]\x1b[0m\n", .{ watchdogEventDescription(kill_cause), reason });
         }
         signals.setInterrupted(false);
         self.coordinator.setTimedOut(false);
@@ -451,10 +474,10 @@ fn handleInterruptedActError(self: *AgentLoop, act_id: usize) !ActErrorResolutio
         // does not write a second terminal event for the same act.
         if (claimActTerminal(&self.act_terminal, act_id)) {
             if (self.journal) |*j| {
-                j.recordError(self.io, act_id, .act_cancelled, "Act killed by Watchdog (timeout)", .{
+                j.recordError(self.io, act_id, .act_cancelled, watchdogEventDescription(kill_cause), .{
                     .backend = self.backend.name(),
                     .model = self.backend.model(),
-                    .error_name = "WatchdogTimeout",
+                    .error_name = watchdogErrorName(kill_cause),
                     .attempt = self.current_act_attempt,
                     .raw_snippet = reason,
                 }) catch {};
@@ -956,6 +979,13 @@ test "terminal outcomes map to one truthful task event" {
     try std.testing.expectEqual(journal_mod.ActEventType.task_stalled, terminalTaskEvent(.blocked));
     try std.testing.expectEqual(journal_mod.ActEventType.task_failed, terminalTaskEvent(.failed));
     try std.testing.expectEqual(journal_mod.ActEventType.task_interrupted, terminalTaskEvent(.cancelled));
+}
+
+test "watchdogErrorName distinguishes supervisor KILL from genuine WatchdogTimeout (#73)" {
+    try std.testing.expectEqualStrings("WatchdogTimeout", watchdogErrorName(.hard_timeout));
+    try std.testing.expectEqualStrings("SupervisorAbort", watchdogErrorName(.supervisor_kill));
+    try std.testing.expectEqualStrings("WatchdogExtensionLimit", watchdogErrorName(.extension_limit));
+    try std.testing.expect(!std.mem.eql(u8, watchdogErrorName(.supervisor_kill), watchdogErrorName(.hard_timeout)));
 }
 
 /// Concrete act execution running on Thread 3 (Act Executor).

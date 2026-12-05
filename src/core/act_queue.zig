@@ -80,6 +80,16 @@ pub const ToolRecord = struct {
 // Act Coordinator
 // ---------------------------------------------------------------------------
 
+/// Who decided to terminate an act on the watchdog timeout path (#73).
+pub const WatchdogKillCause = enum {
+    /// Hard infrastructure/wall-clock timeout with no supervisor LLM consultation.
+    hard_timeout,
+    /// Supervisor LLM explicitly evaluated the act and returned KILL.
+    supervisor_kill,
+    /// Supervisor LLM requested WAIT, but the per-act extension cap was exhausted.
+    extension_limit,
+};
+
 /// Coordinates turn lifecycle and shared state across the 3 threads.
 pub const ActCoordinator = struct {
     pub const MAX_TRAJECTORY: usize = 32;
@@ -108,6 +118,8 @@ pub const ActCoordinator = struct {
     // Timeout intervention context (populated by Watchdog on timeout,
     // consumed by Thread 3 to ask the model how to proceed).
     pending_timeout_context: ?[]u8 = null,
+    /// Typed cause of the pending watchdog termination (#73).
+    pending_timeout_cause: WatchdogKillCause = .hard_timeout,
 
     // Turn completion tracking
     turn_active: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -131,6 +143,7 @@ pub const ActCoordinator = struct {
             self.alloc.free(ctx);
             self.pending_timeout_context = null;
         }
+        self.pending_timeout_cause = .hard_timeout;
         self.unlock();
         self.alloc.destroy(self);
     }
@@ -183,6 +196,7 @@ pub const ActCoordinator = struct {
             self.alloc.free(ctx);
             self.pending_timeout_context = null;
         }
+        self.pending_timeout_cause = .hard_timeout;
         signals.setInterrupted(false);
 
         self.turn_active.store(true, .seq_cst);
@@ -363,6 +377,22 @@ pub const ActCoordinator = struct {
         const ctx = self.pending_timeout_context;
         self.pending_timeout_context = null;
         return ctx;
+    }
+
+    /// Record the typed actor/cause behind a watchdog kill (#73).
+    pub fn setPendingTimeoutCause(self: *ActCoordinator, cause: WatchdogKillCause) void {
+        self.lock();
+        defer self.unlock();
+        self.pending_timeout_cause = cause;
+    }
+
+    /// Consume and reset the pending watchdog kill cause (#73).
+    pub fn popPendingTimeoutCause(self: *ActCoordinator) WatchdogKillCause {
+        self.lock();
+        defer self.unlock();
+        const cause = self.pending_timeout_cause;
+        self.pending_timeout_cause = .hard_timeout;
+        return cause;
     }
 
     /// Get current monitor state snapshot (Thread 2 Watchdog reads this).

@@ -428,12 +428,6 @@ pub fn applyBackendAndMemActToConfig(
     };
     cfg.memact_enabled = m.enabled;
     cfg.context_window = m.context_window;
-    // Derive every ratio-interpreted threshold from the one window we actually
-    // know. Without this `clearing_effective_window` stayed at its literal 128k
-    // default while `context_window` could be 200k (Anthropic), and the two
-    // silently disagreed. Layer 3 no longer needs an entry here: it reads
-    // `ctx_compact_threshold` against `context_window` directly.
-    if (cfg.clearing_effective_window == 0) cfg.clearing_effective_window = m.context_window;
     cfg.ctx_safety_margin = m.ctx_safety_margin;
     cfg.ctx_compact_threshold = m.ctx_compact_threshold;
     cfg.memact_top_k = m.top_k;
@@ -465,6 +459,11 @@ pub fn applyLoopAndSessionToConfig(
     cfg.action_loop_display = l.action_loop_display;
     cfg.clearing_enabled = l.clearing_enabled;
     cfg.clearing_trigger_tokens = l.clearing_trigger_tokens;
+    cfg.clearing_threshold_ratio = l.clearing_threshold_ratio;
+    // Derive clearing_effective_window from cfg.context_window (already populated
+    // by applyBackendAndMemActToConfig) when unset (0), avoiding reading
+    // uninitialized memory before loop settings are applied (#78).
+    cfg.clearing_effective_window = if (l.clearing_effective_window == 0) cfg.context_window else l.clearing_effective_window;
     cfg.clearing_keep_tool_uses = l.clearing_keep_tool_uses;
     cfg.clearing_clear_at_least = l.clearing_clear_at_least;
     cfg.clearing_exclude_tools = l.clearing_exclude_tools;

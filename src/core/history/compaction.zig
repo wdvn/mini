@@ -53,6 +53,9 @@ pub const Config = struct {
     keep_recent_min_turns: usize = 3,
     /// Hard cap on the summary itself.
     summary_max_tokens: u64 = 8_000,
+    /// Minimum estimated tokens in the dropped prefix required before an
+    /// automatic compaction runs. 0 disables the floor (used by manual `/compact`).
+    min_dropped_tokens: u64 = 0,
     /// Consecutive failures before auto-compaction is disabled for the session.
     max_consecutive_failures: usize = 3,
 };
@@ -106,11 +109,19 @@ pub fn effectiveThreshold(cfg: Config) u64 {
 /// Pure trigger decision. `manual` always fires; auto triggers respect the
 /// breaker and the enable flag.
 pub fn shouldCompact(cfg: Config, st: *const State, trigger: Trigger, measured_input_tokens: u64) bool {
+    // PSEUDOCODE:
+    // 1. Manual trigger always runs regardless of threshold or breaker state.
+    // 2. Auto triggers require enabled && !tripped.
+    // 3. Threshold trigger requires a non-zero effective threshold AND a non-zero
+    //    measured token count so threshold=0 (disabled) or unmeasured (0) never
+    //    satisfy `0 >= 0`.
     if (trigger == .manual) return true;
     if (!cfg.enabled) return false;
     if (!st.autoAllowed()) return false;
     if (trigger == .task_boundary) return true;
-    return measured_input_tokens >= effectiveThreshold(cfg);
+    const thresh = effectiveThreshold(cfg);
+    if (thresh == 0 or measured_input_tokens == 0) return false;
+    return measured_input_tokens >= thresh;
 }
 
 pub const Plan = struct {
@@ -120,9 +131,29 @@ pub const Plan = struct {
     dropped: usize,
     /// Number of turns (user/assistant pairs) surviving verbatim.
     kept_turns: usize,
+    /// Estimated tokens in the dropped prefix `msgs[0..tail_start]`.
+    dropped_tokens: u64 = 0,
 };
 
-const noop_plan = Plan{ .tail_start = 0, .dropped = 0, .kept_turns = 0 };
+const noop_plan = Plan{ .tail_start = 0, .dropped = 0, .kept_turns = 0, .dropped_tokens = 0 };
+
+fn estimateMsgTokens(
+    msg: proto.Message,
+    est: *const fn (*anyopaque, []const u8) u64,
+    est_ctx: *anyopaque,
+) u64 {
+    var msg_tokens: u64 = 0;
+    for (msg.content) |cb| {
+        switch (cb) {
+            .text => |t| msg_tokens += est(est_ctx, t),
+            .tool_result => |tr| msg_tokens += est(est_ctx, tr.content),
+            .tool_use => |tu| msg_tokens += est(est_ctx, tu.input_json),
+            .thinking => |th| msg_tokens += est(est_ctx, th.thinking),
+            .image => {},
+        }
+    }
+    return msg_tokens;
+}
 
 fn hasToolResult(msg: proto.Message) bool {
     for (msg.content) |cb| {
@@ -167,17 +198,7 @@ pub fn planCompaction(
     while (i > floor) {
         i -= 1;
         const msg = self.msgs.items[i];
-        var msg_tokens: u64 = 0;
-        for (msg.content) |cb| {
-            switch (cb) {
-                .text => |t| msg_tokens += est(est_ctx, t),
-                .tool_result => |tr| msg_tokens += est(est_ctx, tr.content),
-                .tool_use => |tu| msg_tokens += est(est_ctx, tu.input_json),
-                .thinking => |th| msg_tokens += est(est_ctx, th.thinking),
-                .image => {},
-            }
-        }
-        tokens += msg_tokens;
+        tokens += estimateMsgTokens(msg, est, est_ctx);
         if (isUserTurnStart(msg)) turns += 1;
         tail_start = i;
         // Stop once both floors are satisfied — keeping more only costs money.
@@ -197,8 +218,20 @@ pub fn planCompaction(
     // current turn is still executing. Pull the boundary back to the anchor.
     if (anchor > 0 and snapped > anchor) snapped = anchor;
 
-    // Step 4: nothing to drop?
+    // Step 4: nothing meaningful to drop?
+    // Guard against re-compacting a lone prior summary at index 0: after
+    // `compactAtBoundary` puts [summary] at msgs[0] and sets active_turn_start = 1,
+    // snapping to anchor = 1 would otherwise return `dropped = 1` forever.
     if (snapped == 0) return noop_plan;
+    if (snapped == 1 and self.msgs.items[0].tier == .summarized) return noop_plan;
+
+    var dropped_tokens: u64 = 0;
+    for (self.msgs.items[0..snapped]) |msg| {
+        dropped_tokens += estimateMsgTokens(msg, est, est_ctx);
+    }
+    if (cfg.min_dropped_tokens > 0 and dropped_tokens < cfg.min_dropped_tokens) {
+        return noop_plan;
+    }
 
     // Recount turns in the accepted tail for reporting.
     var kept: usize = 0;
@@ -206,7 +239,12 @@ pub fn planCompaction(
         if (isUserTurnStart(msg)) kept += 1;
     }
 
-    return .{ .tail_start = snapped, .dropped = snapped, .kept_turns = kept };
+    return .{
+        .tail_start = snapped,
+        .dropped = snapped,
+        .kept_turns = kept,
+        .dropped_tokens = dropped_tokens,
+    };
 }
 
 /// Summary budget check. A summary that blows the cap is a failed compaction,
@@ -362,4 +400,49 @@ test "summary cap rejects an oversized summary" {
     const cfg = Config{ .summary_max_tokens = 100 };
     try testing.expect(summaryWithinCap(cfg, 100));
     try testing.expect(!summaryWithinCap(cfg, 101));
+}
+
+test "shouldCompact: zero threshold or zero measured tokens never fire (#78)" {
+    const st = State{};
+    const zero_ratio = Config{ .enabled = true, .threshold_ratio = 0, .effective_window = 128_000 };
+    try testing.expect(!shouldCompact(zero_ratio, &st, .threshold, 0));
+    try testing.expect(!shouldCompact(zero_ratio, &st, .threshold, 200_000));
+
+    const zero_window = Config{ .enabled = true, .threshold_ratio = 0.85, .effective_window = 0 };
+    try testing.expect(!shouldCompact(zero_window, &st, .threshold, 0));
+    try testing.expect(!shouldCompact(zero_window, &st, .threshold, 200_000));
+
+    const normal = Config{ .enabled = true, .threshold_ratio = 0.85, .effective_window = 128_000 };
+    try testing.expect(!shouldCompact(normal, &st, .threshold, 0));
+}
+
+test "planCompaction refuses to re-compact a lone prior summary at index 0 (#78)" {
+    const alloc = testing.allocator;
+    var h = History.init(alloc);
+    defer h.deinit();
+
+    // Post-compactAtBoundary shape: msgs[0] is .summarized, active_turn_start = 1.
+    const sb = try alloc.alloc(proto.ContentBlock, 1);
+    sb[0] = .{ .text = try alloc.dupe(u8, "prior summary content") };
+    try h.msgs.append(alloc, .{ .role = .user, .content = sb, .tier = .summarized });
+    try buildTurn(&h, alloc, 1, 400);
+    h.active_turn_start = 1;
+
+    const cfg = Config{ .keep_recent_min_turns = 1, .keep_recent_tokens = 0 };
+    const plan = planCompaction(&h, cfg, estFn(), undefined);
+    try testing.expectEqual(@as(usize, 0), plan.dropped);
+}
+
+test "planCompaction enforces min_dropped_tokens floor (#78)" {
+    const alloc = testing.allocator;
+    var h = History.init(alloc);
+    defer h.deinit();
+
+    var t: usize = 0;
+    while (t < 6) : (t += 1) try buildTurn(&h, alloc, t, 400);
+
+    // Total dropped is ~300 tokens; requiring 2000 must return a no-op plan.
+    const cfg = Config{ .keep_recent_min_turns = 3, .keep_recent_tokens = 0, .min_dropped_tokens = 2_000 };
+    const plan = planCompaction(&h, cfg, estFn(), undefined);
+    try testing.expectEqual(@as(usize, 0), plan.dropped);
 }

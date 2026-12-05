@@ -1911,7 +1911,8 @@ fn recordSkillLoaded(self: *AgentLoop, tool_name: []const u8, input_json: ?[]con
     pub fn planProactiveCompaction(self: *AgentLoop, trigger: history_mod.compaction.Trigger) ?history_mod.compaction.Plan {
         if (self.history.msgs.items.len < 4) return null;
 
-        const cfg = self.compactionConfig();
+        var cfg = self.compactionConfig();
+        if (trigger == .manual) cfg.min_dropped_tokens = 0;
         const st = &self.compaction_state;
 
         if (!history_mod.compaction.shouldCompact(cfg, st, trigger, self.last_measured_input_tokens)) {
@@ -1947,6 +1948,7 @@ fn recordSkillLoaded(self: *AgentLoop, tool_name: []const u8, input_json: ?[]con
             .keep_recent_tokens = self.config.compaction_keep_recent_tokens,
             .keep_recent_min_turns = self.config.compaction_keep_recent_min_turns,
             .summary_max_tokens = self.config.compaction_summary_max_tokens,
+            .min_dropped_tokens = 2_000,
             .max_consecutive_failures = self.config.compaction_max_consecutive_failures,
         };
     }
@@ -1984,6 +1986,11 @@ fn recordSkillLoaded(self: *AgentLoop, tool_name: []const u8, input_json: ?[]con
             // §7.5: an oversized summary is a failure, not a bigger context.
             _ = self.recordCompactionFailure(act_id, "summary exceeded cap");
             return error.CompactionSummaryTooLarge;
+        }
+        // Reject zero/negative-progress automatic compactions where the summary
+        // is at least as large as the dropped prefix (#78).
+        if (act_id > 0 and plan.dropped_tokens > 0 and summary_tokens >= plan.dropped_tokens) {
+            return error.CompactionNoProgress;
         }
 
         const before = self.last_measured_input_tokens;

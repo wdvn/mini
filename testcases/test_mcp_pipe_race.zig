@@ -39,8 +39,8 @@ fn makeServer(alloc: std.mem.Allocator, name: []const u8, read_fd: std.c.fd_t, w
     server.* = .{
         .alloc = alloc,
         .name = try alloc.dupe(u8, name),
-        .child = undefined,
-        .child_pid = 0,
+        .child = null,
+        .child_pid = null,
         .stdin_file = File{ .handle = write_fd, .flags = .{ .nonblocking = false } },
         .stdout_file = File{ .handle = read_fd, .flags = .{ .nonblocking = false } },
         .tools = .empty,

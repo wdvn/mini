@@ -130,12 +130,12 @@ pub const McpServer = struct {
     name: []const u8,
     /// HTTP transport config. When set, this server talks Streamable HTTP via
     /// the QuickJS-hosted wire module (mcp_js.zig) instead of a child process;
-    /// `child`/`stdin_file`/`stdout_file` are left zeroed and unused.
+    /// `child`/`child_pid`/`stdin_file`/`stdout_file` stay null (#33).
     http: ?HttpConfig = null,
-    child: Child = undefined,
-    child_pid: std.process.Child.Id = 0,
-    stdin_file: std.Io.File = undefined,
-    stdout_file: std.Io.File = undefined,
+    child: ?Child = null,
+    child_pid: ?std.process.Child.Id = null,
+    stdin_file: ?std.Io.File = null,
+    stdout_file: ?std.Io.File = null,
     /// List of discovered tools.
     tools: ArrayList(RemoteTool),
     next_id: i64 = 1,
@@ -182,8 +182,9 @@ pub const McpServer = struct {
                 return result;
             }
 
+            const stdout_file = self.stdout_file orelse return error.McpEof;
             var chunk: [8192]u8 = undefined;
-            const n = self.stdout_file.readStreaming(main.g_io, &.{&chunk}) catch |e| {
+            const n = stdout_file.readStreaming(main.g_io, &.{&chunk}) catch |e| {
                 if (self.recv_buf.items.len > 0) {
                     const result = try self.alloc.dupe(u8, self.recv_buf.items);
                     self.recv_buf.clearRetainingCapacity();
@@ -215,11 +216,12 @@ pub const McpServer = struct {
 
     fn writeRequest(self: *McpServer, req: []const u8, method: []const u8) !void {
         // PSEUDOCODE: Write request JSON and newline delimiter to server stdin.
-        self.stdin_file.writeStreamingAll(main.g_io, req) catch |e| {
+        const stdin_file = self.stdin_file orelse return error.McpEof;
+        stdin_file.writeStreamingAll(main.g_io, req) catch |e| {
             self.dispatchError(method, e);
             return e;
         };
-        self.stdin_file.writeStreamingAll(main.g_io, "\n") catch |e| {
+        stdin_file.writeStreamingAll(main.g_io, "\n") catch |e| {
             self.dispatchError(method, e);
             return e;
         };
@@ -357,8 +359,9 @@ pub const McpServer = struct {
             \\{{"jsonrpc":"2.0","method":"{s}"}}
         , .{method});
         defer self.alloc.free(msg);
-        try self.stdin_file.writeStreamingAll(main.g_io, msg);
-        try self.stdin_file.writeStreamingAll(main.g_io, "\n");
+        const stdin_file = self.stdin_file orelse return error.McpEof;
+        try stdin_file.writeStreamingAll(main.g_io, msg);
+        try stdin_file.writeStreamingAll(main.g_io, "\n");
     }
 
     /// Perform MCP handshake: initialize → initialized notification.
@@ -489,13 +492,21 @@ pub const McpServer = struct {
             std.atomic.spinLoopHint();
         }
         defer self.mu.unlock();
-        if (self.http != null) return false; // no pipes in HTTP transport
+        if (self.stdin_file == null and self.stdout_file == null) return false;
         if (self.pipes_closed.swap(true, .acq_rel)) return false;
         // Close pipes first so the kernel doesn't re-close them on child exit.
-        self.stdin_file.close(main.g_io);
-        self.stdout_file.close(main.g_io);
-        self.child.stdin = null;
-        self.child.stdout = null;
+        if (self.stdin_file) |f| {
+            f.close(main.g_io);
+            self.stdin_file = null;
+        }
+        if (self.stdout_file) |f| {
+            f.close(main.g_io);
+            self.stdout_file = null;
+        }
+        if (self.child) |*ch| {
+            ch.stdin = null;
+            ch.stdout = null;
+        }
         return true;
     }
 
@@ -526,26 +537,24 @@ pub const McpServer = struct {
     pub fn shutdown(self: *McpServer) void {
         _ = self.closePipesOnce();
 
-        if (self.child_pid > 0) {
+        if (self.child_pid) |pid| {
             if (comptime builtin.os.tag != .windows) {
-                _ = std.posix.kill(-self.child_pid, std.posix.SIG.TERM) catch {
-                    _ = std.posix.kill(self.child_pid, std.posix.SIG.TERM) catch {};
-                };
-                const deadline = utils.milliTimestamp() + 500;
-                while (utils.milliTimestamp() < deadline) {
-                    if (self.child.wait(main.g_io) catch null) |_| break;
+                if (pid > 0) {
+                    _ = std.posix.kill(-pid, std.posix.SIG.TERM) catch {
+                        _ = std.posix.kill(pid, std.posix.SIG.TERM) catch {};
+                    };
+                    if (self.child) |*ch| {
+                        const deadline = utils.milliTimestamp() + 500;
+                        while (utils.milliTimestamp() < deadline) {
+                            if (ch.wait(main.g_io) catch null) |_| break;
+                        }
+                    }
                 }
             }
         }
-        // Only the stdio transport owns a child process. For HTTP servers
-        // `child` is left `undefined` (never spawned), so touching
-        // self.child.id here reads uninitialised memory: in a Debug build it
-        // surfaced as `thread N panic: programmer bug caused syscall error:
-        // CHILD` inside childWaitPosix, i.e. every run that connected any
-        // HTTP MCP server aborted (exit 134) during mcp.deinit().
-        if (self.http == null) {
-            if (self.child.id) |_| {
-                _ = self.child.wait(main.g_io) catch {};
+        if (self.child) |*ch| {
+            if (ch.id) |_| {
+                _ = ch.wait(main.g_io) catch {};
             }
         }
         self.freeDiscoveredTools();
@@ -841,9 +850,9 @@ pub const McpClientManager = struct {
             .alloc = self.alloc,
             .name = name_copy,
             .child = child,
-            .child_pid = if (child.id) |pid| pid else 0,
-            .stdin_file = child.stdin.?,
-            .stdout_file = child.stdout.?,
+            .child_pid = child.id,
+            .stdin_file = child.stdin,
+            .stdout_file = child.stdout,
             .tools = .empty,
             .argv_owned = argv_slice,
         };
@@ -990,5 +999,24 @@ test "mcp spawnHttpServer fail path frees name/http/tools (no leak)" {
 
     // DebugAllocator panics here if ANY allocation from either block leaked.
     try std.testing.expectEqual(std.heap.Check.ok, gpa.deinit());
+}
+
+test "mcp HTTP server defaults child/pipes to null and shuts down cleanly (#33)" {
+    const alloc = std.testing.allocator;
+    var server = McpServer{
+        .alloc = alloc,
+        .name = try alloc.dupe(u8, "http-only"),
+        .tools = .empty,
+        .http = .{ .url = "", .headers_json = "{}" },
+        .http_url = try alloc.dupe(u8, "http://127.0.0.1:1/mcp"),
+        .http_headers_json = try alloc.dupe(u8, "{}"),
+    };
+    try std.testing.expect(server.child == null);
+    try std.testing.expect(server.child_pid == null);
+    try std.testing.expect(server.stdin_file == null);
+    try std.testing.expect(server.stdout_file == null);
+    try std.testing.expect(!server.closePipesOnce());
+    // Full teardown must succeed without touching uninitialized child memory or leaking.
+    server.shutdown();
 }
 

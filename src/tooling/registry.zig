@@ -1404,10 +1404,14 @@ pub fn interruptActiveMcp() void {
     g_registry_mutex.unlock();
     if (mgr) |m| {
         for (m.servers.items) |srv| {
-            if (srv.child_pid > 0 and comptime builtin.os.tag != .windows) {
-                _ = std.posix.kill(-srv.child_pid, std.posix.SIG.TERM) catch {
-                    _ = std.posix.kill(srv.child_pid, std.posix.SIG.TERM) catch {};
-                };
+            if (comptime builtin.os.tag != .windows) {
+                if (srv.child_pid) |pid| {
+                    if (pid > 0) {
+                        _ = std.posix.kill(-pid, std.posix.SIG.TERM) catch {
+                            _ = std.posix.kill(pid, std.posix.SIG.TERM) catch {};
+                        };
+                    }
+                }
             }
         }
     }
@@ -1424,10 +1428,14 @@ pub fn forceKillActiveMcp() void {
     g_registry_mutex.unlock();
     if (mgr) |m| {
         for (m.servers.items) |srv| {
-            if (srv.child_pid > 0 and comptime builtin.os.tag != .windows) {
-                _ = std.posix.kill(-srv.child_pid, std.posix.SIG.KILL) catch {
-                    _ = std.posix.kill(srv.child_pid, std.posix.SIG.KILL) catch {};
-                };
+            if (comptime builtin.os.tag != .windows) {
+                if (srv.child_pid) |pid| {
+                    if (pid > 0) {
+                        _ = std.posix.kill(-pid, std.posix.SIG.KILL) catch {
+                            _ = std.posix.kill(pid, std.posix.SIG.KILL) catch {};
+                        };
+                    }
+                }
             }
         }
     }

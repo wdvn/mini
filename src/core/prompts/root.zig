@@ -95,10 +95,12 @@ pub const recovery_advisory_thinking_only = recovery.recovery_advisory_thinking_
 pub const recovery_advisory_empty_response = recovery.recovery_advisory_empty_response;
 pub const recovery_advisory_missing_terminal = recovery.recovery_advisory_missing_terminal;
 pub const recovery_advisory_stream_aborted = recovery.recovery_advisory_stream_aborted;
+pub const recovery_advisory_stream_deadline = recovery.recovery_advisory_stream_deadline;
 pub const recovery_advisory_malformed_tool_call = recovery.recovery_advisory_malformed_tool_call;
 pub const recovery_advisory_truncated_tool_call = recovery.recovery_advisory_truncated_tool_call;
 pub const max_tokens_continuation_fmt = recovery.max_tokens_continuation_fmt;
 pub const idle_stream_continuation = recovery.idle_stream_continuation;
+pub const deadline_stream_continuation = recovery.deadline_stream_continuation;
 pub const stop_sequence_continuation = recovery.stop_sequence_continuation;
 pub const explicit_stop_continuation = recovery.explicit_stop_continuation;
 

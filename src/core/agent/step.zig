@@ -562,17 +562,27 @@ fn responseRecoveryBackoffSeconds(recovery_class: proto.RecoveryClass, attempt: 
     };
 }
 
-fn nextResponseRecoveryTransition(
+fn resolveRecoveryClassForResponse(
+    validity: proto.ResponseValidity,
+    gen_stop: proto.GenerationStop,
+    stream_deadline_exceeded: bool,
+) ?proto.RecoveryClass {
+    const class = proto.responseRecoveryClass(validity, gen_stop) orelse return null;
+    if (class == .stream_aborted and stream_deadline_exceeded) return .stream_deadline;
+    return class;
+}
+
+fn nextResponseRecoveryTransitionForClass(
+    class: proto.RecoveryClass,
     validity: proto.ResponseValidity,
     gen_stop: proto.GenerationStop,
     budget: *proto.ResponseRecoveryBudget,
-) !?proto.ActTransition {
+) !proto.ActTransition {
     // PSEUDOCODE:
-    // 1. Resolve the independent failure-class recovery budget.
+    // 1. Consume budget for the resolved failure class.
     // 2. Preserve Act identity for retries that still have capacity.
     // 3. Fail repeated empty missing-terminal streams as provider unavailability.
     // 4. Return a typed stall when another recovery class is exhausted.
-    const class = proto.responseRecoveryClass(validity, gen_stop) orelse return null;
     if (budget.consume(class) == .retry) {
         return proto.ActTransition{ .retry_same_act = {} };
     }
@@ -580,6 +590,15 @@ fn nextResponseRecoveryTransition(
         return proto.ActTransition{ .fail = .provider_unavailable };
     }
     return proto.ActTransition{ .stall = .recovery_budget_exhausted };
+}
+
+fn nextResponseRecoveryTransition(
+    validity: proto.ResponseValidity,
+    gen_stop: proto.GenerationStop,
+    budget: *proto.ResponseRecoveryBudget,
+) !?proto.ActTransition {
+    const class = proto.responseRecoveryClass(validity, gen_stop) orelse return null;
+    return try nextResponseRecoveryTransitionForClass(class, validity, gen_stop, budget);
 }
 
 test "Act 52 provider failure recovers then stalls on thinking loop" {
@@ -612,6 +631,22 @@ test "missing-terminal recovery uses capped exponential retry backoff" {
     try std.testing.expectEqual(@as(u64, 4), responseRecoveryBackoffSeconds(.missing_terminal, 3));
     try std.testing.expectEqual(@as(u64, 4), responseRecoveryBackoffSeconds(.missing_terminal, 4));
     try std.testing.expectEqual(@as(u64, 0), responseRecoveryBackoffSeconds(.empty_response, 1));
+}
+
+test "stream_deadline recovery caps at 1 retry and uses truthful advisory (#60)" {
+    var budget = proto.ResponseRecoveryBudget{};
+    const class = resolveRecoveryClassForResponse(.empty, .stream_aborted, true).?;
+    try std.testing.expectEqual(proto.RecoveryClass.stream_deadline, class);
+
+    const first = try nextResponseRecoveryTransitionForClass(class, .empty, .stream_aborted, &budget);
+    try std.testing.expect(first == .retry_same_act);
+
+    const second = try nextResponseRecoveryTransitionForClass(class, .empty, .stream_aborted, &budget);
+    try std.testing.expectEqual(proto.StallReason.recovery_budget_exhausted, second.stall);
+
+    // Advisory must not blame idle timeout and must offer concrete pivot options.
+    try std.testing.expect(std.mem.indexOf(u8, prompts_mod.recovery_advisory_stream_aborted, "due to idle timeout") == null);
+    try std.testing.expect(std.mem.indexOf(u8, prompts_mod.recovery_advisory_stream_deadline, "SPLIT") != null);
 }
 
 test "repeated empty missing-terminal response fails as provider unavailable" {
@@ -730,7 +765,11 @@ fn handleResponseRecovery(
     gen_stop: proto.GenerationStop,
     history_checkpoint: usize,
 ) !StepResult {
-    const recovery_class: proto.RecoveryClass = proto.responseRecoveryClass(validity, gen_stop) orelse {
+    const recovery_class: proto.RecoveryClass = resolveRecoveryClassForResponse(
+        validity,
+        gen_stop,
+        response.stream_deadline_exceeded,
+    ) orelse {
         loop.history.truncate(history_checkpoint);
         loop.last_step_outcome = .protocol_failure;
         loop.last_turn_outcome = .failed;
@@ -746,11 +785,17 @@ fn handleResponseRecovery(
 
     // PSEUDOCODE:
     // 1. Roll back any previous retry attempt's advisory back to act_history_checkpoint.
-    // 2. Consume budget: if retrying same act, append exactly one advisory.
-    // 3. If failing or stalling, ensure history remains cleanly truncated at act checkpoint.
+    // 2. Consume budget for the resolved class (wall-clock deadline has a tight cap of 1).
+    // 3. Inject supervisory advisories as assistant observations (not user turns, #60).
+    // 4. If failing or stalling, ensure history remains cleanly truncated at act checkpoint.
     loop.history.truncate(history_checkpoint);
 
-    const transition = (try nextResponseRecoveryTransition(validity, gen_stop, &loop.response_recovery_budget)).?;
+    const transition = try nextResponseRecoveryTransitionForClass(
+        recovery_class,
+        validity,
+        gen_stop,
+        &loop.response_recovery_budget,
+    );
     if (transition == .retry_same_act) {
         loop.turn_recovery_attempts += 1;
         loop.last_agent_decision = .retry_transient;
@@ -761,6 +806,7 @@ fn handleResponseRecovery(
             .empty_response => prompts_mod.recovery_advisory_empty_response,
             .missing_terminal => prompts_mod.recovery_advisory_missing_terminal,
             .stream_aborted => prompts_mod.recovery_advisory_stream_aborted,
+            .stream_deadline => prompts_mod.recovery_advisory_stream_deadline,
             .malformed_tool_call => prompts_mod.recovery_advisory_malformed_tool_call,
             .truncated_tool_call => prompts_mod.recovery_advisory_truncated_tool_call,
         };
@@ -769,7 +815,7 @@ fn handleResponseRecovery(
             _ = try loop.history.addAssistantResponse(response);
         }
 
-        try loop.history.addUser(advisory);
+        try loop.history.addAssistantObservation(advisory);
         if (!utils.isSubagent()) {
             main.stderrPrint("\x1b[33m[agent] ⚠️ {s}\x1b[0m\n", .{advisory});
         }
@@ -783,7 +829,7 @@ fn handleResponseRecovery(
             const thinking_tail = buildThinkingTailHint(loop.alloc, response, 512);
             if (thinking_tail) |hint| {
                 defer loop.alloc.free(hint);
-                try loop.history.addUser(hint);
+                try loop.history.addAssistantObservation(hint);
             }
         }
 
@@ -942,10 +988,11 @@ fn handleStreamAbortedStop(
     tool_defs: []const proto.ToolDefinition,
     response: *const proto.Response,
 ) !StepResult {
+    const is_deadline = response.stream_deadline_exceeded;
     loop.logActDebug(act_id, input_msgs_count, tool_defs, response, null, .{
-        .exec_type = "stream_idle_timeout",
+        .exec_type = if (is_deadline) "stream_deadline_exceeded" else "stream_idle_timeout",
         .is_error = true,
-        .error_message = "stream aborted by idle watchdog",
+        .error_message = if (is_deadline) "stream aborted at wall-clock deadline" else "stream aborted by idle watchdog",
     });
     var has_tool_use = false;
     for (response.content.items) |block| {
@@ -970,14 +1017,18 @@ fn handleStreamAbortedStop(
     }
     if (response.content.items.len == 0) {
         loop.last_act_failed = true;
-        main.stderrPrint("\n\x1b[33m[agent] ⚠️ Stream stalled (idle watchdog), retrying...\x1b[0m\n", .{});
+        main.stderrPrint("\n\x1b[33m[agent] ⚠️ Stream {s}, retrying...\x1b[0m\n", .{
+            if (is_deadline) "exceeded wall-clock deadline" else "stalled (idle watchdog)",
+        });
         return error.LLMProviderUnavailable;
     }
     loop.last_act_failed = true;
-    main.stderrPrint("\n\x1b[33m[agent] ⚠️ Stream stalled mid-response, requesting continuation...\x1b[0m\n", .{});
+    main.stderrPrint("\n\x1b[33m[agent] ⚠️ Stream interrupted mid-response ({s}), requesting continuation...\x1b[0m\n", .{
+        if (is_deadline) "wall-clock deadline" else "idle watchdog",
+    });
     try loop.closeOrphanedToolUses(response);
-    const note = prompts_mod.idle_stream_continuation;
-    try loop.history.addUser(note);
+    const note = if (is_deadline) prompts_mod.deadline_stream_continuation else prompts_mod.idle_stream_continuation;
+    try loop.history.addAssistantObservation(note);
     return .continue_loop;
 }
 

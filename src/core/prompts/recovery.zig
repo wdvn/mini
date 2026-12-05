@@ -51,7 +51,10 @@ pub const recovery_advisory_missing_terminal =
     "The model response stream terminated unexpectedly without a terminal event. Please resume and provide the complete tool call or response.";
 
 pub const recovery_advisory_stream_aborted =
-    "The model response stream was interrupted or aborted due to idle timeout. Please resume from where execution stopped.";
+    "[System] The previous response stream was interrupted before completion. Do NOT repeat the exact same oversized generation unchanged — choose one of: (1) SPLIT into a smaller, faster step/tool call, (2) BACKGROUND long-running work, or (3) PIVOT to a more concise approach.";
+
+pub const recovery_advisory_stream_deadline =
+    "[System] The previous response stream exceeded the maximum wall-clock generation deadline (not an idle timeout). Retrying the same long generation will hit the cap again — choose one of: (1) SPLIT into smaller incremental steps, (2) BACKGROUND long work, or (3) PIVOT to a shorter response or tool call.";
 
 pub const recovery_advisory_malformed_tool_call =
     "Your previous tool call was malformed (invalid JSON arguments or an empty tool name) and could not be executed. Re-emit exactly ONE well-formed tool call with valid JSON-object arguments. Do not include the malformed block.";
@@ -66,7 +69,11 @@ pub const max_tokens_continuation_fmt =
 
 /// Continuation prompt on idle stream timeout stop.
 pub const idle_stream_continuation =
-    "[System] The previous response was interrupted because the model stream went silent (idle watchdog). Continue EXACTLY from where it stopped — do not repeat already written content.";
+    "[System] The previous response was interrupted because the model stream went silent (idle watchdog). Continue concisely from where it stopped, or split into a smaller step.";
+
+/// Continuation prompt on wall-clock deadline stream abort.
+pub const deadline_stream_continuation =
+    "[System] The previous response was cut off at the stream wall-clock deadline. Continue concisely in smaller steps rather than repeating the entire generation.";
 
 /// Continuation prompt on controlled stop sequence boundary.
 pub const stop_sequence_continuation =

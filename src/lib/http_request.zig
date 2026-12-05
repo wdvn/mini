@@ -884,6 +884,9 @@ pub const StreamOptions = struct {
     /// Out flag: set true when the stream was aborted by the idle watchdog
     /// after partial data was already received (partial content preserved).
     out_idle_aborted: ?*bool = null,
+    /// Out flag: set true when the stream hit the total wall-clock deadline
+    /// (`timeout_secs`) rather than going idle (#42).
+    out_deadline_exceeded: ?*bool = null,
 };
 
 /// Parse list of headers in "Key: Value" format → []std.http.Header (duplicated).
@@ -913,12 +916,20 @@ fn freeHeadersKv(alloc: Allocator, headers: []std.http.Header) void {
 }
 
 fn calculateStreamDeadline(opts: StreamOptions) i64 {
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.REALTIME, &ts);
-    const start_ms = @as(i64, @intCast(ts.sec)) * 1000 + @divTrunc(ts.nsec, 1000000);
-    const abs_max: u32 = @min(opts.timeout_secs, @max(opts.idle_timeout_secs, 1) * 6);
-    return start_ms + @as(i64, @intCast(abs_max)) * 1000;
+    // PSEUDOCODE:
+    // 1. Honour the caller's total wall-clock budget `timeout_secs` directly.
+    // 2. Do NOT shrink it by `idle_timeout_secs * 6`: the idle watchdog guards
+    //    stalled streams independently; a tighter idle window must not cut
+    //    short a live, actively streaming generation (#42).
+    const start_ms = budgetMsNow();
+    return start_ms + @as(i64, @intCast(opts.timeout_secs)) * 1000;
 }
+
+const StreamWatchdogStatus = enum {
+    ready,
+    idle_timeout,
+    deadline_exceeded,
+};
 
 /// Interruptible idle-receive wait on the stream socket.
 ///
@@ -928,22 +939,23 @@ fn calculateStreamDeadline(opts: StreamOptions) i64 {
 /// which is reset whenever bytes are (re-)received.
 ///
 /// PSEUDOCODE:
-/// 1. No watch fd, or watchdog disabled → ready (true).
+/// 1. No watch fd, or watchdog disabled → ready.
 /// 2. Bytes already buffered → idle timer just refreshed; ready.
-/// 3. Else loop: interrupt → error.Interrupted; overall/idle deadline hit →
-///    false; poll one slice; ready (prc > 0) → refresh idle timer, true.
+/// 3. Else loop: interrupt → error.Interrupted; wall-clock deadline hit →
+///    .deadline_exceeded; idle deadline hit → .idle_timeout; poll one slice;
+///    ready (prc > 0) → refresh idle timer, .ready.
 fn checkStreamWatchdog(
     watch_fd: ?posix.socket_t,
     idle_timeout_secs: u32,
     buffered_len: usize,
     deadline_ms: i64,
     last_data_ms: *i64,
-) !bool {
-    const fd = watch_fd orelse return true;
-    if (idle_timeout_secs == 0) return true;
+) !StreamWatchdogStatus {
+    const fd = watch_fd orelse return .ready;
+    if (idle_timeout_secs == 0) return .ready;
     if (buffered_len > 0) {
         last_data_ms.* = budgetMsNow();
-        return true;
+        return .ready;
     }
 
     var fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.IN, .revents = 0 }};
@@ -951,7 +963,8 @@ fn checkStreamWatchdog(
     while (true) {
         if (signals.isInterrupted()) return error.Interrupted;
         const now = budgetMsNow();
-        if (now >= deadline_ms or now >= idle_deadline) return false;
+        if (now >= deadline_ms) return .deadline_exceeded;
+        if (now >= idle_deadline) return .idle_timeout;
         const wait_ms: i64 = @min(
             STREAM_WATCHDOG_POLL_MS,
             @min(idle_deadline - now, deadline_ms - now),
@@ -959,7 +972,7 @@ fn checkStreamWatchdog(
         const prc = try posix.poll(&fds, @as(i32, @intCast(wait_ms)));
         if (prc > 0) {
             last_data_ms.* = budgetMsNow();
-            return true;
+            return .ready;
         }
         // prc == 0: slice elapsed with no data — re-check interrupt/deadlines.
     }
@@ -975,33 +988,37 @@ fn streamResponseLoop(
     userdata: *anyopaque,
 ) !void {
     // PSEUDOCODE:
-    // 1. Loop checking signals and wall-clock deadline
-    // 2. Interruptible idle-poll (STREAM_WATCHDOG_POLL_MS slices) when empty
-    // 3. Peek greedy chunk; break on complete EOF, reject truncated fixed-length bodies
-    // 4. Invoke on_chunk, count body bytes, and refresh last-data timestamp
+    // 1. Loop checking signals and wall-clock deadline (distinct from idle timeout).
+    // 2. Interruptible idle-poll (STREAM_WATCHDOG_POLL_MS slices) when empty.
+    // 3. Peek greedy chunk; break on complete EOF, reject truncated fixed-length bodies.
+    // 4. Invoke on_chunk, count body bytes, and refresh last-data timestamp.
     var received_len: u64 = 0;
     var last_data_ms = budgetMsNow();
     while (true) {
         if (signals.isInterrupted()) return error.Interrupted;
 
-        var ts_now: std.c.timespec = undefined;
-        _ = std.c.clock_gettime(.REALTIME, &ts_now);
-        const now_ms = @as(i64, @intCast(ts_now.sec)) * 1000 + @divTrunc(ts_now.nsec, 1000000);
+        const now_ms = budgetMsNow();
         if (now_ms >= deadline_ms) {
-            if (opts.out_idle_aborted) |flag| flag.* = true;
-            return error.StreamIdleTimeout;
+            if (opts.out_deadline_exceeded) |flag| flag.* = true;
+            return error.StreamDeadlineExceeded;
         }
 
-        const socket_ready = try checkStreamWatchdog(
+        switch (try checkStreamWatchdog(
             watch_fd,
             opts.idle_timeout_secs,
             r.bufferedLen(),
             deadline_ms,
             &last_data_ms,
-        );
-        if (!socket_ready) {
-            if (opts.out_idle_aborted) |flag| flag.* = true;
-            return error.StreamIdleTimeout;
+        )) {
+            .ready => {},
+            .deadline_exceeded => {
+                if (opts.out_deadline_exceeded) |flag| flag.* = true;
+                return error.StreamDeadlineExceeded;
+            },
+            .idle_timeout => {
+                if (opts.out_idle_aborted) |flag| flag.* = true;
+                return error.StreamIdleTimeout;
+            },
         }
 
         const chunk = r.peekGreedy(1) catch |e| switch (e) {
@@ -1838,4 +1855,63 @@ test "fetch: reason phrase preserved after large body read (invalidateStrings re
     defer res.deinit(alloc);
 
     try testing.expectEqualStrings("Totally Fine Reason Phrase", res.reason);
+}
+
+test "calculateStreamDeadline honours timeout_secs without idle_timeout squeeze (#42)" {
+    const before_ms = budgetMsNow();
+    const deadline_ms = calculateStreamDeadline(.{
+        .url = "http://127.0.0.1/v1",
+        .timeout_secs = 600,
+        .idle_timeout_secs = 15,
+    });
+    const delta_ms = deadline_ms - before_ms;
+    // Previously @min(600, 15*6) squeezed this to 90_000 ms.
+    try testing.expect(delta_ms >= 599_000);
+    try testing.expect(delta_ms <= 605_000);
+}
+
+test "postStream: wall-clock deadline reports StreamDeadlineExceeded, not idle (#42)" {
+    const alloc = testing.allocator;
+    const io = testing.io;
+
+    const response =
+        "HTTP/1.1 200 OK\r\n" ++
+        "content-type: text/event-stream\r\n" ++
+        "\r\n" ++
+        "data: partial\n\n";
+
+    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var bind_server = try addr.listen(io, .{ .reuse_address = true });
+    const port = bind_server.socket.address.getPort();
+    bind_server.deinit(io);
+
+    var srv = SilentServerCtx{ .io = io, .port = port, .response = response };
+    const server_thread = try std.Thread.spawn(.{}, SilentServerCtx.run, .{&srv});
+    defer server_thread.join();
+    defer srv.done.wait(io) catch {};
+    try srv.ready.wait(io);
+
+    const u = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{d}/v1/stream", .{port});
+    defer alloc.free(u);
+
+    var ctx = StreamAccumCtx{ .buf = .empty, .chunks = 0 };
+    defer ctx.buf.deinit(alloc);
+
+    var idle_aborted = false;
+    var deadline_exceeded = false;
+    // Total deadline (1s) fires strictly before the 30s idle watchdog.
+    const result = postStream(alloc, io, .{
+        .url = u,
+        .body = "{\"q\":1}",
+        .headers = &.{"Content-Type: application/json"},
+        .timeout_secs = 1,
+        .idle_timeout_secs = 30,
+        .out_idle_aborted = &idle_aborted,
+        .out_deadline_exceeded = &deadline_exceeded,
+    }, StreamAccumCtx.onChunk, &ctx);
+
+    try testing.expectError(error.StreamDeadlineExceeded, result);
+    try testing.expect(deadline_exceeded);
+    try testing.expect(!idle_aborted);
+    try testing.expectEqualStrings("data: partial\n\n", ctx.buf.items);
 }

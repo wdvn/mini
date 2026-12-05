@@ -144,6 +144,8 @@ pub const Response = struct {
     request_body: ?[]const u8 = null,
     /// Actual token usage from backend. Zero if not reported.
     usage: Usage = .{},
+    /// True when the HTTP stream hit the total wall-clock cap (not idle stall) (#42/#60).
+    stream_deadline_exceeded: bool = false,
 
     /// Initialize an empty Response.
     pub fn init(alloc: Allocator) Response {
@@ -156,6 +158,7 @@ pub const Response = struct {
             .raw_debug_info = null,
             .request_body = null,
             .usage = .{},
+            .stream_deadline_exceeded = false,
         };
     }
 

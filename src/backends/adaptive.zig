@@ -235,6 +235,19 @@ pub const Client = struct {
         return 30;
     }
 
+    fn effectiveStreamTotalTimeout(self: *const Client) u32 {
+        _ = self;
+        // PSEUDOCODE:
+        // 1. Allow env override via MINI_STREAM_TOTAL_TIMEOUT when > 0.
+        // 2. Default to 600s (10 min) backstop so live reasoning generations
+        //    are not cut at 120s while idle_timeout_secs catches true hangs (#42).
+        if (utils.getEnvSlice("MINI_STREAM_TOTAL_TIMEOUT")) |s| {
+            const parsed = std.fmt.parseInt(u32, std.mem.trim(u8, s, " \t"), 10) catch 0;
+            if (parsed > 0) return parsed;
+        }
+        return 600;
+    }
+
     fn buildActiveRequestBody(
         self: *Client,
         active_protocol: provider.WireProtocol,
@@ -401,6 +414,8 @@ pub const Client = struct {
             };
 
             var idle_aborted = false;
+            var deadline_exceeded = false;
+            const total_timeout_secs = self.effectiveStreamTotalTimeout();
             const req_http_code = blk: {
                 if (active_protocol == .messages) {
                     const headers = [_][]const u8{ auth_hdr, "anthropic-version: " ++ protocols.messages.ANTHROPIC_VERSION, "Content-Type: application/json" };
@@ -408,11 +423,12 @@ pub const Client = struct {
                         .url = full_url,
                         .headers = &headers,
                         .body = body,
-                        .timeout_secs = 120,
+                        .timeout_secs = total_timeout_secs,
                         .idle_timeout_secs = self.effectiveIdleTimeout(),
                         .out_idle_aborted = &idle_aborted,
+                        .out_deadline_exceeded = &deadline_exceeded,
                     }, StreamDispatcher.onChunk, &dispatcher) catch |e| switch (e) {
-                        error.StreamIdleTimeout => @as(u32, 0),
+                        error.StreamIdleTimeout, error.StreamDeadlineExceeded => @as(u32, 0),
                         else => return e,
                     };
                 } else {
@@ -421,11 +437,12 @@ pub const Client = struct {
                         .url = full_url,
                         .headers = &headers,
                         .body = body,
-                        .timeout_secs = 120,
+                        .timeout_secs = total_timeout_secs,
                         .idle_timeout_secs = self.effectiveIdleTimeout(),
                         .out_idle_aborted = &idle_aborted,
+                        .out_deadline_exceeded = &deadline_exceeded,
                     }, StreamDispatcher.onChunk, &dispatcher) catch |e| switch (e) {
-                        error.StreamIdleTimeout => @as(u32, 0),
+                        error.StreamIdleTimeout, error.StreamDeadlineExceeded => @as(u32, 0),
                         else => return e,
                     };
                 }
@@ -445,7 +462,8 @@ pub const Client = struct {
             ctx.response.http_code = req_http_code;
             // Store request body for debugging/replay
             ctx.response.request_body = try self.alloc.dupe(u8, body);
-            if (idle_aborted) {
+            ctx.response.stream_deadline_exceeded = deadline_exceeded;
+            if (idle_aborted or deadline_exceeded) {
                 ctx.response.stop_reason = .stream_aborted;
                 ctx.response.generation_stop = .stream_aborted;
             } else if (req_http_code < 400 and ctx.response.stop_reason == .unknown) {

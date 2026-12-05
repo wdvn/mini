@@ -149,6 +149,7 @@ pub fn resolveMemActSettings(env_map: *const std.process.Environ.Map, openai_url
 pub const LoopAndExecutionSettings = struct {
     max_tokens: u32,
     budget_max_tokens: usize,
+    max_acts_per_turn: usize,
     history_enabled: bool,
     action_loop_consecutive_cap: usize,
     action_loop_window_cap: usize,
@@ -220,6 +221,7 @@ pub fn resolveLoopAndExecutionSettings(env_map: *const std.process.Environ.Map) 
         .memory_dedup_similarity = if (env_map.get("MINI_MEMORY_DEDUP_SIMILARITY")) |v| std.fmt.parseFloat(f32, v) catch 0.90 else 0.90,
         .max_tokens = if (env_map.get("MINI_MAX_TOKENS")) |s| std.fmt.parseInt(u32, s, 10) catch 24000 else 24000,
         .budget_max_tokens = if (env_map.get("MINI_BUDGET_MAX_TOKENS")) |s| std.fmt.parseInt(usize, s, 10) catch 10_000_000 else 10_000_000,
+        .max_acts_per_turn = if (env_map.get("MINI_MAX_ACTS_PER_TURN")) |s| std.fmt.parseInt(usize, s, 10) catch 100 else 100,
         .history_enabled = hist_en,
         .action_loop_consecutive_cap = if (env_map.get("MINI_LOOP_CONSECUTIVE_CAP")) |s| std.fmt.parseInt(usize, s, 10) catch 3 else 3,
         .action_loop_window_cap = if (env_map.get("MINI_LOOP_WINDOW_CAP")) |s| std.fmt.parseInt(usize, s, 10) catch 4 else 4,
@@ -449,6 +451,7 @@ pub fn applyLoopAndSessionToConfig(
 ) void {
     cfg.max_tokens = l.max_tokens;
     cfg.budget_max_tokens = l.budget_max_tokens;
+    cfg.max_acts_per_turn = l.max_acts_per_turn;
     cfg.history_enabled = l.history_enabled;
     cfg.action_loop_consecutive_cap = l.action_loop_consecutive_cap;
     cfg.action_loop_window_cap = l.action_loop_window_cap;

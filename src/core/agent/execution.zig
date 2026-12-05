@@ -483,11 +483,10 @@ pub fn dispatchSingleToolUse(
     allocated_strings: *ArrayList([]u8),
     any_tool_err: *bool,
 ) !struct { dur_ms: u64, should_break: bool } {
-    // PSEUDOCODE: Check loop -> handle trip or execute single tool with warning suffix
-    const loop_check = if (self.config.prompt_enforcement_enabled)
-        self.checkActionLoop(tu.name, tu.input_json) catch .allow
-    else
-        @as(@TypeOf(self.checkActionLoop(tu.name, tu.input_json) catch .allow), .allow);
+    // PSEUDOCODE:
+    // 1. Always evaluate the action-loop circuit breaker regardless of prompt_enforcement_enabled (#59).
+    // 2. Trip immediately on .trip; gate only the soft prompt warning suffix on prompt_enforcement_enabled.
+    const loop_check = self.checkActionLoop(tu.name, tu.input_json) catch .allow;
     if (loop_check == .trip) {
         const trip_reason_str = switch (self.last_loop_reason) {
             .macro_cycle_2 => "alternating tool loop (A ↔ B) repeated",
@@ -502,7 +501,10 @@ pub fn dispatchSingleToolUse(
         return .{ .dur_ms = 0, .should_break = true };
     }
 
-    const warn_suffix: ?[]u8 = if (loop_check == .warn) getLoopWarningSuffix(self, tu.name) else null;
+    const warn_suffix: ?[]u8 = if (loop_check == .warn and self.config.prompt_enforcement_enabled)
+        getLoopWarningSuffix(self, tu.name)
+    else
+        null;
     defer if (warn_suffix) |w| self.alloc.free(w);
 
     // Legacy-plan cleanup: a plain detected plan commitment is dropped as soon

@@ -480,10 +480,8 @@ pub fn executeCodeActBlock(
     response: *const proto.Response,
     js_code: []const u8,
 ) !StepResult {
-    const js_loop_check = if (loop.config.prompt_enforcement_enabled)
-        loop.checkActionLoop("codeact", js_code) catch .allow
-    else
-        @as(@TypeOf(loop.checkActionLoop("codeact", js_code) catch .allow), .allow);
+    // Circuit breaker always runs regardless of prompt_enforcement_enabled (#59).
+    const js_loop_check = loop.checkActionLoop("codeact", js_code) catch .allow;
     if (js_loop_check == .trip) {
         return handleCodeActLoopTrip(loop, act_id);
     }

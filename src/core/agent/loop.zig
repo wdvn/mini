@@ -2476,14 +2476,20 @@ test "agent - checkActionLoop read-only exploratory budget and mutation reset" {
     _ = try agent.checkActionLoop("file_read", "{\"path\":\"b.txt\"}");
     _ = try agent.checkActionLoop("grep", "{\"query\":\"bar\"}");
     _ = try agent.checkActionLoop("glob", "{\"pattern\":\"*.zig\"}");
-    _ = try agent.checkActionLoop("list_dir", "{\"path\":\"src\"}");
-    // 5th read-only tool in a row -> hits readonly_warn_cap (3) -> warns, but does NOT trip circuit breaker
-    const res_warn = try agent.checkActionLoop("session_diagnostics", "{}");
+    // 4th read-only tool in a row -> hits readonly_warn_cap (3), below readonly_trip_cap (5) -> warn only
+    const res_warn = try agent.checkActionLoop("list_dir", "{\"path\":\"src\"}");
     try std.testing.expectEqual(AgentLoop.LoopCheckResult.warn, res_warn);
     try std.testing.expectEqual(AgentLoop.LoopReason.readonly_budget, agent.last_loop_reason);
     try std.testing.expect(!agent.action_loop_tripped);
 
+    // 5th read-only tool in a row -> hits readonly_trip_cap (5) -> trips circuit breaker (#59)!
+    const res_trip = try agent.checkActionLoop("session_diagnostics", "{}");
+    try std.testing.expectEqual(AgentLoop.LoopCheckResult.trip, res_trip);
+    try std.testing.expectEqual(AgentLoop.LoopReason.readonly_budget, agent.last_loop_reason);
+    try std.testing.expect(agent.action_loop_tripped);
+
     // Non-readonly action (e.g. bash test command) resets consecutive_readonly_count to 0!
+    agent.action_loop_tripped = false;
     const res_bash = try agent.checkActionLoop("bash", "{\"command\":\"zig build test\"}");
     try std.testing.expectEqual(AgentLoop.LoopCheckResult.allow, res_bash);
     try std.testing.expectEqual(@as(usize, 0), agent.consecutive_readonly_count);

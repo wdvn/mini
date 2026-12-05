@@ -206,6 +206,13 @@ fn evaluateLoopTrip(
             return true;
         }
     }
+    if (self.config.action_loop_readonly_trip_cap > 0 and
+        self.consecutive_readonly_count >= self.config.action_loop_readonly_trip_cap)
+    {
+        self.action_loop_tripped = true;
+        self.last_loop_reason = .readonly_budget;
+        return true;
+    }
     return false;
 }
 

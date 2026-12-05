@@ -190,6 +190,8 @@ pub const Config = struct {
 
     // Budget Limits
     budget_max_tokens: usize,
+    /// Hard maximum number of acts per turn (0 = unlimited). Default: 100 (#59).
+    max_acts_per_turn: usize = 100,
 
     // Execution & Action Loop Limits
     /// Maximum consecutive identical tool calls before circuit breaker trips (default: 3).
@@ -386,6 +388,7 @@ pub const JsonConfig = struct {
     clearing_exclude_tools: ?[]const u8 = null,
     // Budget Limits
     budget_max_tokens: ?usize = null,
+    max_acts_per_turn: ?usize = null,
     // Execution & Action Loop Limits
     action_loop_consecutive_cap: ?usize = null,
     action_loop_window_cap: ?usize = null,

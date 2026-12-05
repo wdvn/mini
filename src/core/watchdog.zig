@@ -15,6 +15,7 @@ const act_queue = @import("act_queue.zig");
 const utils = @import("utils.zig");
 const signals = @import("signals.zig");
 const prompts_mod = @import("prompts.zig");
+const process_manager = @import("../runtime/process_manager.zig");
 fn printStderr(io: std.Io, comptime fmt: []const u8, args: anytype) void {
     var buf: [1024]u8 = undefined;
     var w = std.Io.File.stderr().writer(io, &buf);
@@ -256,8 +257,10 @@ pub const Watchdog = struct {
     /// Execute a single evaluation tick (callable by thread or tests).
     pub fn tick(self: *Watchdog) void {
         // PSEUDOCODE:
-        // 1. Check active act progress and timeout.
-        // 2. Evaluate periodic trajectory recap.
+        // 1. Opportunistically reap any orphaned descendants re-parented via subreaper (#37).
+        // 2. Check active act progress and timeout.
+        // 3. Evaluate periodic trajectory recap.
+        _ = process_manager.reapOrphanZombies();
         const state = self.coordinator.getMonitorState();
 
         if (state.status != .idle and state.status != .completed and state.status != .failed) {

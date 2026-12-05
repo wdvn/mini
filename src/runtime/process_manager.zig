@@ -32,6 +32,56 @@ pub fn unregisterProcessGroup(pid: i32) void {
     }
 }
 
+/// True if `pid` is currently registered as a tracked direct child whose
+/// caller owns `child.wait()`.
+pub fn isTrackedProcessGroup(pid: i32) bool {
+    if (pid <= 0) return false;
+    for (&tracked_process_groups) |*slot| {
+        if (slot.load(.acquire) == pid) return true;
+    }
+    return false;
+}
+
+/// Mark this process as a Linux child subreaper so orphaned grandchildren
+/// (e.g. descendants that escaped via `setpgid`/`setsid` or outlived a
+/// SIGKILLed shell/guardian) are re-parented to mini instead of PID 1 (#37).
+pub fn enableSubreaper() void {
+    if (comptime builtin.os.tag != .linux) return;
+    _ = std.posix.prctl(.SET_CHILD_SUBREAPER, .{1}) catch {};
+}
+
+/// Non-blocking sweep of exited orphaned descendants re-parented to mini (#37).
+/// Uses `waitid(..., WEXITED | WNOHANG | WNOWAIT)` to peek first so we never
+/// steal the exit status of a tracked direct child before its `child.wait()`.
+pub fn reapOrphanZombies() usize {
+    if (comptime builtin.os.tag != .linux) return 0;
+    // PSEUDOCODE:
+    // 1. Peek at the next exited child with waitid(P_ALL, ..., WEXITED|WNOHANG|WNOWAIT).
+    // 2. If none available or the PID is still in tracked_process_groups, stop.
+    // 3. Reap the specific untracked orphan PID with waitpid(pid, null, WNOHANG).
+    var reaped: usize = 0;
+    var iter: usize = 0;
+    while (iter < 64) : (iter += 1) {
+        var info: std.os.linux.siginfo_t = std.mem.zeroes(std.os.linux.siginfo_t);
+        const rc = std.os.linux.waitid(
+            .ALL,
+            0,
+            &info,
+            std.os.linux.W.EXITED | std.os.linux.W.NOHANG | std.os.linux.W.NOWAIT,
+            null,
+        );
+        if (std.os.linux.errno(rc) != .SUCCESS) break;
+        const pid: i32 = info.fields.common.first.piduid.pid;
+        if (pid <= 0) break;
+        if (isTrackedProcessGroup(pid)) break;
+
+        const w = std.c.waitpid(pid, null, std.c.W.NOHANG);
+        if (w <= 0) break;
+        reaped += 1;
+    }
+    return reaped;
+}
+
 fn reapProcess(pid: i32) void {
     // PSEUDOCODE:
     // 1. Wait for the direct child after its process group was killed.
@@ -587,6 +637,44 @@ test "getJobStatus reaps a completed background shell" {
     }
 
     try std.testing.expect(!running);
+}
+
+test "enableSubreaper + reapOrphanZombies collects escaped grandchild (#37)" {
+    if (comptime builtin.os.tag != .linux) return;
+
+    const io = std.testing.io;
+    enableSubreaper();
+
+    // Spawn a shell that forks a detached grandchild (setsid/subshell) which
+    // exits shortly after its parent shell exits, leaving an orphan re-parented
+    // to this subreaper process.
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ "/bin/sh", "-c", "(sleep 0.05) </dev/null >/dev/null 2>&1 & echo $!" },
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    });
+    var buf: [64]u8 = undefined;
+    var n: usize = 0;
+    if (child.stdout) |out| {
+        n = out.readStreaming(io, &.{&buf}) catch 0;
+    }
+    _ = try child.wait(io);
+
+    const pid_str = std.mem.trim(u8, buf[0..n], " \r\n\t");
+    const grandchild_pid = try std.fmt.parseInt(i32, pid_str, 10);
+    try std.testing.expect(grandchild_pid > 0);
+
+    // Poll up to 2s for the grandchild to exit and be swept by reapOrphanZombies.
+    var reaped_total: usize = 0;
+    for (0..100) |_| {
+        reaped_total += reapOrphanZombies();
+        if (reaped_total > 0 and kill(grandchild_pid, 0) != 0) break;
+        std.Io.sleep(io, std.Io.Duration.fromMilliseconds(20), .awake) catch {};
+    }
+
+    try std.testing.expect(reaped_total >= 1);
+    try std.testing.expect(kill(grandchild_pid, 0) != 0);
 }
 
 // Singleton process manager for runtime

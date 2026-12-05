@@ -457,6 +457,7 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(exit_code);
     }
     signals_mod.initSignalHandlers();
+    process_manager.enableSubreaper();
     defer process_manager.deinitGlobal();
     defer capabilities_mod.deinitGlobalCache();
     const args = try parseArgs(args_raw[1..]);

@@ -340,6 +340,7 @@ fn executeCommand(alloc: Allocator, io: std.Io, command: []const u8, stdin_str: 
     };
     child_reaped = true;
     process_manager.unregisterProcessGroup(managed_pid);
+    _ = process_manager.reapOrphanZombies();
     if (signals.isInterrupted()) return error.Interrupted;
 
     const exit_code: u8 = switch (term) {

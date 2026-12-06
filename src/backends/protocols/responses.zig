@@ -9,6 +9,7 @@ const proto = @import("../../core/protocol.zig");
 const json = @import("../../core/json.zig");
 const utils = @import("../../core/utils.zig");
 const provider = @import("../provider.zig");
+const capabilities = @import("../capabilities.zig");
 const mod = @import("mod.zig");
 const StreamCtx = mod.StreamCtx;
 const TerminalEventKind = mod.TerminalEventKind;
@@ -157,7 +158,9 @@ pub fn buildRequestBody(
     const w = &buf;
 
     try w.print("{{\"model\":\"{s}\",\"stream\":true", .{model});
-    try appendResponsesReasoning(w, disable_reasoning_effort, reasoning_effort, reasoning_max_tokens, max_tokens, profile);
+    const norm_effort: ?[]const u8 = capabilities.normalizeEffortForModel(model, reasoning_effort) orelse
+        (if (capabilities.isDeepSeekV4Model(model)) @as(?[]const u8, "low") else null);
+    try appendResponsesReasoning(w, disable_reasoning_effort, norm_effort, reasoning_max_tokens, max_tokens, profile);
 
     if (system_prompt.len > 0) {
         const escaped_sys = try json.escape(alloc, system_prompt);

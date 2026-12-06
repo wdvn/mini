@@ -40,6 +40,34 @@ pub fn normalizeModelAlias(model: []const u8) []const u8 {
     return m;
 }
 
+fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len > haystack.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+    }
+    return false;
+}
+
+/// True when the model ID targets DeepSeek V4 variants, whose Responses endpoint
+/// rejects "medium" and "minimal" reasoning_effort values (accepting low/high/xhigh/max).
+pub fn isDeepSeekV4Model(model: []const u8) bool {
+    return containsIgnoreCase(model, "deepseek-v4") or containsIgnoreCase(model, "deepseek_v4");
+}
+
+/// Normalize requested reasoning effort for model-specific wire constraints.
+/// PSEUDOCODE:
+/// 1. Pass through null unchanged.
+/// 2. For DeepSeek V4 models, map unsupported "medium" and "minimal" to "low".
+/// 3. Return effort unchanged for all other models/levels.
+pub fn normalizeEffortForModel(model: []const u8, effort: ?[]const u8) ?[]const u8 {
+    const eff = effort orelse return null;
+    if (isDeepSeekV4Model(model) and (std.mem.eql(u8, eff, "medium") or std.mem.eql(u8, eff, "minimal"))) {
+        return "low";
+    }
+    return eff;
+}
+
 pub const ModelCapability = struct {
     id: []const u8,
     supports_reasoning: bool = false,
@@ -462,5 +490,14 @@ test "capabilities: CapabilityCache put, get, and deinit leak-free" {
     const updated = cache.get("o3-mini");
     try std.testing.expect(updated != null);
     try std.testing.expect(!updated.?.supports_reasoning);
+}
+
+test "capabilities: normalizeEffortForModel maps DeepSeek V4 medium/minimal to low" {
+    try std.testing.expectEqualStrings("low", normalizeEffortForModel("deepseek/deepseek-v4.1-flash-1017-free", "medium").?);
+    try std.testing.expectEqualStrings("low", normalizeEffortForModel("deepseek/deepseek-v4.1-flash-1017-free", "minimal").?);
+    try std.testing.expectEqualStrings("high", normalizeEffortForModel("deepseek/deepseek-v4.1-flash-1017-free", "high").?);
+    try std.testing.expectEqualStrings("low", normalizeEffortForModel("deepseek/deepseek-v4.1-flash-1017-free", "low").?);
+    try std.testing.expect(normalizeEffortForModel("deepseek/deepseek-v4.1-flash-1017-free", null) == null);
+    try std.testing.expectEqualStrings("medium", normalizeEffortForModel("o3-mini", "medium").?);
 }
 

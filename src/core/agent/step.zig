@@ -338,6 +338,7 @@ pub fn modulateReasoningEffort(loop: *AgentLoop, act_id: usize) void {
             }
         }
     }
+    effective_effort = capabilities.normalizeEffortForModel(loop.backend.model(), effective_effort);
 
     // Guard reasoning_max_tokens if set
     if (effective_reasoning_max) |rmt| {

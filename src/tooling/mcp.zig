@@ -48,6 +48,7 @@ const utils = @import("../core/utils.zig");
 const main = @import("../main.zig");
 const hooks = @import("../core/hooks.zig");
 const signals = @import("../core/signals.zig");
+const process_manager = @import("../runtime/process_manager.zig");
 const builtin = @import("builtin");
 
 // ---------------------------------------------------------------------------
@@ -494,13 +495,14 @@ pub const McpServer = struct {
         defer self.mu.unlock();
         if (self.stdin_file == null and self.stdout_file == null) return false;
         if (self.pipes_closed.swap(true, .acq_rel)) return false;
+        const io = main.getIo();
         // Close pipes first so the kernel doesn't re-close them on child exit.
         if (self.stdin_file) |f| {
-            f.close(main.g_io);
+            f.close(io);
             self.stdin_file = null;
         }
         if (self.stdout_file) |f| {
-            f.close(main.g_io);
+            f.close(io);
             self.stdout_file = null;
         }
         if (self.child) |*ch| {
@@ -533,30 +535,87 @@ pub const McpServer = struct {
         self.http_headers_json = "{}";
     }
 
+    /// Non-blocking POSIX reap check. Returns true if the child is no longer
+    /// running (reaped now or already gone via ECHILD) and clears `ch.id` so a
+    /// subsequent `ch.wait()` can never trip `assert(child.id != null)`.
+    fn reapChildNoHang(ch: *Child, io: std.Io) bool {
+        const cid = ch.id orelse return true;
+        if (comptime builtin.os.tag == .windows) return false;
+        const pid: std.posix.pid_t = cid;
+        if (pid <= 0) {
+            ch.id = null;
+            return true;
+        }
+        while (true) {
+            var status: c_int = 0;
+            const w = std.c.waitpid(pid, &status, std.c.W.NOHANG);
+            if (w == pid) {
+                if (ch.stderr) |err_f| {
+                    err_f.close(io);
+                    ch.stderr = null;
+                }
+                ch.id = null;
+                return true;
+            }
+            if (w == 0) return false;
+            switch (std.c.errno(w)) {
+                .INTR => continue,
+                .CHILD => {
+                    if (ch.stderr) |err_f| {
+                        err_f.close(io);
+                        ch.stderr = null;
+                    }
+                    ch.id = null;
+                    return true;
+                },
+                else => return false,
+            }
+        }
+    }
+
     /// Shut down server and release resources.
     pub fn shutdown(self: *McpServer) void {
+        // PSEUDOCODE:
+        // 1. Close stdin/stdout pipes once so child sees EOF.
+        // 2. If child handle exists with active id:
+        //    a. On POSIX, check non-blockingly if already exited/reaped; if still
+        //       alive, send SIGTERM and poll with WNOHANG up to 500ms, then SIGKILL.
+        //    b. Reap via ch.wait(io) at most once if ch.id is still non-null.
+        // 3. Unregister child_pid from orphan-reap protection and clear child_pid.
+        // 4. Free discovered tools, HTTP strings, recv_buf, argv_owned, and name.
+        const io = main.getIo();
         _ = self.closePipesOnce();
 
-        if (self.child_pid) |pid| {
+        if (self.child) |*ch| {
             if (comptime builtin.os.tag != .windows) {
-                if (pid > 0) {
-                    _ = std.posix.kill(-pid, std.posix.SIG.TERM) catch {
-                        _ = std.posix.kill(pid, std.posix.SIG.TERM) catch {};
-                    };
-                    if (self.child) |*ch| {
+                if (ch.id) |cid| {
+                    const pid: std.posix.pid_t = cid;
+                    if (pid > 0 and !reapChildNoHang(ch, io)) {
+                        _ = std.posix.kill(-pid, std.posix.SIG.TERM) catch {
+                            _ = std.posix.kill(pid, std.posix.SIG.TERM) catch {};
+                        };
                         const deadline = utils.milliTimestamp() + 500;
-                        while (utils.milliTimestamp() < deadline) {
-                            if (ch.wait(main.g_io) catch null) |_| break;
+                        while (!reapChildNoHang(ch, io) and utils.milliTimestamp() < deadline) {
+                            std.Io.sleep(io, std.Io.Duration.fromMilliseconds(10), .awake) catch {};
+                        }
+                        if (ch.id != null) {
+                            _ = std.posix.kill(-pid, std.posix.SIG.KILL) catch {
+                                _ = std.posix.kill(pid, std.posix.SIG.KILL) catch {};
+                            };
                         }
                     }
                 }
             }
-        }
-        if (self.child) |*ch| {
-            if (ch.id) |_| {
-                _ = ch.wait(main.g_io) catch {};
+            if (ch.id != null) {
+                _ = ch.wait(io) catch {};
             }
         }
+        if (comptime builtin.os.tag != .windows) {
+            if (self.child_pid) |pid| {
+                if (pid > 0) process_manager.unprotectChildPid(@intCast(pid));
+            }
+        }
+        self.child_pid = null;
         self.freeDiscoveredTools();
 
         // Free http strings (no-op for stdio servers).
@@ -838,14 +897,37 @@ pub const McpClientManager = struct {
             child_env_map_opt = child_map;
         }
 
-        const child = try std.process.spawn(main.g_io, .{
+        var child = try std.process.spawn(main.g_io, .{
             .argv = argv_slice,
             .environ_map = if (child_env_map_opt) |*m| m else null,
             .stdin = .pipe,
             .stdout = .pipe,
         });
+        if (comptime builtin.os.tag != .windows) {
+            if (child.id) |pid| {
+                if (pid > 0) process_manager.protectChildPid(@intCast(pid));
+            }
+        }
 
-        const name_copy = try self.alloc.dupe(u8, name);
+        const name_copy = self.alloc.dupe(u8, name) catch |e| {
+            if (comptime builtin.os.tag != .windows) {
+                if (child.id) |pid| {
+                    if (pid > 0) process_manager.unprotectChildPid(@intCast(pid));
+                }
+            }
+            if (child.stdin) |f| {
+                f.close(main.g_io);
+                child.stdin = null;
+            }
+            if (child.stdout) |f| {
+                f.close(main.g_io);
+                child.stdout = null;
+            }
+            if (child.id != null) _ = child.wait(main.g_io) catch {};
+            for (argv_slice) |arg| self.alloc.free(arg);
+            self.alloc.free(argv_slice);
+            return e;
+        };
         var server = McpServer{
             .alloc = self.alloc,
             .name = name_copy,
@@ -1018,5 +1100,65 @@ test "mcp HTTP server defaults child/pipes to null and shuts down cleanly (#33)"
     try std.testing.expect(!server.closePipesOnce());
     // Full teardown must succeed without touching uninitialized child memory or leaking.
     server.shutdown();
+}
+
+test "mcp shutdown handles already-reaped child without Child.wait panic" {
+    if (comptime builtin.os.tag == .windows) return;
+
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const child = try std.process.spawn(io, .{
+        .argv = &.{ "/bin/sh", "-c", "exit 0" },
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    });
+    const pid = child.id.?;
+
+    // Simulate external reap (e.g. subreaper sweep before shutdown) leaving ECHILD.
+    var status: c_int = 0;
+    while (true) {
+        const w = std.c.waitpid(pid, &status, 0);
+        if (w < 0 and std.c.errno(w) == .INTR) continue;
+        break;
+    }
+
+    var server = McpServer{
+        .alloc = alloc,
+        .name = try alloc.dupe(u8, "already-reaped"),
+        .child = child,
+        .child_pid = pid,
+        .stdin_file = child.stdin,
+        .stdout_file = child.stdout,
+        .tools = .empty,
+    };
+    server.shutdown();
+}
+
+test "mcp shutdown escalates to SIGKILL when child ignores SIGTERM" {
+    if (comptime builtin.os.tag == .windows) return;
+
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const child = try std.process.spawn(io, .{
+        .argv = &.{ "/bin/sh", "-c", "trap '' TERM; sleep 30" },
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    });
+
+    var server = McpServer{
+        .alloc = alloc,
+        .name = try alloc.dupe(u8, "term-ignoring"),
+        .child = child,
+        .child_pid = child.id,
+        .stdin_file = child.stdin,
+        .stdout_file = child.stdout,
+        .tools = .empty,
+    };
+    const t0 = utils.milliTimestamp();
+    server.shutdown();
+    const elapsed_ms = utils.milliTimestamp() - t0;
+    try std.testing.expect(elapsed_ms < 3000);
 }
 

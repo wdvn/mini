@@ -15,31 +15,63 @@ const MAX_TRACKED_PROCESS_GROUPS = 256;
 var tracked_process_groups: [MAX_TRACKED_PROCESS_GROUPS]std.atomic.Value(i32) =
     [_]std.atomic.Value(i32){std.atomic.Value(i32).init(0)} ** MAX_TRACKED_PROCESS_GROUPS;
 
-/// Register a process-group leader for signal-safe parent cleanup.
-pub fn registerProcessGroup(pid: i32) bool {
+const MAX_PROTECTED_CHILD_PIDS = 64;
+var protected_child_pids: [MAX_PROTECTED_CHILD_PIDS]std.atomic.Value(i32) =
+    [_]std.atomic.Value(i32){std.atomic.Value(i32).init(0)} ** MAX_PROTECTED_CHILD_PIDS;
+
+fn registerPidSlot(slots: []std.atomic.Value(i32), pid: i32) bool {
     if (pid <= 0) return false;
-    for (&tracked_process_groups) |*slot| {
+    for (slots) |*slot| {
         if (slot.cmpxchgStrong(0, pid, .acq_rel, .acquire) == null) return true;
     }
     return false;
 }
 
-/// Remove a process-group leader after its child handle has been reaped.
-pub fn unregisterProcessGroup(pid: i32) void {
+fn unregisterPidSlot(slots: []std.atomic.Value(i32), pid: i32) void {
     if (pid <= 0) return;
-    for (&tracked_process_groups) |*slot| {
+    for (slots) |*slot| {
         _ = slot.cmpxchgStrong(pid, 0, .acq_rel, .acquire);
     }
+}
+
+fn hasPidSlot(slots: []const std.atomic.Value(i32), pid: i32) bool {
+    if (pid <= 0) return false;
+    for (slots) |*slot| {
+        if (slot.load(.acquire) == pid) return true;
+    }
+    return false;
+}
+
+/// Register a process-group leader for signal-safe parent cleanup.
+pub fn registerProcessGroup(pid: i32) bool {
+    return registerPidSlot(&tracked_process_groups, pid);
+}
+
+/// Remove a process-group leader after its child handle has been reaped.
+pub fn unregisterProcessGroup(pid: i32) void {
+    unregisterPidSlot(&tracked_process_groups, pid);
 }
 
 /// True if `pid` is currently registered as a tracked direct child whose
 /// caller owns `child.wait()`.
 pub fn isTrackedProcessGroup(pid: i32) bool {
-    if (pid <= 0) return false;
-    for (&tracked_process_groups) |*slot| {
-        if (slot.load(.acquire) == pid) return true;
-    }
-    return false;
+    return hasPidSlot(&tracked_process_groups, pid);
+}
+
+/// Protect a direct child PID (e.g. an MCP server) from `reapOrphanZombies()`
+/// without adding it to `tracked_process_groups` killed on Ctrl-C/watchdog.
+pub fn protectChildPid(pid: i32) void {
+    _ = registerPidSlot(&protected_child_pids, pid);
+}
+
+/// Remove a protected direct child PID after its owner has reaped it.
+pub fn unprotectChildPid(pid: i32) void {
+    unregisterPidSlot(&protected_child_pids, pid);
+}
+
+/// True if `pid` is currently protected from orphan-zombie reaping.
+pub fn isProtectedChildPid(pid: i32) bool {
+    return hasPidSlot(&protected_child_pids, pid);
 }
 
 /// Mark this process as a Linux child subreaper so orphaned grandchildren
@@ -73,7 +105,7 @@ pub fn reapOrphanZombies() usize {
         if (std.os.linux.errno(rc) != .SUCCESS) break;
         const pid: i32 = info.fields.common.first.piduid.pid;
         if (pid <= 0) break;
-        if (isTrackedProcessGroup(pid)) break;
+        if (isTrackedProcessGroup(pid) or isProtectedChildPid(pid)) break;
 
         const w = std.c.waitpid(pid, null, std.c.W.NOHANG);
         if (w <= 0) break;
@@ -675,6 +707,29 @@ test "enableSubreaper + reapOrphanZombies collects escaped grandchild (#37)" {
 
     try std.testing.expect(reaped_total >= 1);
     try std.testing.expect(kill(grandchild_pid, 0) != 0);
+}
+
+test "reapOrphanZombies does not steal protected child pid" {
+    if (comptime builtin.os.tag != .linux) return;
+
+    const io = std.testing.io;
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ "/bin/sh", "-c", "exit 0" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    const pid: i32 = @intCast(child.id.?);
+    protectChildPid(pid);
+    defer unprotectChildPid(pid);
+
+    // Wait briefly so the child becomes an exited zombie before sweeping.
+    std.Io.sleep(io, std.Io.Duration.fromMilliseconds(50), .awake) catch {};
+    _ = reapOrphanZombies();
+
+    // Protected child must still be reapable by its owner without ECHILD.
+    const term = try child.wait(io);
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, term);
 }
 
 // Singleton process manager for runtime

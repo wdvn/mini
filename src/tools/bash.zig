@@ -1,6 +1,6 @@
 //! tools/bash.zig — Shell command execution tool.
 //!
-//! Runs shell commands via `/bin/sh -c` and returns stdout + stderr.
+//! Runs shell commands via `/bin/bash` (fallback `/bin/sh`) `-c` and returns stdout + stderr.
 //! Includes safety checks to block hazardous commands.
 //!
 //! ## Concurrent I/O
@@ -224,18 +224,46 @@ test "bash tool: process group interruption terminates sleeping command promptly
     }
 }
 
+test "bash tool: supports bash syntax like PIPESTATUS when bash exists" {
+    const alloc = std.testing.allocator;
+    const io = main.getIo();
+    if (std.mem.eql(u8, resolveShellPath(io), "/bin/sh")) return error.SkipZigTest;
+
+    const input = "{\"command\":\"true | true; echo ${PIPESTATUS[0]}\"}";
+    const res = try executeTool(alloc, io, input);
+    defer alloc.free(res);
+    try std.testing.expect(std.mem.indexOf(u8, res, "Bad substitution") == null);
+    try std.testing.expectEqualStrings("0", std.mem.trim(u8, res, " \n\r\t\""));
+}
+
+/// Resolve the shell binary used to execute commands.
+// PSEUDOCODE:
+// 1. If /bin/bash is accessible -> return "/bin/bash"
+// 2. Else if /usr/bin/bash is accessible -> return "/usr/bin/bash"
+// 3. Else return "/bin/sh" (minimal systems without bash)
+fn resolveShellPath(io: std.Io) []const u8 {
+    if (std.Io.Dir.cwd().access(io, "/bin/bash", .{})) |_| {
+        return "/bin/bash";
+    } else |_| {}
+    if (std.Io.Dir.cwd().access(io, "/usr/bin/bash", .{})) |_| {
+        return "/usr/bin/bash";
+    } else |_| {}
+    return "/bin/sh";
+}
+
 /// Run shell command and collect output.
 /// Uses separate thread to read stderr concurrently with stdout to avoid pipe deadlock.
 /// Buffers are heap-allocated (128KB per stream).
 // PSEUDOCODE:
-// 1. Spawn /bin/sh with pgid = 0 so all children/grandchildren share a process group
+// 1. Spawn the resolved shell (bash when available) with pgid = 0 so all children/grandchildren share a process group
 // 2. Track pid in g_active_pid
 // 3. Concurrently drain stdout and stderr using interrupt-aware drainPipe
 // 4. If signals.isInterrupted(), force-kill process group before waiting
 // 5. Wait for child and return output or error.Interrupted
 fn spawnBashChild(io: std.Io, command: []const u8, stdin_str: ?[]const u8) !std.process.Child {
     // PSEUDOCODE: Spawn a parent-death-protected managed shell and deliver stdin if provided.
-    const argv = [_][]const u8{ "/bin/sh", "-c", command };
+    const shell_path = resolveShellPath(io);
+    const argv = [_][]const u8{ shell_path, "-c", command };
     var child = try process_manager.spawnManaged(
         io,
         &argv,

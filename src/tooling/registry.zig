@@ -98,52 +98,73 @@ pub fn setPolicy(allowlist: ?[]const u8, blocklist: ?[]const u8) void {
 // Dispatch
 // ---------------------------------------------------------------------------
 
-fn executeToolInternal(alloc: Allocator, io: std.Io, name: []const u8, input_json: []const u8) ![]u8 {
+/// Structured outcome returned by tool dispatch so callers can observe real failures.
+pub const ToolExecOutcome = struct {
+    output: []u8,
+    is_error: bool,
+};
+
+fn okOutcome(output: []u8) ToolExecOutcome {
+    return .{ .output = output, .is_error = false };
+}
+
+fn fromBashOutcome(res: bash_tool.ToolOutcome) ToolExecOutcome {
+    return .{ .output = res.output, .is_error = res.is_error };
+}
+
+fn fromFileOutcome(res: file_tool.ToolOutcome) ToolExecOutcome {
+    return .{ .output = res.output, .is_error = res.is_error };
+}
+
+fn executeToolInternalDetailed(alloc: Allocator, io: std.Io, name: []const u8, input_json: []const u8) !ToolExecOutcome {
     // Built-in tool dispatch
-    if (std.mem.eql(u8, name, "bash")) return bash_tool.executeTool(alloc, io, input_json);
-    if (std.mem.eql(u8, name, "file_read")) return file_tool.readTool(alloc, io, input_json);
-    if (std.mem.eql(u8, name, "file_write")) return file_tool.writeTool(alloc, io, input_json);
-    if (std.mem.eql(u8, name, "file_edit")) return file_tool.editTool(alloc, io, input_json);
-    if (std.mem.eql(u8, name, "glob")) return glob_tool.executeTool(alloc, io, input_json);
-    if (std.mem.eql(u8, name, "grep")) return grep_tool.executeTool(alloc, io, input_json);
-    if (std.mem.eql(u8, name, "http_request")) return http_tool.executeTool(alloc, input_json);
-    if (std.mem.eql(u8, name, "invoke_subagent")) return subagent.executeTool(alloc, io, input_json);
-    if (std.mem.eql(u8, name, "batch_invoke_subagents")) return batch_subagent.executeTool(alloc, io, input_json);
-    if (std.mem.eql(u8, name, "artifact_write")) return artifact_tool.writeTool(alloc, io, input_json);
-    if (std.mem.eql(u8, name, "artifact_read")) return artifact_tool.readTool(alloc, io, input_json);
-    if (std.mem.eql(u8, name, "artifact_list")) return artifact_tool.listTool(alloc, io, input_json);
-    if (std.mem.eql(u8, name, "compress_done")) return compress.compressDoneTool(alloc, io, input_json);
-    if (std.mem.eql(u8, name, "memory_write")) return memory_tool.memoryWriteTool(alloc, io, input_json);
-    if (std.mem.eql(u8, name, "session_diagnostics")) return session_diag.executeTool(alloc, io, input_json);
-    if (std.mem.eql(u8, name, "generate_image")) return media_gen_tool.generateImageTool(alloc, io, input_json);
-    if (std.mem.eql(u8, name, "generate_video")) return media_gen_tool.generateVideoTool(alloc, io, input_json);
-    if (std.mem.eql(u8, name, "image_attach")) return media_gen_tool.attachImageTool(alloc, io, input_json);
-    if (std.mem.eql(u8, name, "skills")) return executeSkills(alloc, io, input_json);
-    if (std.mem.eql(u8, name, "tool_search")) return executeToolSearch(alloc, input_json);
-    if (std.mem.eql(u8, name, "codeact")) return executeCodeActTool(alloc, io, input_json);
+    if (std.mem.eql(u8, name, "bash")) return fromBashOutcome(try bash_tool.executeToolWithStatus(alloc, io, input_json));
+    if (std.mem.eql(u8, name, "file_read")) return fromFileOutcome(try file_tool.readToolWithStatus(alloc, io, input_json));
+    if (std.mem.eql(u8, name, "file_write")) return fromFileOutcome(try file_tool.writeToolWithStatus(alloc, io, input_json));
+    if (std.mem.eql(u8, name, "file_edit")) return fromFileOutcome(try file_tool.editToolWithStatus(alloc, io, input_json));
+    if (std.mem.eql(u8, name, "glob")) return okOutcome(try glob_tool.executeTool(alloc, io, input_json));
+    if (std.mem.eql(u8, name, "grep")) return okOutcome(try grep_tool.executeTool(alloc, io, input_json));
+    if (std.mem.eql(u8, name, "http_request")) return okOutcome(try http_tool.executeTool(alloc, input_json));
+    if (std.mem.eql(u8, name, "invoke_subagent")) return okOutcome(try subagent.executeTool(alloc, io, input_json));
+    if (std.mem.eql(u8, name, "batch_invoke_subagents")) return okOutcome(try batch_subagent.executeTool(alloc, io, input_json));
+    if (std.mem.eql(u8, name, "artifact_write")) return okOutcome(try artifact_tool.writeTool(alloc, io, input_json));
+    if (std.mem.eql(u8, name, "artifact_read")) return okOutcome(try artifact_tool.readTool(alloc, io, input_json));
+    if (std.mem.eql(u8, name, "artifact_list")) return okOutcome(try artifact_tool.listTool(alloc, io, input_json));
+    if (std.mem.eql(u8, name, "compress_done")) return okOutcome(try compress.compressDoneTool(alloc, io, input_json));
+    if (std.mem.eql(u8, name, "memory_write")) return okOutcome(try memory_tool.memoryWriteTool(alloc, io, input_json));
+    if (std.mem.eql(u8, name, "session_diagnostics")) return okOutcome(try session_diag.executeTool(alloc, io, input_json));
+    if (std.mem.eql(u8, name, "generate_image")) return okOutcome(try media_gen_tool.generateImageTool(alloc, io, input_json));
+    if (std.mem.eql(u8, name, "generate_video")) return okOutcome(try media_gen_tool.generateVideoTool(alloc, io, input_json));
+    if (std.mem.eql(u8, name, "image_attach")) return okOutcome(try media_gen_tool.attachImageTool(alloc, io, input_json));
+    if (std.mem.eql(u8, name, "skills")) return okOutcome(try executeSkills(alloc, io, input_json));
+    if (std.mem.eql(u8, name, "tool_search")) return okOutcome(try executeToolSearch(alloc, input_json));
+    if (std.mem.eql(u8, name, "codeact")) return executeCodeActToolDetailed(alloc, io, input_json);
 
     // Common LLM alias fallback normalization
-    if (std.mem.eql(u8, name, "read") or std.mem.eql(u8, name, "read_file")) return file_tool.readTool(alloc, io, input_json);
-    if (std.mem.eql(u8, name, "write") or std.mem.eql(u8, name, "write_file")) return file_tool.writeTool(alloc, io, input_json);
-    if (std.mem.eql(u8, name, "edit") or std.mem.eql(u8, name, "edit_file")) return file_tool.editTool(alloc, io, input_json);
-    if (std.mem.eql(u8, name, "sh") or std.mem.eql(u8, name, "shell") or std.mem.eql(u8, name, "terminal")) return bash_tool.executeTool(alloc, io, input_json);
+    if (std.mem.eql(u8, name, "read") or std.mem.eql(u8, name, "read_file")) return fromFileOutcome(try file_tool.readToolWithStatus(alloc, io, input_json));
+    if (std.mem.eql(u8, name, "write") or std.mem.eql(u8, name, "write_file")) return fromFileOutcome(try file_tool.writeToolWithStatus(alloc, io, input_json));
+    if (std.mem.eql(u8, name, "edit") or std.mem.eql(u8, name, "edit_file")) return fromFileOutcome(try file_tool.editToolWithStatus(alloc, io, input_json));
+    if (std.mem.eql(u8, name, "sh") or std.mem.eql(u8, name, "shell") or std.mem.eql(u8, name, "terminal")) return fromBashOutcome(try bash_tool.executeToolWithStatus(alloc, io, input_json));
 
     // MCP fallback: names follow "server__toolname" format
     while (!g_registry_mutex.tryLock()) {}
     const mgr = g_mcp;
     g_registry_mutex.unlock();
     if (mgr) |m| {
-        if (m.callTool(name, input_json)) |result| return result;
+        if (m.callTool(name, input_json)) |result| return okOutcome(result);
     }
 
-    return std.fmt.allocPrint(
-        alloc,
-        "Tool does not exist: '{s}'. Use 'skills' tool to view available tools.",
-        .{name},
-    );
+    return .{
+        .output = try std.fmt.allocPrint(
+            alloc,
+            "Tool does not exist: '{s}'. Use 'skills' tool to view available tools.",
+            .{name},
+        ),
+        .is_error = true,
+    };
 }
 
-fn executeCodeActTool(alloc: Allocator, io: std.Io, input_json: []const u8) ![]u8 {
+fn executeCodeActToolDetailed(alloc: Allocator, io: std.Io, input_json: []const u8) !ToolExecOutcome {
     const code = json.findString(input_json, "code") orelse return error.MissingCodeArgument;
     const engine = try quickjs.Engine.init(alloc, io);
     defer engine.deinit();
@@ -165,19 +186,26 @@ fn executeCodeActTool(alloc: Allocator, io: std.Io, input_json: []const u8) ![]u
         if (res.stdout.len == 0 and res.return_value_json == null) {
             try out_buf.writeAll("(Code executed successfully with no output)\n");
         }
-        return alloc.dupe(u8, out_buf.list.items);
+        return .{ .output = try alloc.dupe(u8, out_buf.list.items), .is_error = false };
     } else {
-        return std.fmt.allocPrint(
-            alloc,
-            "[CodeAct Error]: {s}\n{s}",
-            .{ res.error_message orelse "JS execution error", res.stdout },
-        );
+        return .{
+            .output = try std.fmt.allocPrint(
+                alloc,
+                "[CodeAct Error]: {s}\n{s}",
+                .{ res.error_message orelse "JS execution error", res.stdout },
+            ),
+            .is_error = true,
+        };
     }
 }
 
-/// Execute tool by name.
-/// Returns string result. Caller must free.
-pub fn executeTool(alloc: Allocator, io: std.Io, name: []const u8, input_json: []const u8) ![]u8 {
+/// Execute tool by name, returning both output string and business/execution error status.
+/// Caller owns `outcome.output` and must free it.
+// PSEUDOCODE:
+// 1. Check policy permission; return is_error=true and post-tool-use hook if denied.
+// 2. Dispatch pre-tool-use hook and run executeToolInternalDetailed.
+// 3. Propagate error.Interrupted immediately; otherwise capture is_error and dispatch post-tool-use hook.
+pub fn executeToolDetailed(alloc: Allocator, io: std.Io, name: []const u8, input_json: []const u8) !ToolExecOutcome {
     // Policy check
     if (!isPermitted(name)) {
         const err_msg = try std.fmt.allocPrint(alloc, "Tool '{s}' is denied by current policy.", .{name});
@@ -188,7 +216,7 @@ pub fn executeTool(alloc: Allocator, io: std.Io, name: []const u8, input_json: [
             .tool_result = err_msg,
             .is_error = true,
         });
-        return err_msg;
+        return .{ .output = err_msg, .is_error = true };
     }
 
     hooks.dispatch(alloc, io, .{
@@ -197,20 +225,17 @@ pub fn executeTool(alloc: Allocator, io: std.Io, name: []const u8, input_json: [
         .input_json = input_json,
     });
 
-    var is_error = false;
-    // PSEUDOCODE:
-    // 1. Execute tool handler
-    // 2. If Interrupted error or signals.isInterrupted(), propagate error.Interrupted immediately
-    // 3. Otherwise wrap error message and dispatch post-tool-use hook
-    const res = executeToolInternal(alloc, io, name, input_json) catch |e| blk: {
+    const outcome = executeToolInternalDetailed(alloc, io, name, input_json) catch |e| blk: {
         if (e == error.Interrupted or signals.isInterrupted()) {
             return error.Interrupted;
         }
-        is_error = true;
-        break :blk try std.fmt.allocPrint(alloc, "Tool error: {s}", .{@errorName(e)});
+        break :blk ToolExecOutcome{
+            .output = try std.fmt.allocPrint(alloc, "Tool error: {s}", .{@errorName(e)}),
+            .is_error = true,
+        };
     };
     if (signals.isInterrupted()) {
-        alloc.free(res);
+        alloc.free(outcome.output);
         return error.Interrupted;
     }
 
@@ -218,11 +243,17 @@ pub fn executeTool(alloc: Allocator, io: std.Io, name: []const u8, input_json: [
         .event = "post-tool-use",
         .tool_name = name,
         .input_json = input_json,
-        .tool_result = res,
-        .is_error = is_error,
+        .tool_result = outcome.output,
+        .is_error = outcome.is_error,
     });
 
-    return res;
+    return outcome;
+}
+
+/// Execute tool by name.
+/// Returns string result. Caller must free.
+pub fn executeTool(alloc: Allocator, io: std.Io, name: []const u8, input_json: []const u8) ![]u8 {
+    return (try executeToolDetailed(alloc, io, name, input_json)).output;
 }
 
 // ---------------------------------------------------------------------------
@@ -1567,5 +1598,22 @@ test "registry: executeSkills sub-resource resolution and path traversal" {
     const out_bad = try executeSkills(alloc, io, query_bad);
     defer alloc.free(out_bad);
     try std.testing.expect(std.mem.indexOf(u8, out_bad, "Security error") != null);
+}
+
+test "registry: executeToolDetailed reports bash exit!=0 and unknown tool as errors" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    const fail_bash = try executeToolDetailed(alloc, io, "bash", "{\"command\":\"exit 2\"}");
+    defer alloc.free(fail_bash.output);
+    try std.testing.expect(fail_bash.is_error);
+
+    const ok_bash = try executeToolDetailed(alloc, io, "bash", "{\"command\":\"true\"}");
+    defer alloc.free(ok_bash.output);
+    try std.testing.expect(!ok_bash.is_error);
+
+    const unknown = try executeToolDetailed(alloc, io, "nonexistent_tool_xyz", "{}");
+    defer alloc.free(unknown.output);
+    try std.testing.expect(unknown.is_error);
 }
 

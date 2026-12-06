@@ -77,36 +77,58 @@ pub const rules = @import("bash_rules.zig");
 /// Output buffer limit (bytes). Heap-allocated.
 const MAX_OUTPUT = 128 * 1024;
 
-/// Execute the bash tool.
+/// Structured outcome from executing the bash tool.
+pub const ToolOutcome = struct {
+    output: []u8,
+    is_error: bool,
+};
+
+/// Execute the bash tool, returning both formatted output and error status.
 /// Input: JSON string with "command" field.
-/// Output: stdout/stderr of command, or error message.
-pub fn executeTool(alloc: Allocator, io: std.Io, input_json: []const u8) ![]u8 {
+/// PSEUDOCODE:
+/// 1. Parse command parameter; return is_error=true when missing or blank.
+/// 2. Enforce safety blocklist; return is_error=true when blocked.
+/// 3. Execute command and propagate non-zero exit code / signal kill as is_error=true.
+pub fn executeToolWithStatus(alloc: Allocator, io: std.Io, input_json: []const u8) !ToolOutcome {
     // Unescape JSON string: command containing \" \n must become literals
-    // before being passed to /bin/sh.
+    // before being passed to the shell.
     const command = (try json.findStringOwned(alloc, input_json, "command")) orelse
         (try json.findStringOwned(alloc, input_json, "cmd")) orelse
         (try json.findStringOwned(alloc, input_json, "script")) orelse
-        return std.fmt.allocPrint(alloc, "Error: missing 'command' parameter", .{});
+        return .{ .output = try std.fmt.allocPrint(alloc, "Error: missing 'command' parameter", .{}), .is_error = true };
     defer alloc.free(command);
 
     // Empty command check
     if (std.mem.trim(u8, command, " \r\n\t").len == 0) {
-        return std.fmt.allocPrint(alloc, "Error: 'command' parameter cannot be empty. Please provide a valid shell command.", .{});
+        return .{
+            .output = try std.fmt.allocPrint(alloc, "Error: 'command' parameter cannot be empty. Please provide a valid shell command.", .{}),
+            .is_error = true,
+        };
     }
 
     // Safety check: only an actually-invoked destructive command is blocked.
     if (rules.firstViolation(command)) |pattern| {
-        return std.fmt.allocPrint(
-            alloc,
-            "BLOCKED: Command blocked by safety policy.\nCommand: {s}\nPattern: {s}",
-            .{ command, pattern },
-        );
+        return .{
+            .output = try std.fmt.allocPrint(
+                alloc,
+                "BLOCKED: Command blocked by safety policy.\nCommand: {s}\nPattern: {s}",
+                .{ command, pattern },
+            ),
+            .is_error = true,
+        };
     }
 
     const stdin_str = try json.findStringOwned(alloc, input_json, "stdin");
     defer if (stdin_str) |s| alloc.free(s);
 
-    return executeCommand(alloc, io, command, stdin_str);
+    return executeCommandWithStatus(alloc, io, command, stdin_str);
+}
+
+/// Execute the bash tool.
+/// Input: JSON string with "command" field.
+/// Output: stdout/stderr of command, or error message.
+pub fn executeTool(alloc: Allocator, io: std.Io, input_json: []const u8) ![]u8 {
+    return (try executeToolWithStatus(alloc, io, input_json)).output;
 }
 
 // ---------------------------------------------------------------------------
@@ -236,6 +258,19 @@ test "bash tool: supports bash syntax like PIPESTATUS when bash exists" {
     try std.testing.expectEqualStrings("0", std.mem.trim(u8, res, " \n\r\t\""));
 }
 
+test "bash tool: executeToolWithStatus propagates non-zero exit code" {
+    const alloc = std.testing.allocator;
+    const io = main.getIo();
+
+    const fail_out = try executeToolWithStatus(alloc, io, "{\"command\":\"exit 1\"}");
+    defer alloc.free(fail_out.output);
+    try std.testing.expect(fail_out.is_error);
+
+    const ok_out = try executeToolWithStatus(alloc, io, "{\"command\":\"true\"}");
+    defer alloc.free(ok_out.output);
+    try std.testing.expect(!ok_out.is_error);
+}
+
 /// Resolve the shell binary used to execute commands.
 // PSEUDOCODE:
 // 1. If /bin/bash is accessible -> return "/bin/bash"
@@ -337,11 +372,11 @@ fn formatCommandOutput(alloc: Allocator, stdout_slice: []const u8, stderr_slice:
     return result.toOwnedSlice();
 }
 
-fn executeCommand(alloc: Allocator, io: std.Io, command: []const u8, stdin_str: ?[]const u8) ![]u8 {
+fn executeCommandWithStatus(alloc: Allocator, io: std.Io, command: []const u8, stdin_str: ?[]const u8) !ToolOutcome {
     // PSEUDOCODE:
-    // 1. Spawn /bin/sh child and track pid.
+    // 1. Spawn shell child and track pid.
     // 2. Concurrently drain pipes into allocated buffers.
-    // 3. Check for interrupts, await child termination, and format output.
+    // 3. Check for interrupts, await child termination, and return output + exit status flag.
     var child = try spawnBashChild(io, command, stdin_str);
     const managed_pid = if (child.id) |pid| @as(i32, @intCast(pid)) else 0;
     if (child.id) |pid| g_active_pid.store(pid, .release);
@@ -364,7 +399,10 @@ fn executeCommand(alloc: Allocator, io: std.Io, command: []const u8, stdin_str: 
 
     const term = child.wait(io) catch |e| {
         if (signals.isInterrupted()) return error.Interrupted;
-        return std.fmt.allocPrint(alloc, "Wait error: {s}", .{@errorName(e)});
+        return .{
+            .output = try std.fmt.allocPrint(alloc, "Wait error: {s}", .{@errorName(e)}),
+            .is_error = true,
+        };
     };
     child_reaped = true;
     process_manager.unregisterProcessGroup(managed_pid);
@@ -373,8 +411,14 @@ fn executeCommand(alloc: Allocator, io: std.Io, command: []const u8, stdin_str: 
 
     const exit_code: u8 = switch (term) {
         .exited => |code| code,
-        .signal => |sig| return std.fmt.allocPrint(alloc, "Killed by signal {d}", .{@intFromEnum(sig)}),
+        .signal => |sig| return .{
+            .output = try std.fmt.allocPrint(alloc, "Killed by signal {d}", .{@intFromEnum(sig)}),
+            .is_error = true,
+        },
         else => 1,
     };
-    return formatCommandOutput(alloc, stdout_buf[0..stdolen], stderr_buf[0..stdelen], exit_code, stdout_trunc, stderr_trunc);
+    return .{
+        .output = try formatCommandOutput(alloc, stdout_buf[0..stdolen], stderr_buf[0..stdelen], exit_code, stdout_trunc, stderr_trunc),
+        .is_error = exit_code != 0,
+    };
 }

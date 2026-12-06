@@ -810,6 +810,7 @@ test {
     _ = @import("lib/http_request.zig");
     _ = @import("lib/graph.zig");
     _ = @import("tools/bash.zig");
+    _ = @import("tools/file.zig");
     _ = @import("acp/server.zig");
     _ = @import("ui/unicode.zig");
     _ = @import("ui/history.zig");

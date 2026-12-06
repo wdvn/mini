@@ -428,11 +428,16 @@ pub fn executeSingleTool(
     // following acts even when the model calls a deferred tool directly
     // (no tool_search round-trip). Grow-only, so the cache prefix is safe.
     if (tools_mod.isDeferredToolsEnabled()) tools_mod.promoteTool(tu.name);
-    const result = tools_mod.executeTool(self.alloc, self.io, tu.name, tu.input_json) catch |e| blk: {
-        if (e == error.Interrupted or signals.isInterrupted()) return error.Interrupted;
-        is_err = true;
-        any_tool_err.* = true;
-        break :blk try std.fmt.allocPrint(self.alloc, "Tool error: {s}", .{@errorName(e)});
+    const result = blk: {
+        const exec_out = tools_mod.executeToolDetailed(self.alloc, self.io, tu.name, tu.input_json) catch |e| {
+            if (e == error.Interrupted or signals.isInterrupted()) return error.Interrupted;
+            is_err = true;
+            any_tool_err.* = true;
+            break :blk try std.fmt.allocPrint(self.alloc, "Tool error: {s}", .{@errorName(e)});
+        };
+        is_err = exec_out.is_error;
+        if (is_err) any_tool_err.* = true;
+        break :blk exec_out.output;
     };
     if (signals.isInterrupted()) {
         self.alloc.free(result);

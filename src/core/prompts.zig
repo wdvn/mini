@@ -77,6 +77,7 @@ pub const pg_orbit_must_list = root.pg_orbit_must_list;
 pub const memact_expansion_system_prompt = root.memact_expansion_system_prompt;
 pub const memact_extraction_system_prompt = root.memact_extraction_system_prompt;
 pub const memact_extraction_user_prompt_head = root.memact_extraction_user_prompt_head;
+pub const memact_memory_header = root.memact_memory_header;
 pub const memact_compaction_prompt = root.memact_compaction_prompt;
 pub const legacy_compaction_prompt = root.legacy_compaction_prompt;
 pub const post_compact_skills_prefix = root.post_compact_skills_prefix;

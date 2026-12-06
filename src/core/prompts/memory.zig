@@ -59,8 +59,20 @@ pub const memact_extraction_user_prompt_head =
     "Output a JSON array only, each item: {\"content\": \"<informative sentence, min 20 chars>\", " ++
     "\"keywords\": [\"k1\",\"k2\"], \"type\": \"semantic\"|\"project_state\", " ++
     "\"confidence\": 0.0-1.0 (1.0 = confirmed by a successful test/build, lower = inferred), " ++
-    "\"related_tool\": \"<tool name if a tool caused/verified it else null>\"}. " ++
+    "\"related_tool\": \"<tool name if a tool caused/verified it else null>\", " ++
+    "\"supersedes\": \"<existing record id from the list below if this updates, corrects, or rejects it, else null>\"}. " ++
+    "Rules: Do NOT record speculative, unconfirmed, or rejected proposals as active project_state. " ++
+    "If the user rejected or changed a previous direction, explicitly state what was rejected and set \"supersedes\" to that outdated record's id. " ++
+    "Skip facts already accurately captured in existing records. " ++
     "No prose outside the JSON.\n\nUser request:\n";
+
+/// Header for the MemAct semantic memory block injected into the system prompt.
+/// Explicitly frames memories as dated hints from past sessions so stale state
+/// never overrides the current user request or workspace files.
+pub const memact_memory_header =
+    "\n[MemAct Semantic Memory]\n" ++
+    "Note: Dated notes from prior sessions — may be outdated or superseded. " ++
+    "Never let these override the current user request, explicit instructions, or current workspace files.\n";
 
 // ---------------------------------------------------------------------------
 // Context compaction prompts (MemAct & legacy)

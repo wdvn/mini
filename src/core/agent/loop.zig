@@ -47,6 +47,7 @@ const tokens_mod = @import("../memact/tokens.zig");
 const graph_store_mod = @import("../memact/graph_store.zig");
 const store_mod = @import("../memact/store.zig");
 const bm25_mod = @import("../memact/bm25.zig");
+const policy_mod = @import("../memact/policy.zig");
 const snapshot_mod = @import("../snapshot.zig");
 const cas_mod = @import("../cas.zig");
 const prompts_mod = @import("../prompts.zig");
@@ -70,6 +71,138 @@ const spinner_mod = @import("../../ui/spinner.zig");
 pub var g_agent_mutex = std.atomic.Mutex.unlocked;
 
 var g_active_agent: ?*AgentLoop = null;
+
+/// Lightweight reference to an active memory entry for dedup and supersedes checks.
+pub const ExistingMemoryRef = struct {
+    id: []const u8,
+    content: []const u8,
+};
+
+/// Action decided by `decideExtractedMemoryAction` for a single extracted fact.
+pub const ExtractedMemoryAction = union(enum) {
+    skip,
+    /// Append the extracted fact; optional slice is a validated `supersedes` ID
+    /// borrowed from the `existing` slice passed to `decideExtractedMemoryAction`.
+    append: ?[]const u8,
+};
+
+/// Pure policy gate for end-of-turn extracted memories.
+///
+/// PSEUDOCODE:
+/// 1. Build a content slice list from `existing` and run `policy_mod.decide`
+///    (rejects secrets, oversized records, session cap, and exact duplicates).
+/// 2. Validate optional `requested_supersedes` against active record IDs so
+///    hallucinated or dangling IDs are never written.
+/// 3. `.reject` -> `.skip`.
+/// 4. `.update => |matched|` -> `.append` with `valid_requested` or the newest
+///    active entry whose content matches `matched`.
+/// 5. `.add` -> `.append` with `valid_requested` (or null).
+pub fn decideExtractedMemoryAction(
+    alloc: Allocator,
+    candidate: []const u8,
+    candidate_tokens: u64,
+    writes_this_batch: usize,
+    requested_supersedes: ?[]const u8,
+    existing: []const ExistingMemoryRef,
+) !ExtractedMemoryAction {
+    const existing_contents = try alloc.alloc([]const u8, existing.len);
+    defer alloc.free(existing_contents);
+    for (existing, 0..) |e, i| existing_contents[i] = e.content;
+
+    const cfg = policy_mod.Config{ .max_writes_per_session = 5 };
+    const decision = try policy_mod.decide(
+        alloc,
+        cfg,
+        candidate,
+        candidate_tokens,
+        writes_this_batch,
+        existing_contents,
+    );
+
+    const valid_requested: ?[]const u8 = blk: {
+        const req = requested_supersedes orelse break :blk null;
+        if (req.len == 0) break :blk null;
+        for (existing) |e| {
+            if (std.mem.eql(u8, e.id, req)) break :blk e.id;
+        }
+        break :blk null;
+    };
+
+    return switch (decision) {
+        .reject => .skip,
+        .add => .{ .append = valid_requested },
+        .update => |matched_content| blk: {
+            if (valid_requested) |vr| break :blk .{ .append = vr };
+            var idx = existing.len;
+            while (idx > 0) {
+                idx -= 1;
+                if (std.mem.eql(u8, existing[idx].content, matched_content)) {
+                    break :blk .{ .append = existing[idx].id };
+                }
+            }
+            break :blk .{ .append = null };
+        },
+    };
+}
+
+/// Half-life for MemAct semantic memory recency decay (7 days in milliseconds).
+pub const memact_recency_half_life_ms: f64 = 7.0 * 24.0 * 60.0 * 60.0 * 1000.0;
+
+/// Entry paired with its fused BM25/RRF score and corpus index for recency re-ranking.
+pub const ScoredMemory = struct {
+    entry: *store_mod.MemoryEntry,
+    score: f32,
+    doc_index: usize,
+};
+
+/// Apply hyperbolic recency decay `score / (1 + age_ms / half_life_ms)` and sort
+/// descending by decayed score. Undated legacy records (`ts <= 0`) receive a 0.5x
+/// penalty so dated recent facts win over undated records. Ties prefer newer `ts`
+/// first, then higher `doc_index` (newer append order).
+pub fn applyRecencyDecayAndSort(items: []ScoredMemory, now_ms: i64) void {
+    // PSEUDOCODE:
+    // 1. For each scored item, apply recency multiplier based on (now_ms - entry.ts).
+    // 2. Sort descending by decayed score; tie-break newer ts first, then higher doc_index.
+    for (items) |*item| {
+        if (item.entry.ts <= 0) {
+            item.score *= 0.5;
+        } else if (now_ms > item.entry.ts) {
+            const age_ms: f64 = @floatFromInt(now_ms - item.entry.ts);
+            const decay: f64 = 1.0 / (1.0 + age_ms / memact_recency_half_life_ms);
+            item.score = @floatCast(@as(f64, item.score) * decay);
+        }
+    }
+    std.mem.sort(ScoredMemory, items, {}, struct {
+        fn lessThan(_: void, a: ScoredMemory, b: ScoredMemory) bool {
+            if (a.score != b.score) return a.score > b.score;
+            if (a.entry.ts != b.entry.ts) return a.entry.ts > b.entry.ts;
+            return a.doc_index > b.doc_index;
+        }
+    }.lessThan);
+}
+
+/// Format epoch milliseconds as UTC "YYYY-MM-DD" into `buf`.
+/// Returns null for non-positive timestamps or formatting overflow.
+pub fn formatUtcDate(ts_ms: i64, buf: *[10]u8) ?[]const u8 {
+    if (ts_ms <= 0) return null;
+    const secs: u64 = @intCast(@divTrunc(ts_ms, 1000));
+    const es = std.time.epoch.EpochSeconds{ .secs = secs };
+    const yd = es.getEpochDay().calculateYearDay();
+    const md = yd.calculateMonthDay();
+    return std.fmt.bufPrint(buf, "{d:0>4}-{d:0>2}-{d:0>2}", .{
+        yd.year,
+        md.month.numeric(),
+        md.day_index + 1,
+    }) catch null;
+}
+
+/// Return a UTF-8 safe prefix of `s` at most `max_bytes` long.
+fn utf8Prefix(s: []const u8, max_bytes: usize) []const u8 {
+    if (s.len <= max_bytes) return s;
+    var end = max_bytes;
+    while (end > 0 and (s[end] & 0xC0) == 0x80) : (end -= 1) {}
+    return s[0..end];
+}
 
 /// Extract a skill name from a `.../skills/<name>/SKILL.md`
 /// path, or null if the path does not look like a skill file.
@@ -1306,6 +1439,40 @@ fn recordSkillLoaded(self: *AgentLoop, tool_name: []const u8, input_json: ?[]con
             const tail = if (msg.len > 400) msg[msg.len - 400 ..] else msg;
             try prompt.appendSlice(self.alloc, tail);
         }
+
+        // Provide the newest active project_state records (up to 12) so the extractor
+        // can emit valid `supersedes` IDs when a direction is updated or rejected,
+        // and avoid duplicating existing state.
+        if (self.memory_store) |ms| {
+            const existing_entries_opt = ms.loadIndex(self.io) catch null;
+            defer if (existing_entries_opt) |e| store_mod.MemoryStore.freeEntries(self.alloc, e);
+            const existing_entries: []const store_mod.MemoryEntry = existing_entries_opt orelse &.{};
+
+            var state_indices: [12]usize = undefined;
+            var state_count: usize = 0;
+            var idx = existing_entries.len;
+            while (idx > 0 and state_count < state_indices.len) {
+                idx -= 1;
+                if (std.mem.eql(u8, existing_entries[idx].type, "project_state")) {
+                    state_indices[state_count] = idx;
+                    state_count += 1;
+                }
+            }
+            if (state_count > 0) {
+                try prompt.appendSlice(
+                    self.alloc,
+                    "\n\nExisting active project_state records (set \"supersedes\" to an id below if updated or rejected):\n",
+                );
+                for (state_indices[0..state_count]) |entry_idx| {
+                    const e = existing_entries[entry_idx];
+                    try prompt.appendSlice(self.alloc, "- [id=");
+                    try prompt.appendSlice(self.alloc, e.id);
+                    try prompt.appendSlice(self.alloc, "] ");
+                    try prompt.appendSlice(self.alloc, utf8Prefix(e.content, 240));
+                    try prompt.appendSlice(self.alloc, "\n");
+                }
+            }
+        }
         const request_text = prompt.toOwnedSlice(self.alloc) catch return;
 
         const extraction_system_prompt = prompts_mod.memact_extraction_system_prompt;
@@ -1394,6 +1561,25 @@ fn recordSkillLoaded(self: *AgentLoop, tool_name: []const u8, input_json: ?[]con
             else => return,
         };
 
+        // Load currently active entries so every extracted record passes through
+        // `policy_mod.decide` (secret filter, exact-duplicate rejection, and
+        // automatic `supersedes` linking for near-duplicates) plus validation of
+        // any explicit LLM-supplied `supersedes` ID.
+        const loaded_entries_opt = self.memory_store.?.loadIndex(self.io) catch null;
+        defer if (loaded_entries_opt) |e| store_mod.MemoryStore.freeEntries(self.alloc, e);
+        const loaded_entries: []const store_mod.MemoryEntry = loaded_entries_opt orelse &.{};
+
+        var active_refs = ArrayList(ExistingMemoryRef).empty;
+        defer active_refs.deinit(self.alloc);
+        var batch_owned_bufs = ArrayList([]u8).empty;
+        defer {
+            for (batch_owned_bufs.items) |b| self.alloc.free(b);
+            batch_owned_bufs.deinit(self.alloc);
+        }
+        for (loaded_entries) |e| {
+            active_refs.append(self.alloc, .{ .id = e.id, .content = e.content }) catch break;
+        }
+
         var extracted: u32 = 0;
         for (arr) |item| {
             if (extracted >= 5) break;
@@ -1407,6 +1593,25 @@ fn recordSkillLoaded(self: *AgentLoop, tool_name: []const u8, input_json: ?[]con
             };
             // Injection filter: reject tool-name-only rows.
             if (content.len < 20) continue;
+
+            const requested_supersedes: ?[]const u8 = if (obj.get("supersedes")) |sv| switch (sv) {
+                .string => |s| if (s.len > 0 and !std.mem.eql(u8, s, "null")) s else null,
+                else => null,
+            } else null;
+
+            const cand_tokens: u64 = self.token_estimator.estimate(content);
+            const action = decideExtractedMemoryAction(
+                self.alloc,
+                content,
+                cand_tokens,
+                extracted,
+                requested_supersedes,
+                active_refs.items,
+            ) catch continue;
+            const supersedes_id: ?[]const u8 = switch (action) {
+                .skip => continue,
+                .append => |sid| sid,
+            };
 
             // Confidence: model self-report, clamped; banned constants are
             // replaced by the extraction prompt.
@@ -1436,15 +1641,24 @@ fn recordSkillLoaded(self: *AgentLoop, tool_name: []const u8, input_json: ?[]con
             }
 
             // Keywords (optional).
-            var kw_list = ArrayList([]const u8).empty;
-            defer kw_list.deinit(self.alloc);
+            var kw_owned_list = ArrayList([]u8).empty;
+            defer {
+                for (kw_owned_list.items) |k| self.alloc.free(k);
+                kw_owned_list.deinit(self.alloc);
+            }
             if (obj.get("keywords")) |kw_val| {
                 switch (kw_val) {
                     .array => |kw_arr| {
                         for (kw_arr.items) |k| {
-                            if (kw_list.items.len >= 4) break;
+                            if (kw_owned_list.items.len >= 4) break;
                             switch (k) {
-                                .string => |s| if (s.len > 0) kw_list.append(self.alloc, s) catch continue,
+                                .string => |s| if (s.len > 0) {
+                                    const dup = self.alloc.dupe(u8, s) catch break;
+                                    kw_owned_list.append(self.alloc, dup) catch {
+                                        self.alloc.free(dup);
+                                        break;
+                                    };
+                                },
                                 else => {},
                             }
                         }
@@ -1452,36 +1666,58 @@ fn recordSkillLoaded(self: *AgentLoop, tool_name: []const u8, input_json: ?[]con
                     else => {},
                 }
             }
-            const kw_owned: [][]u8 = blk: {
-                var owned = try self.alloc.alloc([]u8, kw_list.items.len);
-                for (kw_list.items, 0..) |k, i| owned[i] = try self.alloc.dupe(u8, k);
-                break :blk owned;
-            };
+
+            const content_owned = self.alloc.dupe(u8, content) catch continue;
+            defer self.alloc.free(content_owned);
+
+            const supersedes_owned: ?[]u8 = if (supersedes_id) |sid|
+                (self.alloc.dupe(u8, sid) catch continue)
+            else
+                null;
+            defer if (supersedes_owned) |s| self.alloc.free(s);
 
             var entry = store_mod.MemoryEntry{
                 .id = &.{},
                 .ts = utils.milliTimestamp(),
                 .type = mem_type,
-                .content = self.alloc.dupe(u8, content) catch continue,
-                .keywords = kw_owned,
+                .content = content_owned,
+                .keywords = kw_owned_list.items,
                 .source_session = null,
                 .confidence = confidence,
-                .supersedes = null,
+                .supersedes = supersedes_owned,
                 .node_ref = node_ref,
                 .access_count = 0,
                 .last_access = 0,
             };
-            self.memory_store.?.append(self.io, &entry) catch {
-                self.alloc.free(entry.id);
-                self.alloc.free(entry.content);
-                for (entry.keywords) |k| self.alloc.free(k);
-                self.alloc.free(entry.keywords);
-                continue;
-            };
-            self.alloc.free(entry.id);
-            self.alloc.free(entry.content);
-            for (entry.keywords) |k| self.alloc.free(k);
-            self.alloc.free(entry.keywords);
+            defer if (entry.id.len > 0) self.alloc.free(entry.id);
+
+            self.memory_store.?.append(self.io, &entry) catch continue;
+
+            // Keep the in-memory active set in sync for subsequent items in this batch.
+            if (supersedes_owned) |sup_id| {
+                for (active_refs.items, 0..) |ref, ri| {
+                    if (std.mem.eql(u8, ref.id, sup_id)) {
+                        _ = active_refs.orderedRemove(ri);
+                        break;
+                    }
+                }
+            }
+            if (self.alloc.dupe(u8, entry.id)) |id_copy| {
+                batch_owned_bufs.append(self.alloc, id_copy) catch {
+                    self.alloc.free(id_copy);
+                    extracted += 1;
+                    continue;
+                };
+                if (self.alloc.dupe(u8, entry.content)) |content_copy| {
+                    batch_owned_bufs.append(self.alloc, content_copy) catch {
+                        self.alloc.free(content_copy);
+                        extracted += 1;
+                        continue;
+                    };
+                    active_refs.append(self.alloc, .{ .id = id_copy, .content = content_copy }) catch {};
+                } else |_| {}
+            } else |_| {}
+
             extracted += 1;
         }
     }
@@ -1555,13 +1791,18 @@ fn recordSkillLoaded(self: *AgentLoop, tool_name: []const u8, input_json: ?[]con
         const fused = try bm25_mod.rrfFuse(alloc, ranked_a, ranked_b);
         defer alloc.free(fused);
 
-        // Scored entries in fused ranking order (descending RRF score).
-        const ScoredEntry = struct { entry: *store_mod.MemoryEntry, score: f32 };
-        var scored = ArrayList(ScoredEntry).empty;
+        // Apply recency decay and newer-first tie-breaking over fused BM25/RRF scores
+        // so stale memories cannot outrank fresher corrections.
+        var scored = ArrayList(ScoredMemory).empty;
         defer scored.deinit(alloc);
         for (fused) |f| {
-            try scored.append(alloc, .{ .entry = doc_entries.items[f.doc_index], .score = f.score });
+            try scored.append(alloc, .{
+                .entry = doc_entries.items[f.doc_index],
+                .score = f.score,
+                .doc_index = f.doc_index,
+            });
         }
+        applyRecencyDecayAndSort(scored.items, utils.milliTimestamp());
 
         // Take top_k and build memory block
         const top_k = @min(self.config.memact_top_k, @as(u32, @intCast(scored.items.len)));
@@ -1570,7 +1811,7 @@ fn recordSkillLoaded(self: *AgentLoop, tool_name: []const u8, input_json: ?[]con
         var mem_buf = utils.BufWriter.init(alloc);
         defer mem_buf.deinit();
 
-        try mem_buf.writeAll("\n[MemAct Semantic Memory]\n");
+        try mem_buf.writeAll(prompts_mod.memact_memory_header);
         var budget_used: u32 = 0;
         const budget = self.config.memact_memory_budget;
 
@@ -1583,7 +1824,12 @@ fn recordSkillLoaded(self: *AgentLoop, tool_name: []const u8, input_json: ?[]con
             if (budget_used + tokens > budget) break;
             budget_used += tokens;
 
-            try mem_buf.print("- [{s}] {s}\n", .{ entry.type, entry_text });
+            var date_buf: [10]u8 = undefined;
+            if (formatUtcDate(entry.ts, &date_buf)) |date_str| {
+                try mem_buf.print("- [{s} | {s}] {s}\n", .{ entry.type, date_str, entry_text });
+            } else {
+                try mem_buf.print("- [{s}] {s}\n", .{ entry.type, entry_text });
+            }
 
             // Graph enrichment. A record carrying `node_ref`
             // is enriched with its 2-hop procedural context (causes/effects +
@@ -2727,5 +2973,157 @@ test "agent - read_skills lifecycle and deinit cleans up without leaks" {
     try list.append(alloc, s2);
 
     try std.testing.expectEqual(@as(usize, 2), list.items.len);
+}
+
+test "memact - decideExtractedMemoryAction filters secrets, dupes, and resolves supersedes" {
+    const alloc = std.testing.allocator;
+    const existing = [_]ExistingMemoryRef{
+        .{ .id = "mem_old_1", .content = "Decided to use Zig for the runtime layer" },
+        .{ .id = "mem_old_2", .content = "Concept direction is Orbit with Time-drag mechanics" },
+    };
+
+    // 1. Secret is rejected.
+    const secret_act = try decideExtractedMemoryAction(
+        alloc,
+        "API key is sk-live-secret-token-12345 for staging",
+        20,
+        0,
+        null,
+        &existing,
+    );
+    try std.testing.expectEqual(ExtractedMemoryAction.skip, secret_act);
+
+    // 2. Exact duplicate (case/whitespace insensitive) is skipped.
+    const dup_act = try decideExtractedMemoryAction(
+        alloc,
+        "decided  to USE zig   for the runtime layer",
+        20,
+        0,
+        null,
+        &existing,
+    );
+    try std.testing.expectEqual(ExtractedMemoryAction.skip, dup_act);
+
+    // 3. Near-duplicate automatically links `supersedes` to the matched active ID.
+    const near_dup_act = try decideExtractedMemoryAction(
+        alloc,
+        "For the runtime layer decided to use Zig",
+        20,
+        0,
+        null,
+        &existing,
+    );
+    switch (near_dup_act) {
+        .append => |sid| try std.testing.expectEqualStrings("mem_old_1", sid.?),
+        else => return error.TestUnexpectedResult,
+    }
+
+    // 4. Valid explicit LLM `supersedes` ID is preserved for a direction reversal.
+    const override_act = try decideExtractedMemoryAction(
+        alloc,
+        "User rejected the Orbit concept; direction remains open pending research",
+        20,
+        0,
+        "mem_old_2",
+        &existing,
+    );
+    switch (override_act) {
+        .append => |sid| try std.testing.expectEqualStrings("mem_old_2", sid.?),
+        else => return error.TestUnexpectedResult,
+    }
+
+    // 5. Hallucinated / non-existent `supersedes` ID is dropped to null.
+    const dangling_act = try decideExtractedMemoryAction(
+        alloc,
+        "Workspace uses SQLite for scheduled agent execution logs",
+        20,
+        0,
+        "mem_does_not_exist",
+        &existing,
+    );
+    switch (dangling_act) {
+        .append => |sid| try std.testing.expect(sid == null),
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "memact - applyRecencyDecayAndSort prefers fresher entries and newer tie-breaks" {
+    const day_ms: i64 = 24 * 60 * 60 * 1000;
+    const now_ms: i64 = 1_765_000_000_000;
+
+    var old_entry = store_mod.MemoryEntry{
+        .id = @constCast("mem_1"),
+        .ts = now_ms - 14 * day_ms, // 14 days old -> decay 1/3
+        .type = "project_state",
+        .content = @constCast("old concept"),
+        .keywords = &.{},
+        .source_session = null,
+        .confidence = 0.8,
+        .supersedes = null,
+        .access_count = 0,
+        .last_access = 0,
+    };
+    var fresh_entry = store_mod.MemoryEntry{
+        .id = @constCast("mem_2"),
+        .ts = now_ms - 1 * day_ms, // 1 day old -> decay 7/8
+        .type = "project_state",
+        .content = @constCast("fresh rejection"),
+        .keywords = &.{},
+        .source_session = null,
+        .confidence = 0.9,
+        .supersedes = null,
+        .access_count = 0,
+        .last_access = 0,
+    };
+    var tied_older_idx = store_mod.MemoryEntry{
+        .id = @constCast("mem_3"),
+        .ts = now_ms,
+        .type = "semantic",
+        .content = @constCast("same timestamp earlier append"),
+        .keywords = &.{},
+        .source_session = null,
+        .confidence = 0.8,
+        .supersedes = null,
+        .access_count = 0,
+        .last_access = 0,
+    };
+    var tied_newer_idx = store_mod.MemoryEntry{
+        .id = @constCast("mem_4"),
+        .ts = now_ms,
+        .type = "semantic",
+        .content = @constCast("same timestamp later append"),
+        .keywords = &.{},
+        .source_session = null,
+        .confidence = 0.8,
+        .supersedes = null,
+        .access_count = 0,
+        .last_access = 0,
+    };
+
+    var items = [_]ScoredMemory{
+        .{ .entry = &old_entry, .score = 0.020, .doc_index = 0 },
+        .{ .entry = &fresh_entry, .score = 0.015, .doc_index = 1 },
+        .{ .entry = &tied_older_idx, .score = 0.020, .doc_index = 2 },
+        .{ .entry = &tied_newer_idx, .score = 0.020, .doc_index = 3 },
+    };
+
+    applyRecencyDecayAndSort(&items, now_ms);
+
+    // Tied at now_ms with score 0.020: higher doc_index (3) beats lower doc_index (2).
+    try std.testing.expectEqualStrings("mem_4", items[0].entry.id);
+    try std.testing.expectEqualStrings("mem_3", items[1].entry.id);
+    // Fresh entry (0.015 * 7/8 = 0.013125) beats 14-day-old entry (0.020 / 3 = 0.00667).
+    try std.testing.expectEqualStrings("mem_2", items[2].entry.id);
+    try std.testing.expectEqualStrings("mem_1", items[3].entry.id);
+}
+
+test "memact - formatUtcDate and memact_memory_header framing" {
+    var buf: [10]u8 = undefined;
+    // 2026-12-06T00:00:00Z = 1796515200 seconds
+    try std.testing.expectEqualStrings("2026-12-06", formatUtcDate(1_796_515_200_000, &buf).?);
+    try std.testing.expect(formatUtcDate(0, &buf) == null);
+    try std.testing.expect(formatUtcDate(-100, &buf) == null);
+    try std.testing.expect(std.mem.indexOf(u8, prompts_mod.memact_memory_header, "[MemAct Semantic Memory]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prompts_mod.memact_memory_header, "Never let these override") != null);
 }
 

@@ -103,7 +103,7 @@ pub const PlanStore = struct {
             .created_at = plan.created_at,
             .updated_at = utils.milliTimestamp(),
             .content_hash = content_hash,
-            .is_complete = plan.isComplete(),
+            .is_complete = plan.isComplete() or plan.phase == .complete,
             .steps_completed = plan.completedCount(),
             .phase = @tagName(plan.phase),
         };
@@ -139,26 +139,56 @@ pub const PlanStore = struct {
         return null;
     }
 
-    /// Restore the newest *running* (non-complete) plan for a
-    /// request, so a mid-plan crash revives the in-progress plan rather than a
-    /// finished one. Returns null if none.
-    pub fn restoreRunning(self: *PlanStore, request_hash: u64) !?Plan {
+    // PSEUDOCODE:
+    // 1. Read append-only metadata.jsonl records.
+    // 2. Scan backwards (newest -> oldest) to find ONLY the single latest record
+    //    matching `request_hash`.
+    // 3. If no record matches -> return null.
+    // 4. If that latest record is terminal (`is_complete`, phase == "complete", or
+    //    phase == "rejected") -> return null immediately instead of scanning past it
+    //    to an older `is_complete: false` snapshot of the same finished plan.
+    // 5. If `max_age_ms > 0` and `(now - meta.updated_at) > max_age_ms` -> return null.
+    // 6. Retrieve JSON from CAS, parse into Plan, and return it.
+
+    /// Restore the newest *running* (non-complete, non-rejected) plan for a
+    /// request, optionally rejecting snapshots older than `max_age_ms` (0 = no TTL).
+    /// Returns null if the latest record for `request_hash` is already terminal or stale.
+    pub fn restoreRunningWithMaxAge(self: *PlanStore, request_hash: u64, max_age_ms: i64) !?Plan {
         const metas = try self.readMetadata();
         defer self.freeMetadata(metas);
 
         var idx = metas.len;
         while (idx > 0) {
             idx -= 1;
-            if (metas[idx].request_hash == request_hash and !metas[idx].is_complete) {
-                const meta = metas[idx];
-                const json_bytes = try self.cas.retrieve(self.io, meta.content_hash);
-                defer self.alloc.free(json_bytes);
+            if (metas[idx].request_hash != request_hash) continue;
 
-                return try Plan.fromJson(self.alloc, json_bytes);
+            const meta = metas[idx];
+            if (meta.is_complete or
+                std.mem.eql(u8, meta.phase, "complete") or
+                std.mem.eql(u8, meta.phase, "rejected"))
+            {
+                return null;
             }
+
+            if (max_age_ms > 0) {
+                const age_ms = utils.milliTimestamp() - meta.updated_at;
+                if (age_ms > max_age_ms) return null;
+            }
+
+            const json_bytes = try self.cas.retrieve(self.io, meta.content_hash);
+            defer self.alloc.free(json_bytes);
+
+            return try Plan.fromJson(self.alloc, json_bytes);
         }
 
         return null;
+    }
+
+    /// Restore the newest *running* (non-complete) plan for a
+    /// request, so a mid-plan crash revives the in-progress plan rather than a
+    /// finished one. Returns null if none.
+    pub fn restoreRunning(self: *PlanStore, request_hash: u64) !?Plan {
+        return self.restoreRunningWithMaxAge(request_hash, 0);
     }
 
     /// List all plans (for debugging/metrics).
@@ -343,4 +373,109 @@ test "PlanStore - save and restore" {
     try std.testing.expectEqualStrings("Test plan", restored.task_description);
     try std.testing.expectEqual(1, restored.stepCount());
     try std.testing.expectEqualStrings("Step 1", restored.steps.items[0].description);
+}
+
+test "PlanStore - restoreRunning does not resurrect a completed or rejected plan from earlier snapshots" {
+    const alloc = std.testing.allocator;
+
+    var buf: [256]u8 = undefined;
+    const dir = try std.fmt.bufPrint(&buf, "/tmp/mini_planstore_no_resurrect_{d}", .{std.c.getpid()});
+    std.Io.Dir.cwd().deleteTree(std.testing.io, dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, dir) catch {};
+
+    var cas = try CAS.init(alloc, std.testing.io, dir);
+    defer cas.deinit();
+
+    var store = try PlanStore.init(alloc, std.testing.io, cas, dir);
+    defer store.deinit();
+
+    const req_hash: u64 = 0x5151_6262;
+    var plan = try Plan.init(alloc, "Hourly research check", req_hash);
+    defer plan.deinit(alloc);
+    try plan.addStepWithDetails(alloc, 1, "Read latest notes", &.{}, "file_read");
+    try plan.addStepWithDetails(alloc, 2, "Write report", &.{1}, "file_write");
+
+    // 1. Mid-execution snapshot (is_complete = false)
+    plan.phase = .executing;
+    plan.steps.items[0].status = .completed;
+    try store.save(&plan);
+
+    // While still running, restoreRunning revives it.
+    var active = (try store.restoreRunning(req_hash)) orelse return error.TestExpectedPlan;
+    active.deinit(alloc);
+
+    // 2. Plan completes (phase = .complete even if step 2 was never marked completed)
+    plan.phase = .complete;
+    try store.save(&plan);
+
+    // Must NOT scan past the terminal snapshot to resurrect the earlier executing snapshot.
+    try std.testing.expect((try store.restoreRunning(req_hash)) == null);
+
+    // 3. A different request hash whose latest snapshot is rejected also returns null.
+    const rej_hash: u64 = 0x7373_8484;
+    var rej_plan = try Plan.init(alloc, "Rejected direction", rej_hash);
+    defer rej_plan.deinit(alloc);
+    try rej_plan.addStepWithDetails(alloc, 1, "Old step", &.{}, "bash");
+    rej_plan.phase = .executing;
+    try store.save(&rej_plan);
+    rej_plan.phase = .rejected;
+    try store.save(&rej_plan);
+    try std.testing.expect((try store.restoreRunning(rej_hash)) == null);
+}
+
+test "PlanStore - restoreRunningWithMaxAge expires stale unfinished plans" {
+    const alloc = std.testing.allocator;
+
+    var buf: [256]u8 = undefined;
+    const dir = try std.fmt.bufPrint(&buf, "/tmp/mini_planstore_ttl_{d}", .{std.c.getpid()});
+    std.Io.Dir.cwd().deleteTree(std.testing.io, dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, dir) catch {};
+
+    var cas = try CAS.init(alloc, std.testing.io, dir);
+    defer cas.deinit();
+
+    var store = try PlanStore.init(alloc, std.testing.io, cas, dir);
+    defer store.deinit();
+
+    const stale_hash: u64 = 0xaaaa_1111;
+    var plan = try Plan.init(alloc, "Crashed stale plan", stale_hash);
+    defer plan.deinit(alloc);
+    try plan.addStepWithDetails(alloc, 1, "Step 1", &.{}, "bash");
+    plan.phase = .executing;
+
+    const json_bytes = try plan.toJson(alloc);
+    defer alloc.free(json_bytes);
+    const content_hash = try cas.store(std.testing.io, json_bytes);
+    defer alloc.free(content_hash);
+
+    // Write a metadata record updated 2 hours ago.
+    const two_hours_ms: i64 = 2 * 60 * 60 * 1000;
+    const stale_meta = PlanMetadata{
+        .plan_id = plan.id,
+        .request_hash = stale_hash,
+        .steps_count = 1,
+        .created_at = utils.milliTimestamp() - two_hours_ms,
+        .updated_at = utils.milliTimestamp() - two_hours_ms,
+        .content_hash = content_hash,
+        .is_complete = false,
+        .steps_completed = 0,
+        .phase = "executing",
+    };
+    try store.writeMetadata(&stale_meta);
+
+    // Stale plan must not restore under a 30-minute TTL.
+    const ttl_30m: i64 = 30 * 60 * 1000;
+    try std.testing.expect((try store.restoreRunningWithMaxAge(stale_hash, ttl_30m)) == null);
+
+    // Fresh save for a second hash restores cleanly under the same TTL.
+    const fresh_hash: u64 = 0xbbbb_2222;
+    var fresh_plan = try Plan.init(alloc, "Recent interrupted plan", fresh_hash);
+    defer fresh_plan.deinit(alloc);
+    try fresh_plan.addStepWithDetails(alloc, 1, "Step 1", &.{}, "bash");
+    fresh_plan.phase = .executing;
+    try store.save(&fresh_plan);
+
+    var revived = (try store.restoreRunningWithMaxAge(fresh_hash, ttl_30m)) orelse return error.TestExpectedPlan;
+    defer revived.deinit(alloc);
+    try std.testing.expectEqualStrings("Recent interrupted plan", revived.task_description);
 }

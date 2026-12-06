@@ -1098,6 +1098,12 @@ pub fn executeTurnWorker(
         j.recordEvent(self.io, act_id, event, description) catch {};
     }
 
+    // Persist terminal completion for any active executing/approved plan so
+    // future turns or scheduled runs with the same prompt do not resurrect it.
+    if (outcome == .completed) {
+        self.plan.completeOnTurnEnd();
+    }
+
     self.coordinator.finishAct(act_id, outcome == .completed);
     self.coordinator.notifyTurnComplete();
 

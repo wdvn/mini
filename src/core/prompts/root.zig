@@ -79,6 +79,7 @@ pub const pg_orbit_must_list = memory.pg_orbit_must_list;
 pub const memact_expansion_system_prompt = memory.memact_expansion_system_prompt;
 pub const memact_extraction_system_prompt = memory.memact_extraction_system_prompt;
 pub const memact_extraction_user_prompt_head = memory.memact_extraction_user_prompt_head;
+pub const memact_memory_header = memory.memact_memory_header;
 pub const memact_compaction_prompt = memory.memact_compaction_prompt;
 pub const legacy_compaction_prompt = memory.legacy_compaction_prompt;
 pub const post_compact_skills_prefix = memory.post_compact_skills_prefix;

@@ -226,8 +226,36 @@ pub const PlanState = struct {
         const plan = &(self.current_plan orelse return false);
         if (plan.phase == .rejected or plan.phase == .complete) return false;
         plan.phase = .rejected;
+        if (self.plan_store) |ps| {
+            ps.save(plan) catch {};
+        }
         self.renderPlanDisplay();
         return true;
+    }
+
+    /// Default max age (30 minutes) for auto-restoring an unfinished plan across turns.
+    /// Prevents stale crashed plans from being resurrected by later cron/scheduled runs.
+    pub const default_restore_max_age_ms: i64 = 30 * 60 * 1000;
+
+    /// Finalize and persist an active `.executing`/`.approved` plan when a turn
+    /// finishes normally (`outcome == .completed`), preventing future turns with the
+    /// same `request_hash` from resurrecting it. Leaves `.proposed` plans untouched
+    /// so interactive `/plan approve` flows remain intact across turns.
+    pub fn completeOnTurnEnd(self: *PlanState) void {
+        // PSEUDOCODE:
+        // 1. Check current_plan; ignore null or non-actionable phases (e.g. `.proposed`).
+        // 2. Transition phase -> `.complete` and set plan_ctx.is_complete = true.
+        // 3. Persist terminal snapshot to plan_store (writes is_complete=true, phase="complete").
+        // 4. Clear in-memory plan state.
+        if (self.current_plan) |*p| {
+            if (p.phase != .executing and p.phase != .approved) return;
+            p.phase = .complete;
+            self.plan_ctx.is_complete = true;
+            if (self.plan_store) |ps| {
+                ps.save(p) catch {};
+            }
+            self.clearPlan();
+        }
     }
 
     /// List stored plans (delegates to plan_store) and prints a
@@ -381,10 +409,10 @@ pub const PlanState = struct {
             if (self.current_plan != null) return;
 
             const req_hash = std.hash.Fnv1a_64.hash(user_text);
-            // Prefer a running (non-complete) plan so a crash
-            // revives the in-progress plan; a completed plan is kept for
-            // reference but not re-activated.
-            const restored = self.plan_store.?.restoreRunning(req_hash) catch null;
+            // Prefer a recent running (non-complete) plan so a fresh crash
+            // revives the in-progress plan; completed, rejected, or stale plans
+            // are not re-activated.
+            const restored = self.plan_store.?.restoreRunningWithMaxAge(req_hash, default_restore_max_age_ms) catch null;
             if (restored) |plan| {
                 self.setStructuredPlan(plan);
                 if (self.current_plan.?.findReadyStepIndex()) |idx| {
@@ -721,5 +749,52 @@ pub const PlanState = struct {
             defer ps.clearPlan();
             try std.testing.expectEqual(WatchdogAction.no_action, ps.handleEndTurnWatchdog("plan only, khong sua", false));
         }
+    }
+
+    test "completeOnTurnEnd finalizes executing plan and preserves proposed plan" {
+        const alloc = std.testing.allocator;
+        var buf: [256]u8 = undefined;
+        const dir = try std.fmt.bufPrint(&buf, "/tmp/mini_plan_complete_turn_{d}", .{std.c.getpid()});
+        std.Io.Dir.cwd().deleteTree(std.testing.io, dir) catch {};
+        defer std.Io.Dir.cwd().deleteTree(std.testing.io, dir) catch {};
+
+        var cas = try cas_mod.CAS.init(alloc, std.testing.io, dir);
+        defer cas.deinit();
+        const store = try alloc.create(plan_store_mod.PlanStore);
+        store.* = try plan_store_mod.PlanStore.init(alloc, std.testing.io, cas, dir);
+
+        var ps = PlanState{
+            .alloc = alloc,
+            .plan_store = store,
+        };
+        defer ps.deinit();
+
+        const req_hash: u64 = 0x1357_2468;
+
+        // 1. Executing plan is saved as complete and cleared on turn completion.
+        var exec_plan = try plan_mod.Plan.init(alloc, "Hourly job", req_hash);
+        try exec_plan.addStepWithDetails(alloc, 1, "Inspect logs", &.{}, "bash");
+        try exec_plan.addStepWithDetails(alloc, 2, "Summarize", &.{1}, "file_write");
+        exec_plan.phase = .executing;
+        exec_plan.steps.items[0].status = .completed;
+        try store.save(&exec_plan);
+        ps.current_plan = exec_plan;
+        ps.plan_active = true;
+
+        ps.completeOnTurnEnd();
+        try std.testing.expect(ps.current_plan == null);
+        try std.testing.expect(!ps.plan_active);
+        try std.testing.expect((try store.restoreRunning(req_hash)) == null);
+
+        // 2. Proposed plan (awaiting /plan approve) is left untouched.
+        var prop_plan = try plan_mod.Plan.init(alloc, "Pending approval", 0x9999);
+        try prop_plan.addStepWithDetails(alloc, 1, "Edit file", &.{}, "file_edit");
+        prop_plan.phase = .proposed;
+        ps.current_plan = prop_plan;
+        ps.plan_active = true;
+
+        ps.completeOnTurnEnd();
+        try std.testing.expect(ps.current_plan != null);
+        try std.testing.expectEqual(plan_mod.PlanPhase.proposed, ps.current_plan.?.phase);
     }
 };

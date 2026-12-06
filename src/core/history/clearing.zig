@@ -69,6 +69,19 @@ fn isCleared(content: []const u8) bool {
     return std.mem.startsWith(u8, content, cleared_marker);
 }
 
+/// Extract an offloaded file path embedded by `truncate.smartTruncate`
+/// (`full output: <path>]`), if present, so clearing preserves a disk pointer
+/// to the full output instead of destroying the only reference to it.
+pub fn extractOffloadPath(content: []const u8) ?[]const u8 {
+    const marker = "full output: ";
+    const pos = std.mem.indexOf(u8, content, marker) orelse return null;
+    const after = content[pos + marker.len ..];
+    const end = std.mem.indexOfAny(u8, after, "]\r\n") orelse after.len;
+    const path = std.mem.trim(u8, after[0..end], " \t");
+    if (path.len == 0) return null;
+    return path;
+}
+
 pub fn isExcluded(list: []const u8, name: []const u8) bool {
     var it = std.mem.splitScalar(u8, list, ',');
     while (it.next()) |raw| {
@@ -80,14 +93,19 @@ pub fn isExcluded(list: []const u8, name: []const u8) bool {
 }
 
 /// PSEUDOCODE:
-/// 1. Walk history backwards, collecting tool_use ids newest-first into
-///    `keep_ids` (the last `keep_tool_uses`) or `skip_ids` (allowlisted tools).
-/// 2. Dry run: sum the estimated tokens of every clearable tool_result. If the
+/// 1. When `keep_tool_uses > 0`, protect every unconsumed `tool_result` appearing
+///    after the last `.assistant` message so a parallel tool batch is never cleared
+///    before the model has seen it once.
+/// 2. Walk history backwards across `.assistant` messages, counting protected IDs
+///    toward `keep_tool_uses`, protecting additional newest `tool_use` IDs up to
+///    `keep_tool_uses`, and protecting allowlisted tools (`exclude_tools`).
+/// 3. Dry run: sum the estimated tokens of every clearable tool_result. If the
 ///    total is below `clear_at_least`, return 0 without touching anything.
-/// 3. Apply pass: rebuild each affected message's block array, moving the
+/// 4. Apply pass: rebuild each affected message's block array, moving the
 ///    tool_use_id slice across unchanged (providers need the pairing intact)
-///    and replacing only the owned `content` string with the placeholder.
-/// 4. Return the tokens freed.
+///    and replacing only the owned `content` string with the placeholder (preserving
+///    any `full output: <path>` offload pointer).
+/// 5. Return the tokens freed.
 pub fn clearOldToolResults(self: *History, cfg: Config, input_tokens: u64, est: Estimator) u64 {
     if (!cfg.enabled) return 0;
     if (input_tokens < effectiveThreshold(cfg)) return 0;
@@ -95,6 +113,22 @@ pub fn clearOldToolResults(self: *History, cfg: Config, input_tokens: u64, est: 
 
     var protected = std.StringHashMap(void).init(self.alloc);
     defer protected.deinit();
+
+    // Protect any unconsumed trailing tool_result batch (tool_results appended after
+    // the latest assistant message that the model has not read yet).
+    if (cfg.keep_tool_uses > 0) {
+        var tail_idx = self.msgs.items.len;
+        while (tail_idx > 0) {
+            tail_idx -= 1;
+            const msg = self.msgs.items[tail_idx];
+            if (msg.role == .assistant) break;
+            for (msg.content) |block| {
+                if (block == .tool_result) {
+                    protected.put(block.tool_result.tool_use_id, {}) catch {};
+                }
+            }
+        }
+    }
 
     var kept: usize = 0;
     var i = self.msgs.items.len;
@@ -107,6 +141,10 @@ pub fn clearOldToolResults(self: *History, cfg: Config, input_tokens: u64, est: 
             b -= 1;
             const block = msg.content[b];
             if (block != .tool_use) continue;
+            if (protected.contains(block.tool_use.id)) {
+                kept += 1;
+                continue;
+            }
             if (kept < cfg.keep_tool_uses) {
                 protected.put(block.tool_use.id, {}) catch {};
                 kept += 1;
@@ -155,11 +193,18 @@ pub fn clearOldToolResults(self: *History, cfg: Config, input_tokens: u64, est: 
                 continue;
             }
             const t = est.estimate(block.tool_result.content);
-            const ph = std.fmt.allocPrint(
-                self.alloc,
-                cleared_marker ++ " to save context ({d} tokens freed). Re-run the tool if the data is needed again.]",
-                .{t},
-            ) catch {
+            const ph = (if (extractOffloadPath(block.tool_result.content)) |offload_path|
+                std.fmt.allocPrint(
+                    self.alloc,
+                    cleared_marker ++ " to save context ({d} tokens freed). Full output still on disk: {s} — read/grep it instead of guessing or re-fetching.]",
+                    .{ t, offload_path },
+                )
+            else
+                std.fmt.allocPrint(
+                    self.alloc,
+                    cleared_marker ++ " to save context ({d} tokens freed). Re-run the tool if the data is needed again.]",
+                    .{t},
+                )) catch {
                 new_blocks[bi] = block;
                 continue;
             };
@@ -357,4 +402,92 @@ test "isExcluded matches trimmed entries only" {
     try testing.expect(isExcluded("memory_write, plan_update", "plan_update"));
     try testing.expect(!isExcluded("memory_write, plan_update", "bash"));
     try testing.expect(!isExcluded("", "bash"));
+}
+
+test "trailing unconsumed parallel tool batch is never cleared even when larger than keep_tool_uses" {
+    const alloc = testing.allocator;
+    var h = try buildHistory(alloc, 2); // older toolu_0, toolu_1
+    defer h.deinit();
+
+    // Append one assistant message with 6 parallel tool_use calls + matching unconsumed user tool_results.
+    const batch_n: usize = 6;
+    const a_blocks = try alloc.alloc(proto.ContentBlock, batch_n);
+    const u_blocks = try alloc.alloc(proto.ContentBlock, batch_n);
+    var k: usize = 0;
+    while (k < batch_n) : (k += 1) {
+        const id = try std.fmt.allocPrint(alloc, "parallel_{d}", .{k});
+        a_blocks[k] = .{ .tool_use = .{
+            .id = id,
+            .name = try alloc.dupe(u8, "http_request"),
+            .input_json = try alloc.dupe(u8, "{}"),
+        } };
+        const out = try alloc.alloc(u8, 8000);
+        @memset(out, 'p');
+        u_blocks[k] = .{ .tool_result = .{
+            .tool_use_id = try alloc.dupe(u8, id),
+            .content = out,
+            .is_error = false,
+        } };
+    }
+    try h.msgs.append(alloc, .{ .role = .assistant, .content = a_blocks });
+    try h.msgs.append(alloc, .{ .role = .user, .content = u_blocks });
+
+    // keep_tool_uses = 3 < 6, yet all 6 unconsumed trailing results must stay intact,
+    // while the 2 older results (toolu_0, toolu_1) are cleared.
+    const cfg = Config{ .enabled = true, .trigger_tokens = 0, .threshold_ratio = 0, .keep_tool_uses = 3, .clear_at_least = 1 };
+    const freed = clearOldToolResults(&h, cfg, 1, testEst());
+    try testing.expect(freed > 0);
+
+    var older_cleared: usize = 0;
+    var parallel_intact: usize = 0;
+    for (h.msgs.items) |msg| {
+        for (msg.content) |block| {
+            if (block != .tool_result) continue;
+            if (std.mem.startsWith(u8, block.tool_result.tool_use_id, "parallel_")) {
+                try testing.expect(!isCleared(block.tool_result.content));
+                parallel_intact += 1;
+            } else {
+                try testing.expect(isCleared(block.tool_result.content));
+                older_cleared += 1;
+            }
+        }
+    }
+    try testing.expectEqual(@as(usize, 2), older_cleared);
+    try testing.expectEqual(@as(usize, 6), parallel_intact);
+}
+
+test "clearing preserves smartTruncate offload path and remains idempotent" {
+    const alloc = testing.allocator;
+    var h = try buildHistory(alloc, 3);
+    defer h.deinit();
+
+    // Inject a smartTruncate offload marker into the oldest tool_result (msgs[2]).
+    const old_tr = h.msgs.items[2].content[0].tool_result;
+    const pad = try alloc.alloc(u8, 4000);
+    defer alloc.free(pad);
+    @memset(pad, 'a');
+    const new_content = try std.fmt.allocPrint(
+        alloc,
+        "{s}[... 90000 bytes omitted · full output: /tmp/mini_offload/bash_1.txt]\n[· hint: grep ERROR /tmp/mini_offload/bash_1.txt]",
+        .{pad},
+    );
+    const replaced_blocks = try alloc.alloc(proto.ContentBlock, 1);
+    replaced_blocks[0] = .{ .tool_result = .{
+        .tool_use_id = old_tr.tool_use_id,
+        .content = new_content,
+        .is_error = old_tr.is_error,
+    } };
+    alloc.free(old_tr.content);
+    alloc.free(h.msgs.items[2].content);
+    h.msgs.items[2].content = replaced_blocks;
+
+    const cfg = Config{ .enabled = true, .trigger_tokens = 0, .threshold_ratio = 0, .keep_tool_uses = 1, .clear_at_least = 1 };
+    try testing.expect(clearOldToolResults(&h, cfg, 1, testEst()) > 0);
+
+    const cleared_text = h.msgs.items[2].content[0].tool_result.content;
+    try testing.expect(isCleared(cleared_text));
+    try testing.expect(std.mem.indexOf(u8, cleared_text, "/tmp/mini_offload/bash_1.txt") != null);
+
+    // Second pass must still be a complete no-op.
+    try testing.expectEqual(@as(u64, 0), clearOldToolResults(&h, cfg, 1, testEst()));
 }

@@ -152,6 +152,12 @@ pub fn planPhaseCompression(self: *const History, keep_head: usize, keep_tail: u
         }
         if (tail_start > min_tail_when_anchored) {
             const drop_mid = tail_start - min_tail_when_anchored;
+            // Guard: if the only message dropped would be an already-summarized
+            // message (e.g. parallel or back-to-back `compress_done` calls), do
+            // nothing so we never clobber the previous summary.
+            if (anchor == 0 and drop_mid == 1 and self.msgs.items[min_tail_when_anchored].tier == .summarized) {
+                return noop;
+            }
             return .{
                 .prefix_end = anchor,
                 .keep_anchor = if (anchor > 0 or keep_head > 0) anchor else null,
@@ -164,7 +170,10 @@ pub fn planPhaseCompression(self: *const History, keep_head: usize, keep_tail: u
     }
 
     // Active turn is shorter than keep_tail: compress prior completed turns [0..anchor].
+    // Guard: if the entire prefix [0..anchor] is already a single `.summarized` message,
+    // treat as a no-op so duplicate/parallel `compress_done` never clobbers it.
     if (anchor > 0 and !hasToolResultBlock(self.msgs.items[anchor])) {
+        if (anchor == 1 and self.msgs.items[0].tier == .summarized) return noop;
         return .{
             .prefix_end = anchor,
             .keep_anchor = null,
@@ -346,4 +355,63 @@ test "boundary compaction is a no-op at boundary 0" {
     const len_before = h.msgs.items.len;
     try compactAtBoundary(&h, 0, "nope");
     try std.testing.expectEqual(len_before, h.msgs.items.len);
+}
+
+test "compressPhase back-to-back call is a no-op and preserves the first summary (anchored prior turns)" {
+    const alloc = std.testing.allocator;
+    var h = History.init(alloc);
+    defer h.deinit();
+
+    // Prior completed turns (0..3)
+    try h.addUser("prior turn 1");
+    try h.addAssistantText("prior reply 1");
+    try h.addUser("prior turn 2");
+    try h.addAssistantText("prior reply 2");
+
+    // Active turn (shorter than keep_tail = 4)
+    h.markActiveTurnStart();
+    try h.addUser("active goal");
+    try h.addAssistantText("calling compress_done twice in parallel");
+
+    // 1st compress_done compresses prior turns [0..4] into msgs[0] (.summarized), active_turn_start = 1.
+    try compressPhase(&h, 1, 4, "first summary: prior findings");
+    try std.testing.expectEqual(@as(usize, 3), h.msgs.items.len);
+    try std.testing.expectEqualStrings("first summary: prior findings", h.msgs.items[0].content[0].text);
+    try std.testing.expectEqual(@as(usize, 1), h.active_turn_start);
+
+    // 2nd parallel/back-to-back compress_done must be a no-op, not overwrite msgs[0].
+    const plan2 = planPhaseCompression(&h, 1, 4);
+    try std.testing.expectEqual(@as(usize, 0), plan2.dropped_count);
+    try compressPhase(&h, 1, 4, "second summary that would clobber");
+    try std.testing.expectEqual(@as(usize, 3), h.msgs.items.len);
+    try std.testing.expectEqualStrings("first summary: prior findings", h.msgs.items[0].content[0].text);
+    try std.testing.expectEqualStrings("active goal", h.msgs.items[1].content[0].text);
+}
+
+test "compressPhase back-to-back call is a no-op and preserves the first summary (anchor 0 middle)" {
+    const alloc = std.testing.allocator;
+    var h = History.init(alloc);
+    defer h.deinit();
+
+    // Single turn at anchor = 0 with 8 messages
+    try h.addUser("active goal");
+    try h.addAssistantText("m1");
+    try h.addUser("m2");
+    try h.addAssistantText("m3");
+    try h.addUser("m4");
+    try h.addAssistantText("m5");
+    try h.addUser("m6");
+    try h.addAssistantText("m7");
+
+    // 1st compress_done (keep_head = 1, keep_tail = 4) drops m1..m3 -> [active goal, sum1, m4, m5, m6, m7].
+    try compressPhase(&h, 1, 4, "first phase summary");
+    try std.testing.expectEqual(@as(usize, 6), h.msgs.items.len);
+    try std.testing.expectEqualStrings("first phase summary", h.msgs.items[1].content[0].text);
+
+    // 2nd parallel/back-to-back compress_done would only drop sum1 -> must be a no-op.
+    const plan2 = planPhaseCompression(&h, 1, 4);
+    try std.testing.expectEqual(@as(usize, 0), plan2.dropped_count);
+    try compressPhase(&h, 1, 4, "second summary that would clobber");
+    try std.testing.expectEqual(@as(usize, 6), h.msgs.items.len);
+    try std.testing.expectEqualStrings("first phase summary", h.msgs.items[1].content[0].text);
 }

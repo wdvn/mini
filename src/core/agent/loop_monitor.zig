@@ -26,34 +26,215 @@ pub fn isMutatingTool(name: []const u8) bool {
         std.mem.eql(u8, name, "write");
 }
 
+/// True when the tool call only inspects the workspace (no mutation).
+/// Includes read-only shell commands (`bash`/`sh`/`shell`/`terminal`), which are
+/// the dominant exploratory action in practice, including `cd <dir> && ...`
+/// chains and `VAR=value ` env prefixes.
 pub fn isExploratoryToolCall(tool_name: []const u8, input_json: []const u8) bool {
+    // PSEUDOCODE:
+    // 1. Non-shell read-only tools (file_read, grep, glob, ...) are always exploratory.
+    // 2. For shell tools, extract the command string from the tool input JSON.
+    // 3. Delegate to isReadOnlyBashCommand() for segment-level read-only analysis.
     if (isReadOnlyTool(tool_name)) return true;
-    if (std.mem.eql(u8, tool_name, "bash")) {
-        if (json_mod.findString(input_json, "command")) |cmd| {
-            const trimmed = std.mem.trim(u8, cmd, " \t\r\n");
-            // Check if modifying or redirecting output
-            if (std.mem.startsWith(u8, trimmed, "sed -i") or
-                std.mem.indexOf(u8, trimmed, " > ") != null or
-                std.mem.indexOf(u8, trimmed, " >> ") != null or
-                std.mem.startsWith(u8, trimmed, "cat >") or
-                std.mem.startsWith(u8, trimmed, "cat <<"))
-            {
-                return false;
-            }
-            if (std.mem.startsWith(u8, trimmed, "cat ") or
-                std.mem.startsWith(u8, trimmed, "sed ") or
-                std.mem.startsWith(u8, trimmed, "grep ") or
-                std.mem.startsWith(u8, trimmed, "head ") or
-                std.mem.startsWith(u8, trimmed, "tail ") or
-                std.mem.startsWith(u8, trimmed, "ls ") or
-                std.mem.eql(u8, trimmed, "ls") or
-                std.mem.startsWith(u8, trimmed, "find "))
-            {
-                return true;
-            }
-        }
+
+    const is_shell = std.mem.eql(u8, tool_name, "bash") or
+        std.mem.eql(u8, tool_name, "sh") or
+        std.mem.eql(u8, tool_name, "shell") or
+        std.mem.eql(u8, tool_name, "terminal");
+    if (!is_shell) return false;
+
+    const cmd = json_mod.findString(input_json, "command") orelse
+        json_mod.findString(input_json, "cmd") orelse
+        json_mod.findString(input_json, "script") orelse return false;
+    return isReadOnlyBashCommand(cmd);
+}
+
+/// PSEUDOCODE:
+/// 1. Reject commands containing write/mutation markers (sed -i, rm, git commit...).
+/// 2. Reject output redirections, except harmless null/stderr redirects.
+/// 3. Split into logical segments on &&, ||, ; (quote-aware).
+/// 4. Each segment must be navigation (cd) or a read-only command (pipe-aware).
+/// 5. Return true iff at least one non-navigation read-only command was seen.
+fn isReadOnlyBashCommand(cmd: []const u8) bool {
+    const full = std.mem.trim(u8, cmd, " \t\r\n");
+    if (full.len == 0) return false;
+    if (hasWriteMarker(full)) return false;
+    if (hasUnsafeRedirect(full)) return false;
+
+    var saw_readonly = false;
+    var pos: usize = 0;
+    while (pos < full.len) {
+        const end = scanSegmentEnd(full, pos, false);
+        const seg = full[pos..end];
+        if (!segmentIsExploratory(seg)) return false;
+        if (segmentHasReadOnlyCommand(seg)) saw_readonly = true;
+        if (end >= full.len) break;
+        pos = if (full[end] == ';') end + 1 else end + 2;
+    }
+    return saw_readonly;
+}
+
+const write_markers = [_][]const u8{
+    "sed -i",  "sed --in-place", "cat <<",       "tee ",   "rm ",     "mv ",
+    "cp ",     "mkdir ",         "touch ",       "chmod ", "chown ",  "git add",
+    "git commit", "git checkout", "git reset",   "git apply", "git push",
+};
+
+fn hasWriteMarker(cmd: []const u8) bool {
+    for (write_markers) |m| {
+        if (std.mem.indexOf(u8, cmd, m) != null) return true;
     }
     return false;
+}
+
+/// Rejects `>` / `>>` redirections outside quotes while allowing null/stderr sinks
+/// (`2>&1`, `2>/dev/null`, `1>/dev/null`, `>/dev/null`, `&>/dev/null`).
+fn hasUnsafeRedirect(cmd: []const u8) bool {
+    var i: usize = 0;
+    var quote: u8 = 0;
+    while (i < cmd.len) : (i += 1) {
+        const c = cmd[i];
+        if (quote != 0) {
+            if (c == '\\' and quote == '"' and i + 1 < cmd.len) {
+                i += 1;
+                continue;
+            }
+            if (c == quote) quote = 0;
+            continue;
+        }
+        if (c == '\'' or c == '"') {
+            quote = c;
+            continue;
+        }
+        if (c != '>') continue;
+        if (i + 1 < cmd.len and cmd[i + 1] == '>') return true;
+        if (std.mem.startsWith(u8, cmd[i..], ">/dev/null")) continue;
+        // "2>&1" / ">&1"
+        if (i + 1 < cmd.len and cmd[i + 1] == '&') {
+            if (i + 2 < cmd.len and cmd[i + 2] == '1') continue;
+        }
+        return true;
+    }
+    return false;
+}
+
+/// Returns the end index of a segment starting at `start`, respecting quotes.
+/// Logical mode splits on `&&`, `||`, `;`; pipe mode splits on `|`.
+fn scanSegmentEnd(cmd: []const u8, start: usize, pipe_mode: bool) usize {
+    var i = start;
+    var quote: u8 = 0;
+    while (i < cmd.len) {
+        const c = cmd[i];
+        if (quote != 0) {
+            if (c == '\\' and quote == '"' and i + 1 < cmd.len) {
+                i += 2;
+                continue;
+            }
+            if (c == quote) quote = 0;
+            i += 1;
+            continue;
+        }
+        if (c == '\'' or c == '"') {
+            quote = c;
+            i += 1;
+            continue;
+        }
+        if (pipe_mode) {
+            if (c == '|') return i;
+        } else {
+            if (c == '&' and i + 1 < cmd.len and cmd[i + 1] == '&') return i;
+            if (c == '|' and i + 1 < cmd.len and cmd[i + 1] == '|') return i;
+            if (c == ';') return i;
+        }
+        i += 1;
+    }
+    return cmd.len;
+}
+
+/// Strips leading `KEY=VALUE ` env assignments from a segment.
+fn stripEnvAssignments(seg: []const u8) []const u8 {
+    var s = seg;
+    while (s.len > 0) {
+        const sp = std.mem.indexOfAny(u8, s, " \t") orelse return s;
+        const token = s[0..sp];
+        if (std.mem.indexOfScalar(u8, token, '=') == null) return s;
+        if (std.mem.indexOfScalar(u8, token, '"') != null or std.mem.indexOfScalar(u8, token, '\'') != null) return s;
+        s = std.mem.trimStart(u8, s[sp..], " \t");
+    }
+    return s;
+}
+
+fn startsWithToken(seg: []const u8, name: []const u8) bool {
+    if (!std.mem.startsWith(u8, seg, name)) return false;
+    if (seg.len == name.len) return true;
+    const c = seg[name.len];
+    return c == ' ' or c == '\t';
+}
+
+const readonly_commands = [_][]const u8{
+    "cat",  "sed",  "grep",  "rg",   "head", "tail", "nl",  "awk",  "ls",
+    "find", "wc",   "file",  "stat", "tree", "pwd",  "which",
+    "git status", "git diff", "git log", "git show", "git rev-parse",
+};
+
+const readonly_filter_commands = [_][]const u8{
+    "head", "tail", "grep", "rg", "sed", "awk", "wc",
+    "sort", "uniq", "cut",  "tr", "cat", "nl",  "less", "more",
+};
+
+fn isReadOnlyCommandStage(seg: []const u8) bool {
+    for (readonly_commands) |c| {
+        if (startsWithToken(seg, c)) return true;
+    }
+    return false;
+}
+
+fn isReadOnlyFilterStage(seg: []const u8) bool {
+    for (readonly_filter_commands) |c| {
+        if (startsWithToken(seg, c)) return true;
+    }
+    return false;
+}
+
+fn isNavigationSegment(seg: []const u8) bool {
+    return std.mem.eql(u8, seg, "cd") or startsWithToken(seg, "cd");
+}
+
+/// True when the logical segment contains at least one read-only command,
+/// inspecting the first pipe stage only.
+fn segmentHasReadOnlyCommand(seg: []const u8) bool {
+    var s = std.mem.trim(u8, seg, " \t\r\n");
+    s = stripEnvAssignments(s);
+    s = std.mem.trim(u8, s, " \t\r\n");
+    if (s.len == 0) return false;
+    if (isNavigationSegment(s)) return false;
+    const pipe_end = scanSegmentEnd(s, 0, true);
+    const first = std.mem.trim(u8, s[0..pipe_end], " \t\r\n");
+    return isReadOnlyCommandStage(first);
+}
+
+/// True when a logical segment is navigation (`cd ...`) or a read-only
+/// command whose downstream pipe stages are all read-only filters.
+fn segmentIsExploratory(seg: []const u8) bool {
+    var s = std.mem.trim(u8, seg, " \t\r\n");
+    s = stripEnvAssignments(s);
+    s = std.mem.trim(u8, s, " \t\r\n");
+    if (s.len == 0) return true;
+    if (isNavigationSegment(s)) return true;
+
+    var pos: usize = 0;
+    var stage_idx: usize = 0;
+    while (pos < s.len) {
+        const end = scanSegmentEnd(s, pos, true);
+        const stage = std.mem.trim(u8, s[pos..end], " \t\r\n");
+        if (stage.len == 0) return false;
+        const ok = if (stage_idx == 0) isReadOnlyCommandStage(stage) else isReadOnlyFilterStage(stage);
+        if (!ok) return false;
+        if (end >= s.len) break;
+        pos = end + 1;
+        stage_idx += 1;
+    }
+    return stage_idx > 0 or s.len > 0;
 }
 
 pub const MacroCycle = struct {
@@ -123,13 +304,13 @@ pub fn hasRecentVerifiedMutation(self: *AgentLoop) bool {
 }
 
 /// Records tool invocation into turn records and trajectory history, returning sliding window occurrences.
-fn recordToolCallHistory(self: *AgentLoop, tool_name: []const u8, args_hash: u64) !usize {
+fn recordToolCallHistory(self: *AgentLoop, tool_name: []const u8, input_json: []const u8, args_hash: u64) !usize {
     // PSEUDOCODE:
-    // 1. Update read-only counter
+    // 1. Update read-only counter (read-only tools AND read-only bash commands)
     // 2. Update consecutive duplicate counter
     // 3. Count occurrences in sliding window (max 10 recent items)
     // 4. Append to turn records (cap 16) and trajectory (cap 32)
-    if (isReadOnlyTool(tool_name)) {
+    if (isExploratoryToolCall(tool_name, input_json)) {
         self.consecutive_readonly_count += 1;
     } else {
         self.consecutive_readonly_count = 0;
@@ -259,7 +440,7 @@ pub fn checkActionLoop(self: *AgentLoop, tool_name: []const u8, input_json: []co
     const trimmed = std.mem.trim(u8, input_json, " \t\r\n");
     const args_hash = fuzzyArgsHash(trimmed);
     const macro_cycle = detectMacroCycle(self.turn_tool_records.items, tool_name);
-    const window_count = try recordToolCallHistory(self, tool_name, args_hash);
+    const window_count = try recordToolCallHistory(self, tool_name, input_json, args_hash);
     const traj_orbit = graph_store_mod.PGraphStore.detectTrajectoryOrbit(self.turn_tool_trajectory.items, tool_name);
 
     if (evaluateLoopTrip(self, window_count, macro_cycle, traj_orbit)) return .trip;
@@ -363,4 +544,62 @@ pub fn storeToolCache(self: *AgentLoop, tool_name: []const u8, args_hash: u64, r
         .args_hash = args_hash,
         .result = try self.alloc.dupe(u8, result),
     });
+}
+
+test "loop_monitor: isExploratoryToolCall detects read-only bash commands with prefixes" {
+    try std.testing.expect(isExploratoryToolCall("bash", "{\"command\":\"cd /repo && sed -n '1,50p' a.gd\"}"));
+    try std.testing.expect(isExploratoryToolCall("bash", "{\"command\":\"cd '/my repo' && grep -n foo b.gd\"}"));
+    try std.testing.expect(isExploratoryToolCall("bash", "{\"command\":\"LC_ALL=C rg pat src/\"}"));
+    try std.testing.expect(isExploratoryToolCall("bash", "{\"command\":\"git diff --stat\"}"));
+    try std.testing.expect(isExploratoryToolCall("bash", "{\"command\":\"nl -ba file.zig | head -n 40\"}"));
+    try std.testing.expect(isExploratoryToolCall("bash", "{\"command\":\"grep foo a.gd 2>/dev/null\"}"));
+    try std.testing.expect(isExploratoryToolCall("bash", "{\"command\":\"grep -n '->' a.zig 2>&1\"}"));
+
+    try std.testing.expect(!isExploratoryToolCall("bash", "{\"command\":\"sed -i 's/a/b/' f.txt\"}"));
+    try std.testing.expect(!isExploratoryToolCall("bash", "{\"command\":\"echo x > f.txt\"}"));
+    try std.testing.expect(!isExploratoryToolCall("bash", "{\"command\":\"cd /repo && zig build test\"}"));
+    try std.testing.expect(!isExploratoryToolCall("bash", "{\"command\":\"cd /repo && sed -n '1,10p' a.gd && zig build\"}"));
+    try std.testing.expect(!isExploratoryToolCall("file_edit", "{\"path\":\"a.gd\"}"));
+}
+
+test "loop_monitor: readonly_budget trips on repeated read-only bash commands and resets on file_edit" {
+    const alloc = std.testing.allocator;
+    const config_mod = @import("../config.zig");
+    var cfg: config_mod.Config = undefined;
+    cfg.action_loop_consecutive_cap = 10;
+    cfg.action_loop_window_cap = 10;
+    cfg.action_loop_readonly_warn_cap = 2;
+    cfg.action_loop_readonly_trip_cap = 3;
+    cfg.action_loop_macro_cycle_cap = 5;
+    cfg.action_loop_orbit_cap = 5;
+
+    var agent: AgentLoop = undefined;
+    agent.alloc = alloc;
+    agent.config = &cfg;
+    agent.pg_store = null;
+    agent.turn_tool_records = .empty;
+    agent.tool_cache = .empty;
+    agent.turn_tool_trajectory = .empty;
+    agent.consecutive_dup_tool_count = 0;
+    agent.consecutive_readonly_count = 0;
+    agent.action_loop_tripped = false;
+    agent.last_loop_reason = .none;
+    defer deinitTurnToolRecords(&agent);
+
+    try std.testing.expectEqual(AgentLoop.LoopCheckResult.allow, try checkActionLoop(&agent, "bash", "{\"command\":\"cd /repo && sed -n '1,20p' a.gd\"}"));
+    try std.testing.expectEqual(@as(usize, 1), agent.consecutive_readonly_count);
+
+    try std.testing.expectEqual(AgentLoop.LoopCheckResult.warn, try checkActionLoop(&agent, "bash", "{\"command\":\"cd /repo && grep -n foo b.gd\"}"));
+    try std.testing.expectEqual(@as(usize, 2), agent.consecutive_readonly_count);
+
+    // Mutating call resets counter.
+    try std.testing.expectEqual(AgentLoop.LoopCheckResult.allow, try checkActionLoop(&agent, "file_edit", "{\"path\":\"a.gd\",\"old_string\":\"x\",\"new_string\":\"y\"}"));
+    try std.testing.expectEqual(@as(usize, 0), agent.consecutive_readonly_count);
+
+    // Three consecutive read-only bash calls trip readonly_budget.
+    _ = try checkActionLoop(&agent, "bash", "{\"command\":\"cd /repo && head -n 30 c.gd\"}");
+    _ = try checkActionLoop(&agent, "bash", "{\"command\":\"cd /repo && tail -n 30 d.gd\"}");
+    const trip_res = try checkActionLoop(&agent, "bash", "{\"command\":\"cd /repo && cat e.gd\"}");
+    try std.testing.expectEqual(AgentLoop.LoopCheckResult.trip, trip_res);
+    try std.testing.expectEqual(AgentLoop.LoopReason.readonly_budget, agent.last_loop_reason);
 }

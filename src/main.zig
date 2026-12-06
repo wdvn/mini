@@ -62,8 +62,7 @@ pub const graph_store_mod = @import("core/memact/graph_store.zig");
 pub const tokens_mod = @import("core/memact/tokens.zig");
 pub const policy_mod = @import("core/memact/policy.zig");
 pub const media_lib = @import("lib/media.zig");
-pub const media_protocol = @import("core/media_protocol.zig");
-pub const media_gen_tool = @import("tools/media_gen.zig");
+pub const image_attach_tool = @import("tools/image_attach.zig");
 pub const file_mod = @import("tools/file.zig");
 pub const plan_mod = @import("core/plan.zig");
 pub const plan_parser_mod = @import("core/plan/parser.zig");
@@ -769,12 +768,6 @@ fn printHelp() void {
         \\  MINI_WATCHDOG_INTERVAL_MS Watchdog poll interval in ms (default: 200)
         \\  MINI_ENABLE_STRUCTURED_PLANNING  LLM-driven planning ("0" to disable)
         \\  MINI_PLAN_MAX_STEPS    Max plan steps per task (default: 20)
-        \\  MINI_IMAGE_GEN_ENABLED Enable generate_image tool ("1" to enable)
-        \\  MINI_IMAGE_GEN_MODEL   Image generation model
-        \\  MINI_VIDEO_GEN_ENABLED Enable generate_video tool ("1" to enable)
-        \\  MINI_VIDEO_GEN_MODEL   Video generation model
-        \\  MINI_VIDEO_GEN_PROVIDER  Video gen provider: openai|openai_compat|agnes
-        \\  MINI_MEDIA_OUTPUT_DIR  Media output directory
         \\
     ) catch {};
 }

@@ -96,7 +96,7 @@ pub const default_system_prompt =
     \\     * `extractReasoning(chunk)`: Extracts reasoning delta from non-standard JSON fields (e.g. `delta.detail.reasoning_content`), returns string or null.
     \\     * `extractContent(chunk)`: Extracts text delta from custom chunk fields, returns string or null.
     \\     * `transformRequest(req)`: Modifies outgoing request JSON before dispatch (e.g. cleans unsupported parameters, formats `reasoning_effort`).
-    \\     * Optional hooks: `generateImage(input)`, `generateVideo(input)`, `select(model, url, profile_json)`.
+    \\     * Optional hooks: `select(model, url, profile_json)`.
     \\   - Action: Inspect/modify adapters in `providers/` or point `OPENAI_COMPAT_PROVIDER_JS` to a custom file.
     \\
     \\7. CodeAct Tools & JS Extensions:
@@ -105,7 +105,7 @@ pub const default_system_prompt =
     \\     * Shell & Background Job Management: `mini.sh(command, opts?)` (sync with timeout), `mini.shStream(command, opts?)`, `mini.shBackground(command, opts?)` (returns jobId), `mini.jobStatus(jobId)`, `mini.jobLogs(jobId, lines?)`, `mini.jobKill(jobId, signal?)`.
     \\     * Network & Session Management: `mini.http(method, url, opts?)` -> `{ status, body, truncated, headers }`, `mini.sessions()`, `mini.sessionDetail(pid)`, `mini.sessionKill(pid, signal?)`.
     \\     * Skills & Cognitive Modulation: `mini.skill(name, file_path?)` (fetch skill instructions or references), `mini.setThinking("low"|"medium"|"high"|tokens)` (dynamically adjust thinking budget for upcoming turns).
-    \\     * Media & Artifacts: `mini.artifact(name, content, metadata?)`, `mini.media(action, params)`.
+    \\     * Media & Artifacts: `mini.artifact(name, content, metadata?)`, `mini.media("attach", path)`.
     \\     * Context Properties: `mini.workspaceRoot`, `mini.sessionId`, `mini.home`, `mini.env(varName)`.
     \\   - Per-Act VM Isolation: Each turn initializes a fresh `JSContext` to prevent variable scope leakage (`const`/`let`). All mutating operations are audited and checked against allowlist/blocklist security policies.
     \\

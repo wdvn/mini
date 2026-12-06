@@ -12,7 +12,6 @@ pub const types = @import("protocol/types.zig");
 pub const response = @import("protocol/response.zig");
 pub const decision = @import("protocol/decision.zig");
 pub const tools = @import("protocol/tools.zig");
-pub const media = @import("media_protocol.zig");
 
 // Types
 pub const Role = types.Role;

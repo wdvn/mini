@@ -33,7 +33,7 @@ const config_mod = @import("../config.zig");
 const history_mod = @import("../history.zig");
 const tools_mod = @import("../../tooling/registry.zig");
 const plan_dispatch = @import("../plan/dispatch.zig");
-const media_gen_tool = @import("../../tools/media_gen.zig");
+const image_attach_tool = @import("../../tools/image_attach.zig");
 const json_mod = @import("../json.zig");
 const adaptive_mod = @import("../../backends/adaptive.zig");
 const provider = @import("../../backends/provider.zig");
@@ -598,33 +598,15 @@ pub const AgentLoop = struct {
         return backend;
     }
 
-    /// Configures tool execution policy and media generation subsystem.
+    /// Configures tool execution policy and vision attachment limits.
     fn initMediaAndTools(config: *const config_mod.Config) void {
-        // PSEUDOCODE: Set tool policies and media generation options
+        // PSEUDOCODE: Set tool policies, deferred loading, and image attachment bounds
         tools_mod.setPolicy(config.tool_allowlist, config.tool_blocklist);
-        tools_mod.setMediaConfig(config.image_gen_enabled, config.video_gen_enabled, config.image_input_enabled);
+        tools_mod.setImageInputEnabled(config.image_input_enabled);
         tools_mod.setDeferredToolsEnabled(config.deferred_tool_loading);
-        media_gen_tool.setConfig(.{
-            .image = .{
-                .enabled = config.image_gen_enabled,
-                .provider = config.image_gen_provider,
-                .model = config.image_gen_model,
-                .size = config.image_gen_size,
-                .url = config.image_gen_url,
-                .key = config.image_gen_key,
-                .api_header = config.image_gen_api_header,
-            },
-            .video = .{
-                .enabled = config.video_gen_enabled,
-                .provider = config.video_gen_provider,
-                .model = config.video_gen_model,
-                .url = config.video_gen_url,
-                .key = config.video_gen_key,
-                .api_header = config.video_gen_api_header,
-            },
-            .media_output_dir = config.media_output_dir,
-            .image_input_max_bytes = config.image_input_max_bytes,
-            .image_input_max_per_turn = config.image_input_max_per_turn,
+        image_attach_tool.setConfig(.{
+            .max_bytes = config.image_input_max_bytes,
+            .max_per_turn = config.image_input_max_per_turn,
         });
     }
 

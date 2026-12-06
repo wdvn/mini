@@ -702,16 +702,6 @@ fn printConfig(agent: *agent_mod.AgentLoop) void {
         },
     ) catch "on";
 
-    var ig_buf: [64]u8 = undefined;
-    const image_gen_str: []const u8 = if (agent.config.image_gen_enabled)
-        std.fmt.bufPrint(&ig_buf, "{s} via {s}", .{ agent.config.image_gen_model, agent.config.image_gen_provider }) catch "on"
-    else "off";
-
-    var vg_buf: [96]u8 = undefined;
-    const video_gen_str: []const u8 = if (agent.config.video_gen_enabled)
-        std.fmt.bufPrint(&vg_buf, "{s} via {s} (poll {d}s)", .{ agent.config.video_gen_model, agent.config.video_gen_provider, agent.config.video_poll_timeout_secs }) catch "on"
-    else "off";
-
     var ctx_buf: [64]u8 = undefined;
     const ctx_str = std.fmt.bufPrint(
         &ctx_buf,
@@ -773,9 +763,6 @@ fn printConfig(agent: *agent_mod.AgentLoop) void {
             "  \x1b[1mProcedural Graph:\x1b[0m {s}\n" ++
             "  \x1b[1mPlanning:\x1b[0m          {s}\n" ++
             "  \x1b[1mImage Input:\x1b[0m        {s}\n" ++
-            "  \x1b[1mImage Gen:\x1b[0m          {s}\n" ++
-            "  \x1b[1mVideo Gen:\x1b[0m          {s}\n" ++
-            "  \x1b[1mMedia Output:\x1b[0m     {s}\n" ++
             "  \x1b[1mTools:\x1b[0m             {s}\n" ++
             "  \x1b[1mHooks:\x1b[0m             {s}\n" ++
             "  \x1b[1mSession:\x1b[0m           {s}\n" ++
@@ -798,9 +785,6 @@ fn printConfig(agent: *agent_mod.AgentLoop) void {
             pg_str,
             planning_str,
             image_input_str,
-            image_gen_str,
-            video_gen_str,
-            agent.config.media_output_dir orelse "media/",
             tools_str,
             if (agent.config.hooks_config_path) |p| p else "none",
             session_str,
@@ -888,15 +872,6 @@ fn printAdvancedConfigHelp(io: std.Io) void {
         \\  MINI_IMAGE_INPUT_ENABLED      Enable @image:path parsing ("0" to disable)
         \\  MINI_IMAGE_INPUT_MAX_PER_TURN Max image attachments per turn (default: 5)
         \\  MINI_IMAGE_INPUT_MAX_BYTES    Max image file size in bytes (default: 10MB)
-        \\  MINI_IMAGE_GEN_ENABLED        Enable generate_image tool ("1" to enable)
-        \\  MINI_IMAGE_GEN_PROVIDER       Image gen provider: openai|openai_compat
-        \\  MINI_IMAGE_GEN_MODEL          Image generation model (default: gpt-image-1)
-        \\  MINI_IMAGE_GEN_SIZE           Default image size (default: 1024x1024)
-        \\  MINI_VIDEO_GEN_ENABLED        Enable generate_video tool ("1" to enable)
-        \\  MINI_VIDEO_GEN_PROVIDER       Video gen provider: openai|openai_compat|agnes
-        \\  MINI_VIDEO_GEN_MODEL          Video generation model (default: sora-2)
-        \\  MINI_MEDIA_OUTPUT_DIR         Media output directory
-        \\  MINI_VIDEO_POLL_TIMEOUT_SECS  Video job polling timeout in seconds (default: 600)
         \\
         \\### Structured Planning
         \\  MINI_ENABLE_STRUCTURED_PLANNING Enable LLM-driven planning ("0" to disable, default: on)

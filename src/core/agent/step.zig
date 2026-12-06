@@ -14,7 +14,7 @@ const signals = @import("../signals.zig");
 const main = @import("../../main.zig");
 const js_bindings = @import("../../runtime/js_bindings.zig");
 const chat_stream = @import("../../ui/chat_stream.zig");
-const media_gen_tool = @import("../../tools/media_gen.zig");
+const image_attach_tool = @import("../../tools/image_attach.zig");
 const quickjs_engine = @import("../../runtime/quickjs_engine.zig");
 const ExecutionResult = quickjs_engine.ExecutionResult;
 const agent_parsing = @import("parsing.zig");
@@ -452,7 +452,7 @@ fn handleCodeActEvalError(
     start_codeact_ms: u64,
     e: anyerror,
 ) !StepResult {
-    media_gen_tool.clearTurnAttachments(loop.alloc);
+    image_attach_tool.clearTurnAttachments(loop.alloc);
     loop.last_act_failed = true;
     loop.last_act_kind = .failed;
     loop.consecutive_mutations = 0;
@@ -503,10 +503,10 @@ fn handleCodeActSuccess(loop: *AgentLoop, res: ExecutionResult, dur_ms: u64) !St
         try out_buf.writeAll("(Code executed successfully with no output)\n");
     }
 
-    const turn_attached = media_gen_tool.getTurnAttachments();
+    const turn_attached = image_attach_tool.getTurnAttachments();
     if (turn_attached.len > 0) {
         try loop.history.addUserWithImages(out_buf.list.items, turn_attached);
-        media_gen_tool.clearTurnAttachments(loop.alloc);
+        image_attach_tool.clearTurnAttachments(loop.alloc);
     } else {
         try loop.history.addUser(out_buf.list.items);
     }
@@ -515,7 +515,7 @@ fn handleCodeActSuccess(loop: *AgentLoop, res: ExecutionResult, dur_ms: u64) !St
 }
 
 fn handleCodeActScriptError(loop: *AgentLoop, res: ExecutionResult, dur_ms: u64) !StepResult {
-    media_gen_tool.clearTurnAttachments(loop.alloc);
+    image_attach_tool.clearTurnAttachments(loop.alloc);
     if (main.ui_repl.current_renderer) |r| {
         r.finishTool("codeact", if (res.error_message) |m| m else "JS Error", true, dur_ms, null, null);
     } else {

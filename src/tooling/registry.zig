@@ -42,7 +42,7 @@ const compress = @import("../tools/compress.zig");
 const memory_tool = @import("../tools/memory.zig");
 const artifact_tool = @import("../tools/artifact.zig");
 const session_diag = @import("../tools/session_diagnostics.zig");
-const media_gen_tool = @import("../tools/media_gen.zig");
+const image_attach_tool = @import("../tools/image_attach.zig");
 const mcp_mod = @import("mcp.zig");
 const hooks = @import("../core/hooks.zig");
 const skills_mod = @import("../core/skills.zig");
@@ -65,16 +65,12 @@ var g_allowlist: ?[]const u8 = null;
 /// Blocklist comma-separated. Null = nothing blocked.
 var g_blocklist: ?[]const u8 = null;
 
-/// Media generation & vision capability gates
-var g_image_gen_enabled: bool = false;
-var g_video_gen_enabled: bool = false;
+/// Vision loop-back capability gate
 var g_image_input_enabled: bool = true;
 
-pub fn setMediaConfig(image_gen: bool, video_gen: bool, image_input: bool) void {
+pub fn setImageInputEnabled(enabled: bool) void {
     while (!g_registry_mutex.tryLock()) {}
-    g_image_gen_enabled = image_gen;
-    g_video_gen_enabled = video_gen;
-    g_image_input_enabled = image_input;
+    g_image_input_enabled = enabled;
     g_registry_mutex.unlock();
 }
 
@@ -133,9 +129,7 @@ fn executeToolInternalDetailed(alloc: Allocator, io: std.Io, name: []const u8, i
     if (std.mem.eql(u8, name, "compress_done")) return okOutcome(try compress.compressDoneTool(alloc, io, input_json));
     if (std.mem.eql(u8, name, "memory_write")) return okOutcome(try memory_tool.memoryWriteTool(alloc, io, input_json));
     if (std.mem.eql(u8, name, "session_diagnostics")) return okOutcome(try session_diag.executeTool(alloc, io, input_json));
-    if (std.mem.eql(u8, name, "generate_image")) return okOutcome(try media_gen_tool.generateImageTool(alloc, io, input_json));
-    if (std.mem.eql(u8, name, "generate_video")) return okOutcome(try media_gen_tool.generateVideoTool(alloc, io, input_json));
-    if (std.mem.eql(u8, name, "image_attach")) return okOutcome(try media_gen_tool.attachImageTool(alloc, io, input_json));
+    if (std.mem.eql(u8, name, "image_attach")) return okOutcome(try image_attach_tool.attachImageTool(alloc, io, input_json));
     if (std.mem.eql(u8, name, "skills")) return okOutcome(try executeSkills(alloc, io, input_json));
     if (std.mem.eql(u8, name, "tool_search")) return okOutcome(try executeToolSearch(alloc, input_json));
     if (std.mem.eql(u8, name, "codeact")) return executeCodeActToolDetailed(alloc, io, input_json);
@@ -375,20 +369,6 @@ pub const definitions = [_]proto.ToolDefinition{
         ,
     },
     .{
-        .name = "generate_image",
-        .description = "Generate an image from a text prompt using OpenAI Images API or compatible provider, saving to the media output directory.",
-        .input_schema_json =
-        \\{"type":"object","properties":{"prompt":{"type":"string","description":"Detailed image description / prompt"},"size":{"type":"string","enum":["1024x1024","1536x1024","1024x1536","auto"],"description":"Image dimensions (default: 1024x1024)"},"filename":{"type":"string","description":"Optional sanitized target filename"},"model":{"type":"string","description":"Optional image model"}},"required":["prompt"]}
-        ,
-    },
-    .{
-        .name = "generate_video",
-        .description = "Generate a video from a text prompt using OpenAI Sora or compatible provider with async polling, saving to media output directory.",
-        .input_schema_json =
-        \\{"type":"object","properties":{"prompt":{"type":"string","description":"Detailed video description / prompt"},"seconds":{"type":"integer","description":"Duration in seconds (default: 4)"},"filename":{"type":"string","description":"Optional sanitized target filename"},"model":{"type":"string","description":"Optional video model"}},"required":["prompt"]}
-        ,
-    },
-    .{
         .name = "image_attach",
         .description = "Attach a local image file to the conversation for multi-turn inspection and vision loop-back.",
         .input_schema_json =
@@ -415,7 +395,7 @@ const core_tools = [_][]const u8{
     "batch_invoke_subagents", "skills",      "session_diagnostics",
     "artifact_write", "artifact_read",       "artifact_list",
     "compress_done",  "memory_write",
-    "generate_image", "generate_video",      "image_attach",
+    "image_attach",
 };
 
 /// Tools always sent in deferred mode (never hidden behind tool_search).
@@ -437,8 +417,7 @@ const essential_tools = [_][]const u8{
 const deferred_tools = [_][]const u8{
     "codeact",         "batch_invoke_subagents",
     "session_diagnostics", "artifact_write",  "artifact_read",
-    "artifact_list",       "generate_image",  "generate_video",
-    "image_attach",
+    "artifact_list",       "image_attach",
 };
 
 /// Grow-only session promotion set, stored in a static buffer.
@@ -1114,13 +1093,7 @@ pub fn isPermitted(name: []const u8) bool {
         if (cur_depth >= max_depth) return false;
     }
 
-    // Capability gates for media tools
-    if (std.mem.eql(u8, name, "generate_image")) {
-        if (!g_image_gen_enabled) return false;
-    }
-    if (std.mem.eql(u8, name, "generate_video")) {
-        if (!g_video_gen_enabled) return false;
-    }
+    // Capability gate for vision attachment tool
     if (std.mem.eql(u8, name, "image_attach")) {
         if (!g_image_input_enabled) return false;
     }

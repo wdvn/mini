@@ -382,7 +382,7 @@ pub const PGraphStore = struct {
                 std.mem.eql(u8, name, "session_diagnostics") or
                 std.mem.eql(u8, name, "file_read") or
                 std.mem.eql(u8, name, "artifact") or
-                std.mem.eql(u8, name, "media_gen"))
+                std.mem.eql(u8, name, "image_attach"))
             {
                 return .explore;
             }

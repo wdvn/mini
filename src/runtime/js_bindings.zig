@@ -38,7 +38,7 @@ const grep_tool = @import("../tools/grep.zig");
 const http_lib = @import("../lib/http_request.zig");
 const artifact_tool = @import("../tools/artifact.zig");
 const session_diag = @import("../tools/session_diagnostics.zig");
-const media_gen_tool = @import("../tools/media_gen.zig");
+const image_attach_tool = @import("../tools/image_attach.zig");
 const artifacts_mod = @import("../core/artifacts.zig");
 const utils = @import("../core/utils.zig");
 const json_mod = @import("../core/json.zig");
@@ -973,47 +973,7 @@ fn jsMiniSetThinking(ctx: ?*c.JSContext, this_val: c.JSValue, argc: c_int, argv:
     return c.JS_ThrowTypeError(ctx, "argument must be string or number");
 }
 
-const MediaJsOptions = struct {
-    size_opt: ?[]u8 = null,
-    filename_opt: ?[]u8 = null,
-    model_opt: ?[]u8 = null,
-    seconds: u32 = 4,
-
-    fn deinit(self: *MediaJsOptions, alloc: Allocator) void {
-        if (self.size_opt) |s| alloc.free(s);
-        if (self.filename_opt) |f| alloc.free(f);
-        if (self.model_opt) |m| alloc.free(m);
-    }
-};
-
-fn parseMediaJsOptions(ctx: ?*c.JSContext, opts_val: c.JSValue, alloc: Allocator) MediaJsOptions {
-    var opts = MediaJsOptions{};
-    if (c.JS_IsObject(opts_val) == 0) return opts;
-    opts.size_opt = jsOptString(ctx, opts_val, "size", alloc);
-    opts.filename_opt = jsOptString(ctx, opts_val, "filename", alloc);
-    opts.model_opt = jsOptString(ctx, opts_val, "model", alloc);
-    if (jsOptInt(ctx, opts_val, "seconds")) |sec| {
-        if (sec > 0) opts.seconds = @intCast(sec);
-    }
-    return opts;
-}
-
-fn executeMediaGeneration(
-    engine: *Engine,
-    kind: []const u8,
-    prompt_or_path: []const u8,
-    opts: *const MediaJsOptions,
-) !media_gen_tool.MediaResult {
-    if (std.mem.eql(u8, kind, "video")) {
-        return media_gen_tool.generateVideoDirect(engine.alloc, engine.io, prompt_or_path, opts.seconds, opts.filename_opt, opts.model_opt);
-    } else if (std.mem.eql(u8, kind, "attach")) {
-        return media_gen_tool.attachImageDirect(engine.alloc, engine.io, prompt_or_path);
-    } else {
-        return media_gen_tool.generateImageDirect(engine.alloc, engine.io, prompt_or_path, opts.size_opt, opts.filename_opt, opts.model_opt);
-    }
-}
-
-fn makeMediaResult(ctx: ?*c.JSContext, res: media_gen_tool.MediaResult) c.JSValue {
+fn makeMediaResult(ctx: ?*c.JSContext, res: image_attach_tool.AttachResult) c.JSValue {
     const obj = c.JS_NewObject(ctx);
     _ = c.JS_SetPropertyStr(ctx, obj, "ok", c.JS_NewBool(ctx, if (res.ok) 1 else 0));
     _ = c.JS_SetPropertyStr(ctx, obj, "path", c.JS_NewStringLen(ctx, res.path.ptr, res.path.len));
@@ -1025,42 +985,35 @@ fn makeMediaResult(ctx: ?*c.JSContext, res: media_gen_tool.MediaResult) c.JSValu
     return obj;
 }
 
-fn mediaKindToToolName(kind: []const u8) []const u8 {
-    if (std.mem.eql(u8, kind, "video")) return "generate_video";
-    if (std.mem.eql(u8, kind, "attach")) return "image_attach";
-    return "generate_image";
-}
-
 // ---------------------------------------------------------------------------
-// mini.media(kind, promptOrPath, opts?)
-//   kind: "image" | "video" | "attach"
-//   opts: { size?: string, filename?: string, model?: string, seconds?: int }
+// mini.media(kind, path)
+//   kind: "attach" (image/video generation is handled by MCP tools)
 //   Returns: { ok: bool, path: string, media_type: string, bytes: int, message?: string }
 // ---------------------------------------------------------------------------
 fn jsMiniMedia(ctx: ?*c.JSContext, this_val: c.JSValue, argc: c_int, argv: [*c]c.JSValue) callconv(.c) c.JSValue {
     // PSEUDOCODE:
-    // 1. Validate argument count and parse kind and prompt/path
-    // 2. Map kind to tool name and enforce security policy
-    // 3. Parse options and execute media generation
-    // 4. Return result object to JS
+    // 1. Validate argument count and reject kinds other than "attach".
+    // 2. Enforce security policy for "image_attach".
+    // 3. Stage the local image attachment via `image_attach_tool.attachImageDirect`.
+    // 4. Dispatch post-tool-use hook and return result object to JS.
     _ = this_val;
     const engine = getEngine(ctx) orelse return JS_UNDEFINED;
     engine.renewActivity();
-    if (argc < 2) return c.JS_ThrowTypeError(ctx, "mini.media requires kind ('image'|'video'|'attach') and prompt/path arguments");
+    if (argc < 2) return c.JS_ThrowTypeError(ctx, "mini.media requires kind ('attach') and path arguments");
 
     const kind = jsStringSlice(ctx, argv[0], engine.alloc) orelse return c.JS_ThrowTypeError(ctx, "invalid kind");
     defer engine.alloc.free(kind);
 
-    const prompt_or_path = jsStringSlice(ctx, argv[1], engine.alloc) orelse return c.JS_ThrowTypeError(ctx, "invalid prompt or path");
-    defer engine.alloc.free(prompt_or_path);
+    if (!std.mem.eql(u8, kind, "attach")) {
+        return c.JS_ThrowTypeError(ctx, "mini.media only supports kind 'attach'; image/video generation is provided via MCP tools");
+    }
 
-    const tool_name = mediaKindToToolName(kind);
-    if (guardAndDispatchPre(engine, ctx, tool_name, prompt_or_path, "Security Policy Error: mini.media is blocked by policy")) |v| return v;
+    const image_path = jsStringSlice(ctx, argv[1], engine.alloc) orelse return c.JS_ThrowTypeError(ctx, "invalid path");
+    defer engine.alloc.free(image_path);
 
-    var opts = if (argc >= 3) parseMediaJsOptions(ctx, argv[2], engine.alloc) else MediaJsOptions{};
-    defer opts.deinit(engine.alloc);
+    if (guardAndDispatchPre(engine, ctx, "image_attach", image_path, "Security Policy Error: mini.media is blocked by policy")) |v| return v;
 
-    const res = executeMediaGeneration(engine, kind, prompt_or_path, &opts) catch |e| {
+    const res = image_attach_tool.attachImageDirect(engine.alloc, engine.io, image_path) catch |e| {
         return c.JS_ThrowTypeError(ctx, @errorName(e));
     };
     defer {
@@ -1071,8 +1024,8 @@ fn jsMiniMedia(ctx: ?*c.JSContext, this_val: c.JSValue, argc: c_int, argv: [*c]c
 
     hooks.dispatch(engine.alloc, engine.io, .{
         .event = "post-tool-use",
-        .tool_name = tool_name,
-        .input_json = prompt_or_path,
+        .tool_name = "image_attach",
+        .input_json = image_path,
         .tool_result = res.path,
         .is_error = !res.ok,
     });

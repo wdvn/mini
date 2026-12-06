@@ -241,15 +241,6 @@ pub fn applyActionLoopAndMediaJsonConfig(cfg: *const JsonConfig, env_map: *std.p
     if (cfg.image_input_enabled) |val| count += setEnvBool(env_map, "MINI_IMAGE_INPUT_ENABLED", val);
     if (cfg.image_input_max_per_turn) |val| count += setEnvInt(u8, env_map, "MINI_IMAGE_INPUT_MAX_PER_TURN", val);
     if (cfg.image_input_max_bytes) |val| count += setEnvInt(usize, env_map, "MINI_IMAGE_INPUT_MAX_BYTES", val);
-    if (cfg.image_gen_enabled) |val| count += setEnvBool(env_map, "MINI_IMAGE_GEN_ENABLED", val);
-    if (cfg.image_gen_provider) |val| count += setEnvDefault(env_map, "MINI_IMAGE_GEN_PROVIDER", val);
-    if (cfg.image_gen_model) |val| count += setEnvDefault(env_map, "MINI_IMAGE_GEN_MODEL", val);
-    if (cfg.image_gen_size) |val| count += setEnvDefault(env_map, "MINI_IMAGE_GEN_SIZE", val);
-    if (cfg.video_gen_enabled) |val| count += setEnvBool(env_map, "MINI_VIDEO_GEN_ENABLED", val);
-    if (cfg.video_gen_model) |val| count += setEnvDefault(env_map, "MINI_VIDEO_GEN_MODEL", val);
-    if (cfg.video_gen_provider) |val| count += setEnvDefault(env_map, "MINI_VIDEO_GEN_PROVIDER", val);
-    if (cfg.media_output_dir) |val| count += setEnvDefault(env_map, "MINI_MEDIA_OUTPUT_DIR", val);
-    if (cfg.video_poll_timeout_secs) |val| count += setEnvInt(u32, env_map, "MINI_VIDEO_POLL_TIMEOUT_SECS", val);
     return count;
 }
 

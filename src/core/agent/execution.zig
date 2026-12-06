@@ -11,7 +11,7 @@ const json_mod = @import("../json.zig");
 const utils = @import("../utils.zig");
 const signals = @import("../signals.zig");
 const tools_mod = @import("../../tooling/registry.zig");
-const media_gen_tool = @import("../../tools/media_gen.zig");
+const image_attach_tool = @import("../../tools/image_attach.zig");
 const prompts_mod = @import("../prompts.zig");
 const plan_executor = @import("../plan/executor.zig");
 const plan_monitor = @import("../plan/monitor.zig");
@@ -470,10 +470,10 @@ pub fn executeSingleTool(
 pub fn recordToolResultsToHistory(self: *AgentLoop, results: []const proto.ToolResult) !void {
     // PSEUDOCODE: If results non-empty, attach media if available and record in history
     if (results.len == 0) return;
-    const turn_attached = media_gen_tool.getTurnAttachments();
+    const turn_attached = image_attach_tool.getTurnAttachments();
     if (turn_attached.len > 0) {
         try self.history.addToolResultsWithImages(results, turn_attached);
-        media_gen_tool.clearTurnAttachments(self.alloc);
+        image_attach_tool.clearTurnAttachments(self.alloc);
     } else {
         try self.history.addToolResults(results);
     }

@@ -534,10 +534,46 @@ const SeenToolCall = struct {
     args_hash: u64,
 };
 
+/// Detects whether a bash tool invocation runs a build/test/verification command.
+/// PSEUDOCODE:
+/// 1. Only inspect bash/sh/shell/terminal tool calls with a command string.
+/// 2. Match common build/test runner invocations so passing verification downshifts reasoning.
+pub fn isVerificationBashCall(tool_name: []const u8, input_json: []const u8) bool {
+    const is_shell = std.mem.eql(u8, tool_name, "bash") or
+        std.mem.eql(u8, tool_name, "sh") or
+        std.mem.eql(u8, tool_name, "shell") or
+        std.mem.eql(u8, tool_name, "terminal");
+    if (!is_shell) return false;
+    const cmd = json_mod.findString(input_json, "command") orelse
+        json_mod.findString(input_json, "cmd") orelse
+        json_mod.findString(input_json, "script") orelse return false;
+    const patterns = [_][]const u8{
+        "zig build",
+        "zig test",
+        "pytest",
+        "cargo test",
+        "cargo check",
+        "go test",
+        "npm test",
+        "make test",
+        "ctest",
+        "godot",
+        "jest",
+        "vitest",
+        "mvn test",
+        "gradle test",
+        "./gradlew test",
+    };
+    for (patterns) |pat| {
+        if (std.mem.indexOf(u8, cmd, pat) != null) return true;
+    }
+    return false;
+}
+
 /// Executes all tool_use blocks in response.
 /// Returns execution summary for act debug logging.
 pub fn executeTools(self: *AgentLoop, act_id: usize, response: *const proto.Response) !ToolExecSummary {
-    // PSEUDOCODE: Iterate blocks, dispatch tool uses, record results to history
+    // PSEUDOCODE: Iterate blocks, dispatch tool uses, record results to history, update act phase kind
     var any_tool_err = false;
     var results = ArrayList(proto.ToolResult).empty;
     defer results.deinit(self.alloc);
@@ -549,6 +585,10 @@ pub fn executeTools(self: *AgentLoop, act_id: usize, response: *const proto.Resp
     }
     var total_dur_ms: u64 = 0;
     var tool_count: usize = 0;
+    var had_verification = false;
+    var had_mutation = false;
+    var had_non_exploratory = false;
+    var last_was_mutation = false;
 
     // Same-response duplicate guard: identical tool name + args appearing
     // multiple times in ONE assistant response is almost always a model
@@ -591,6 +631,19 @@ pub fn executeTools(self: *AgentLoop, act_id: usize, response: *const proto.Resp
                 const outcome = try dispatchSingleToolUse(self, act_id, tu, &results, &allocated_strings, &any_tool_err);
                 total_dur_ms += outcome.dur_ms;
                 if (outcome.should_break) break;
+                const is_exp = loop_monitor.isExploratoryToolCall(tu.name, tu.input_json);
+                const is_mut = loop_monitor.isMutatingTool(tu.name);
+                const is_verif = isVerificationBashCall(tu.name, tu.input_json);
+                if (!is_exp) had_non_exploratory = true;
+                if (is_mut) {
+                    had_mutation = true;
+                    last_was_mutation = true;
+                } else if (is_verif) {
+                    had_verification = true;
+                    last_was_mutation = false;
+                } else {
+                    last_was_mutation = false;
+                }
                 tool_count += 1;
             },
             else => {},
@@ -599,9 +652,32 @@ pub fn executeTools(self: *AgentLoop, act_id: usize, response: *const proto.Resp
 
     try recordToolResultsToHistory(self, results.items);
     self.last_act_failed = any_tool_err;
+    if (any_tool_err) {
+        self.last_act_kind = .failed;
+        self.consecutive_mutations = 0;
+    } else if (had_verification and !last_was_mutation) {
+        self.last_act_kind = .verification_passed;
+        self.consecutive_mutations = 0;
+    } else if (had_mutation) {
+        self.last_act_kind = .mutation;
+        self.consecutive_mutations += 1;
+    } else if (tool_count > 0 and !had_non_exploratory) {
+        self.last_act_kind = .exploratory;
+        self.consecutive_mutations = 0;
+    } else {
+        self.last_act_kind = .none;
+        self.consecutive_mutations = 0;
+    }
     return .{
         .any_tool_err = any_tool_err,
         .total_dur_ms = total_dur_ms,
         .tool_count = tool_count,
     };
+}
+
+test "execution: isVerificationBashCall detects build and test commands" {
+    try std.testing.expect(isVerificationBashCall("bash", "{\"command\":\"cd /repo && zig build test-unit\"}"));
+    try std.testing.expect(isVerificationBashCall("bash", "{\"command\":\"pytest tests/\"}"));
+    try std.testing.expect(!isVerificationBashCall("bash", "{\"command\":\"sed -n '1,20p' src/main.zig\"}"));
+    try std.testing.expect(!isVerificationBashCall("file_edit", "{\"path\":\"a.zig\"}"));
 }

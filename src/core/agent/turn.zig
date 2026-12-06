@@ -88,6 +88,8 @@ fn resetTurnMetrics(self: *AgentLoop, user_text: []const u8) void {
     self.max_tokens_continues = 0;
     self.stop_sequence_continues = 0;
     self.last_act_failed = false;
+    self.last_act_kind = .none;
+    self.consecutive_mutations = 0;
     self.act_terminal = null;
     self.js_retry_count = 0;
     self.clearTurnToolRecords();

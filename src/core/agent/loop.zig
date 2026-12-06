@@ -316,6 +316,15 @@ pub const Backend = agent_backend.Backend;
 // AgentLoop
 // ---------------------------------------------------------------------------
 
+/// Classification of the preceding act's outcome for phase-aware reasoning modulation (ISSUE-01).
+pub const LastActKind = enum {
+    none,
+    exploratory,
+    mutation,
+    verification_passed,
+    failed,
+};
+
 /// Main agent loop.
 pub const AgentLoop = struct {
     alloc: Allocator,
@@ -360,6 +369,10 @@ pub const AgentLoop = struct {
     last_turn_completion_tokens: usize = 0,
     /// Whether the previous act encountered an error (tool failure or JS error).
     last_act_failed: bool = false,
+    /// Phase classification of the previous act for dynamic reasoning modulation (ISSUE-01).
+    last_act_kind: LastActKind = .none,
+    /// Consecutive successful mutating acts in this turn (downshifts to "low" when >= 2).
+    consecutive_mutations: usize = 0,
     /// Sticky reasoning effort/budget resolved in the previous Act
     /// (model-driven selection via mini.setThinking, with sticky fallback).
     last_effort: ?[]const u8 = null,

@@ -83,6 +83,8 @@ pub const Config = struct {
     // Reasoning & Thinking
     /// Reasoning effort for OpenAI-compatible models: "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "none" | null.
     reasoning_effort: ?[]const u8 = null,
+    /// Optional ceiling for dynamic reasoning effort (e.g. MINI_REASONING_MAX_EFFORT=medium for worker batches).
+    reasoning_max_effort: ?[]const u8 = null,
     /// Soft off-switch, set to true to force omitting reasoning params.
     reasoning_effort_disabled: bool = false,
     /// Reasoning max tokens budget (OpenAI Responses / Anthropic style). Null = not explicitly capped.

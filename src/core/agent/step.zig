@@ -119,6 +119,9 @@ test "thinking budget capped at 85% of max_tokens" {
     try std.testing.expectEqual(@as(?u32, 20400), capThinkingBudget(24000, 20400));
 }
 
+/// Re-export LastActKind from loop_mod for callers/tests on step.zig.
+pub const LastActKind = loop_mod.LastActKind;
+
 /// Input snapshot for reasoning effort selection (pure, testable without AgentLoop).
 pub const EffortSelection = struct {
     config_effort: ?[]const u8 = null,
@@ -126,51 +129,115 @@ pub const EffortSelection = struct {
     last_effort: ?[]const u8 = null,
     last_budget: ?u32 = null,
     last_act_failed: bool = false,
+    last_act_kind: LastActKind = .none,
+    consecutive_mutations: usize = 0,
+    max_effort: ?[]const u8 = null,
     js_retry_count: usize = 0,
     act_id: usize = 1,
     /// True when a structured plan is approved/executing its items.
     plan_executing_items: bool = false,
 };
 
-/// PSEUDOCODE: Pure effort selection with fixed priority:
-/// 1. Error recovery safety net — escalate to high (failed act or JS retry)
-/// 2. Plan execution — downgrade to medium so mechanical step
-///    execution stays fast; an explicit config effort of "low" is respected
-/// 3. Act 1: no model choice yet — start from config/default
-/// 4. Sticky effort — sustain previous level across routine follow-ups
-pub fn selectReasoningEffort(s: EffortSelection) struct {
+fn effortRank(effort: []const u8) u8 {
+    if (std.mem.eql(u8, effort, "none")) return 0;
+    if (std.mem.eql(u8, effort, "minimal")) return 1;
+    if (std.mem.eql(u8, effort, "low")) return 2;
+    if (std.mem.eql(u8, effort, "medium")) return 3;
+    if (std.mem.eql(u8, effort, "high")) return 4;
+    if (std.mem.eql(u8, effort, "xhigh")) return 5;
+    if (std.mem.eql(u8, effort, "max")) return 6;
+    return 3;
+}
+
+fn defaultBudgetForEffort(effort: ?[]const u8) u32 {
+    const e = effort orelse return 2048;
+    const rank = effortRank(e);
+    if (rank <= 2) return 1024;
+    if (rank == 3) return 2048;
+    return 4096;
+}
+
+fn capEffortAndBudget(
     effort: ?[]const u8,
     budget: ?u32,
-} {
-    if (s.last_act_failed or s.js_retry_count > 0)
-        return .{ .effort = "high", .budget = 4096 };
-    if (s.plan_executing_items) {
-        if (std.mem.eql(u8, s.config_effort orelse "", "low"))
-            return .{ .effort = "low", .budget = s.config_budget orelse 1024 };
-        return .{ .effort = "medium", .budget = 4096 };
+    max_effort: ?[]const u8,
+) struct { effort: ?[]const u8, budget: ?u32 } {
+    const max_e = max_effort orelse return .{ .effort = effort, .budget = budget };
+    const cur_e = effort orelse return .{ .effort = max_e, .budget = @min(budget orelse 2048, defaultBudgetForEffort(max_e)) };
+    if (effortRank(cur_e) <= effortRank(max_e)) {
+        return .{ .effort = cur_e, .budget = budget };
     }
-    if (s.act_id == 1)
-        return .{ .effort = s.config_effort orelse "high", .budget = s.config_budget orelse 4096 };
-    return .{ .effort = s.last_effort, .budget = s.last_budget };
+    const max_bud = defaultBudgetForEffort(max_e);
+    return .{
+        .effort = max_e,
+        .budget = if (budget) |b| @min(b, max_bud) else max_bud,
+    };
+}
+
+/// PSEUDOCODE: Phase-aware effort selection without sticky "high" (ISSUE-01):
+/// 1. Error recovery: temporary 1-act escalation to "high" (4096) on failure or JS retry (not sticky).
+/// 2. Verification passed: downshift immediately to "low" (1024) for fast result summary.
+/// 3. Plan execution: downshift to "low" (1024, honoring explicit lower config budget).
+/// 4. Exploratory phase (read/search only): downshift to "low" (1024).
+/// 5. Mutation phase: "low" (1024) once consecutive_mutations >= 2, else "medium" (2048).
+/// 6. Act 1 or routine fallback: config_effort orelse "medium" (never sticky "high").
+/// 7. Apply optional max_effort cap (MINI_REASONING_MAX_EFFORT).
+pub const EffortDecision = struct {
+    effort: ?[]const u8,
+    budget: ?u32,
+};
+
+pub fn selectReasoningEffort(s: EffortSelection) EffortDecision {
+    const raw: EffortDecision = blk: {
+        if (s.last_act_failed or s.js_retry_count > 0 or s.last_act_kind == .failed) {
+            break :blk .{ .effort = "high", .budget = 4096 };
+        }
+        if (s.last_act_kind == .verification_passed) {
+            break :blk .{ .effort = "low", .budget = 1024 };
+        }
+        if (s.plan_executing_items) {
+            if (std.mem.eql(u8, s.config_effort orelse "", "low")) {
+                break :blk .{ .effort = "low", .budget = s.config_budget orelse 1024 };
+            }
+            break :blk .{ .effort = "low", .budget = 1024 };
+        }
+        if (s.last_act_kind == .exploratory) {
+            break :blk .{ .effort = "low", .budget = 1024 };
+        }
+        if (s.last_act_kind == .mutation) {
+            if (s.consecutive_mutations >= 2) {
+                break :blk .{ .effort = "low", .budget = 1024 };
+            }
+            break :blk .{ .effort = "medium", .budget = 2048 };
+        }
+        if (s.act_id == 1) {
+            const eff = s.config_effort orelse "medium";
+            break :blk .{ .effort = eff, .budget = s.config_budget orelse defaultBudgetForEffort(eff) };
+        }
+        const fallback_eff = s.config_effort orelse "medium";
+        break :blk .{ .effort = fallback_eff, .budget = s.config_budget orelse defaultBudgetForEffort(fallback_eff) };
+    };
+    const capped = capEffortAndBudget(raw.effort, raw.budget, s.max_effort);
+    return .{ .effort = capped.effort, .budget = capped.budget };
 }
 
 test "reasoning effort selection priorities" {
     var base = EffortSelection{};
 
-    // Error recovery always escalates to high, even during plan execution.
+    // Error recovery escalates to high for 1 act, even during plan execution.
     base = .{ .plan_executing_items = true, .last_act_failed = true, .act_id = 3, .last_effort = "medium" };
     try std.testing.expectEqualStrings("high", selectReasoningEffort(base).effort.?);
 
     base = .{ .plan_executing_items = true, .js_retry_count = 1, .act_id = 3 };
     try std.testing.expectEqualStrings("high", selectReasoningEffort(base).effort.?);
 
-    // Plan execution downgrades sticky high to medium.
+    // Plan execution downshifts to low.
     base = .{ .plan_executing_items = true, .act_id = 2, .last_effort = "high", .last_budget = 8192 };
     var d = selectReasoningEffort(base);
-    try std.testing.expectEqualStrings("medium", d.effort.?);
-    try std.testing.expectEqual(@as(?u32, 4096), d.budget);
+    try std.testing.expectEqualStrings("low", d.effort.?);
+    try std.testing.expectEqual(@as(?u32, 1024), d.budget);
 
-    // Explicit config effort "low" is respected during plan execution.
+    // Explicit config effort "low" and custom budget respected during plan execution.
     base = .{ .plan_executing_items = true, .act_id = 2, .config_effort = "low" };
     d = selectReasoningEffort(base);
     try std.testing.expectEqualStrings("low", d.effort.?);
@@ -178,20 +245,41 @@ test "reasoning effort selection priorities" {
     base.config_budget = 512;
     try std.testing.expectEqual(@as(?u32, 512), selectReasoningEffort(base).budget);
 
-    // No plan: act 1 starts from config/default.
-    base = .{ .act_id = 1 };
-    d = selectReasoningEffort(base);
+    // Full phase transition sequence (ISSUE-01):
+    // Act 1 (medium) -> Read (low) -> Tool fail (high 1 act) -> Fix/mutation #1 (medium) -> Edit #2 (low) -> Test pass (low)
+    d = selectReasoningEffort(.{ .act_id = 1 });
+    try std.testing.expectEqualStrings("medium", d.effort.?);
+    try std.testing.expectEqual(@as(?u32, 2048), d.budget);
+
+    d = selectReasoningEffort(.{ .act_id = 2, .last_act_kind = .exploratory, .last_effort = "medium" });
+    try std.testing.expectEqualStrings("low", d.effort.?);
+    try std.testing.expectEqual(@as(?u32, 1024), d.budget);
+
+    d = selectReasoningEffort(.{ .act_id = 3, .last_act_failed = true, .last_act_kind = .failed, .last_effort = "low" });
     try std.testing.expectEqualStrings("high", d.effort.?);
     try std.testing.expectEqual(@as(?u32, 4096), d.budget);
-    base.config_effort = "low";
-    base.config_budget = 777;
-    d = selectReasoningEffort(base);
+
+    // Next act after failure clears: NOT sticky "high" — mutation #1 drops to "medium".
+    d = selectReasoningEffort(.{ .act_id = 4, .last_act_failed = false, .last_act_kind = .mutation, .consecutive_mutations = 1, .last_effort = "high" });
+    try std.testing.expectEqualStrings("medium", d.effort.?);
+    try std.testing.expectEqual(@as(?u32, 2048), d.budget);
+
+    // Mutation #2 drops to "low".
+    d = selectReasoningEffort(.{ .act_id = 5, .last_act_kind = .mutation, .consecutive_mutations = 2, .last_effort = "medium" });
+    try std.testing.expectEqualStrings("low", d.effort.?);
+    try std.testing.expectEqual(@as(?u32, 1024), d.budget);
+
+    // Verification pass drops immediately to "low".
+    d = selectReasoningEffort(.{ .act_id = 6, .last_act_kind = .verification_passed, .last_effort = "high" });
+    try std.testing.expectEqualStrings("low", d.effort.?);
+    try std.testing.expectEqual(@as(?u32, 1024), d.budget);
+
+    // Explicit config_effort/budget on Act 1 and max_effort ceiling.
+    d = selectReasoningEffort(.{ .act_id = 1, .config_effort = "low", .config_budget = 777 });
     try std.testing.expectEqualStrings("low", d.effort.?);
     try std.testing.expectEqual(@as(?u32, 777), d.budget);
 
-    // No plan: sticky effort is sustained.
-    base = .{ .act_id = 4, .last_effort = "medium", .last_budget = 2048 };
-    d = selectReasoningEffort(base);
+    d = selectReasoningEffort(.{ .act_id = 3, .last_act_failed = true, .max_effort = "medium" });
     try std.testing.expectEqualStrings("medium", d.effort.?);
     try std.testing.expectEqual(@as(?u32, 2048), d.budget);
 }
@@ -221,6 +309,9 @@ pub fn modulateReasoningEffort(loop: *AgentLoop, act_id: usize) void {
             .last_effort = loop.last_effort,
             .last_budget = loop.last_budget,
             .last_act_failed = loop.last_act_failed,
+            .last_act_kind = loop.last_act_kind,
+            .consecutive_mutations = loop.consecutive_mutations,
+            .max_effort = loop.config.reasoning_max_effort,
             .js_retry_count = loop.js_retry_count,
             .act_id = act_id,
             .plan_executing_items = plan_items_executing,
@@ -362,6 +453,8 @@ fn handleCodeActEvalError(
 ) !StepResult {
     media_gen_tool.clearTurnAttachments(loop.alloc);
     loop.last_act_failed = true;
+    loop.last_act_kind = .failed;
+    loop.consecutive_mutations = 0;
     const end_err_ms: u64 = @as(u64, @intCast(utils.milliTimestamp()));
     const dur_ms = if (end_err_ms >= start_codeact_ms) @as(u64, @intCast(end_err_ms - start_codeact_ms)) else 0;
     loop.logActDebug(act_id, input_msgs_count, tool_defs, response, js_code, .{
@@ -392,6 +485,8 @@ fn handleCodeActSuccess(loop: *AgentLoop, res: ExecutionResult, dur_ms: u64) !St
     loop.js_retry_count = 0;
     loop.plan.plan_watchdog_retries = 0;
     loop.last_act_failed = false;
+    loop.last_act_kind = .none;
+    loop.consecutive_mutations = 0;
 
     var out_buf = utils.BufWriter.init(loop.alloc);
     defer out_buf.deinit();
@@ -427,6 +522,8 @@ fn handleCodeActScriptError(loop: *AgentLoop, res: ExecutionResult, dur_ms: u64)
     }
     loop.js_retry_count += 1;
     loop.last_act_failed = true;
+    loop.last_act_kind = .failed;
+    loop.consecutive_mutations = 0;
 
     var err_buf = utils.BufWriter.init(loop.alloc);
     defer err_buf.deinit();

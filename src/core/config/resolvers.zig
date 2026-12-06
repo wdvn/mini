@@ -235,6 +235,7 @@ pub fn resolveLoopAndExecutionSettings(env_map: *const std.process.Environ.Map) 
 
 pub const ReasoningAndMediaSettings = struct {
     reasoning_effort: ?[]const u8,
+    reasoning_max_effort: ?[]const u8,
     reasoning_effort_disabled: bool,
     reasoning_max_tokens: ?u32,
     slow_turn_threshold_secs: u32,
@@ -272,6 +273,15 @@ pub fn resolveReasoningAndMediaSettings(env_map: *const std.process.Environ.Map,
         }
         break :blk null;
     };
+    const reasoning_max_effort = blk: {
+        if (env_map.get("MINI_REASONING_MAX_EFFORT")) |s| {
+            if (std.mem.eql(u8, s, "minimal") or std.mem.eql(u8, s, "low") or
+                std.mem.eql(u8, s, "medium") or std.mem.eql(u8, s, "high") or
+                std.mem.eql(u8, s, "xhigh") or std.mem.eql(u8, s, "max") or
+                std.mem.eql(u8, s, "none")) break :blk s;
+        }
+        break :blk null;
+    };
     const reasoning_max_tokens: ?u32 = blk: {
         if (env_map.get("MINI_REASONING_MAX_TOKENS")) |s| {
             if (std.fmt.parseInt(u32, s, 10)) |val| break :blk val else |_| {}
@@ -301,6 +311,7 @@ pub fn resolveReasoningAndMediaSettings(env_map: *const std.process.Environ.Map,
 
     return .{
         .reasoning_effort = reasoning_effort,
+        .reasoning_max_effort = reasoning_max_effort,
         .reasoning_effort_disabled = if (env_map.get("MINI_REASONING_EFFORT_DISABLED")) |v| std.mem.eql(u8, v, "1") or std.mem.eql(u8, v, "true") else false,
         .reasoning_max_tokens = reasoning_max_tokens,
         .slow_turn_threshold_secs = slow_turn_threshold_secs,
@@ -496,6 +507,7 @@ pub fn applyReasoningMediaPlanningToConfig(
     p: *const PlanningAndWatchdogSettings,
 ) void {
     cfg.reasoning_effort = r.reasoning_effort;
+    cfg.reasoning_max_effort = r.reasoning_max_effort;
     cfg.reasoning_effort_disabled = r.reasoning_effort_disabled;
     cfg.reasoning_max_tokens = r.reasoning_max_tokens;
     cfg.slow_turn_threshold_secs = r.slow_turn_threshold_secs;

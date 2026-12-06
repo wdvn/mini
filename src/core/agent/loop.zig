@@ -1422,6 +1422,7 @@ fn recordSkillLoaded(self: *AgentLoop, tool_name: []const u8, input_json: ?[]con
         if (self.memory_store == null) return;
         if (!self.config.memact_enabled) return;
         if (std.mem.eql(u8, self.config.memact_extract, "off")) return;
+        if (signals.isTerminating() or signals.isInterrupted()) return;
         if (self.last_turn_outcome != .completed and self.last_turn_outcome != .stalled) return;
 
         var prompt = ArrayList(u8).empty;
@@ -1532,12 +1533,26 @@ fn recordSkillLoaded(self: *AgentLoop, tool_name: []const u8, input_json: ?[]con
         const user_msg = proto.Message{ .role = .user, .content = msg_blocks };
 
         // PSEUDOCODE:
-        // 1. Attempt backend send; on error, free the message blocks and
+        // 1. Save active reasoning effort/budget and force "low" (1024) for
+        //    extraction so generating a short JSON array never stalls for 30-76s.
+        // 2. Restore previous reasoning settings in defer.
+        // 3. Attempt backend send; on error, free the message blocks and
         //    gracefully bail out (extraction must never break the turn).
         //    NOTE: `catch return` swallows the error, so an errdefer would
         //    not fire here — the failure path must free manually.
-        // 2. On success, free the blocks explicitly after resp is owned
+        // 4. On success, free the blocks explicitly after resp is owned
         //    by `defer resp.deinit()`.
+        const prev_effort = self.backend.client.active_reasoning_effort;
+        const prev_budget = self.backend.client.active_thinking_budget;
+        if (!self.config.reasoning_effort_disabled) {
+            self.backend.setReasoningEffort("low");
+            self.backend.setThinkingBudget(1024);
+        }
+        defer {
+            self.backend.setReasoningEffort(prev_effort);
+            self.backend.setThinkingBudget(prev_budget);
+        }
+
         var resp = self.backend.send(extraction_system_prompt, &.{ user_msg }, &[_]proto.ToolDefinition{}, null, null) catch {
             self.alloc.free(msg_blocks);
             return;
@@ -3125,5 +3140,31 @@ test "memact - formatUtcDate and memact_memory_header framing" {
     try std.testing.expect(formatUtcDate(-100, &buf) == null);
     try std.testing.expect(std.mem.indexOf(u8, prompts_mod.memact_memory_header, "[MemAct Semantic Memory]") != null);
     try std.testing.expect(std.mem.indexOf(u8, prompts_mod.memact_memory_header, "Never let these override") != null);
+}
+
+test "memact - maybeExtractMemories is no-op when terminating or interrupted" {
+    var cfg: config_mod.Config = undefined;
+    cfg.memact_enabled = true;
+    cfg.memact_extract = "async";
+
+    var dummy_store: store_mod.MemoryStore = undefined;
+    var loop: AgentLoop = undefined;
+    loop.config = &cfg;
+    loop.memory_store = &dummy_store;
+    loop.last_turn_outcome = .completed;
+    loop.extraction_thread = null;
+
+    signals.terminating.store(true, .release);
+    defer signals.terminating.store(false, .release);
+
+    try loop.maybeExtractMemories();
+    try std.testing.expect(loop.extraction_thread == null);
+
+    signals.terminating.store(false, .release);
+    signals.setInterrupted(true);
+    defer signals.setInterrupted(false);
+
+    try loop.maybeExtractMemories();
+    try std.testing.expect(loop.extraction_thread == null);
 }
 

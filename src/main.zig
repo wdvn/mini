@@ -186,6 +186,22 @@ fn overrideSystemPromptFromFile(alloc: Allocator, io: std.Io, cfg: *config_mod.C
     cfg.system_prompt = buf[0..n];
 }
 
+/// Resolves the effective MemAct extraction mode for this run.
+///
+/// PSEUDOCODE:
+/// 1. `--no-memact-extract` wins over everything: return "off".
+/// 2. Single-shot mode (`-e` / `--single`) never runs the detached extraction
+///    thread, because `AgentLoop.deinit()` joins it (`t.join()`) and the process
+///    would otherwise hang for tens of seconds after the answer was printed.
+///    Only the "async" mode is downgraded; an explicit "sync" is preserved
+///    (it never leaves a thread behind) and `--memact-extract` forces "async".
+/// 3. Otherwise keep the configured value untouched.
+fn resolveSingleShotMemactExtract(current: []const u8, is_single_shot: bool, no_extract: bool, force_extract: bool) []const u8 {
+    if (no_extract) return "off";
+    if (is_single_shot and !force_extract and std.mem.eql(u8, current, "async")) return "off";
+    return current;
+}
+
 fn setupConfig(alloc: Allocator, io: std.Io, env_map: *std.process.Environ.Map, args: *const Args) config_mod.Config {
     if (args.config_file) |cfg_path| {
         if (cfg_path.len > 0) env_map.put("MINI_CONFIG_FILE", cfg_path) catch {};
@@ -203,6 +219,11 @@ fn setupConfig(alloc: Allocator, io: std.Io, env_map: *std.process.Environ.Map, 
         };
     }
     if (args.hook_command) |hcmd| cfg.hook_command = hcmd;
+    // `memact_extract` is a `[]const u8` holding either a config/env-owned
+    // string or a literal; `Config.deinit` never frees it, so assigning the
+    // static "off" literal below is safe.
+    const is_single_shot = args.prompt != null or args.single != null;
+    cfg.memact_extract = resolveSingleShotMemactExtract(cfg.memact_extract, is_single_shot, args.no_memact_extract, args.force_memact_extract);
     hooks_mod.setHookCommand(cfg.hook_command);
     if (hooks_mod.getHookCommand()) |hcmd| {
         stderrPrint("[main] Hooks: enabled ({s})\n", .{hcmd});
@@ -530,6 +551,10 @@ const Args = struct {
     no_mcp: bool = false,
     mcp_config: ?[]const u8 = null,
     config_file: ?[]const u8 = null,
+    /// Skip MemAct end-of-turn memory extraction entirely.
+    no_memact_extract: bool = false,
+    /// Force MemAct extraction even in single-shot mode.
+    force_memact_extract: bool = false,
     show_help: bool = false,
     show_version: bool = false,
 };
@@ -585,6 +610,10 @@ fn parseArgs(args: []const []const u8) !Args {
         } else if (std.mem.eql(u8, arg, "--config")) {
             i += 1;
             if (i < args.len) result.config_file = args[i];
+        } else if (std.mem.eql(u8, arg, "--no-memact-extract")) {
+            result.no_memact_extract = true;
+        } else if (std.mem.eql(u8, arg, "--memact-extract")) {
+            result.force_memact_extract = true;
         } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
             result.show_help = true;
         } else if (std.mem.eql(u8, arg, "--version") or std.mem.eql(u8, arg, "-v")) {
@@ -679,6 +708,8 @@ fn printHelp() void {
         \\  --model <backend>      Select backend: openai, claude, ollama
         \\  --hook-command <cmd>   Prehook / monitoring hook command executed before/after actions
         \\  --no-mcp               Do not connect to MCP servers
+        \\  --no-memact-extract    Skip end-of-turn MemAct memory extraction
+        \\  --memact-extract       Force MemAct extraction in single-shot mode
         \\  --mcp-config <path>    Path to mcp.json file (overrides MINI_MCP_CONFIG)
         \\  --config <path>        Explicit config.json file (overrides shell env & MINI_CONFIG_FILE)
         \\  --version, -v          Print version
@@ -790,4 +821,12 @@ test {
     _ = task_retention_mod;
     _ = task_root_mod;
     _ = prompts_mod;
+}
+
+test "resolveSingleShotMemactExtract skips async in single-shot unless forced" {
+    try std.testing.expectEqualStrings("off", resolveSingleShotMemactExtract("async", true, false, false));
+    try std.testing.expectEqualStrings("async", resolveSingleShotMemactExtract("async", true, false, true));
+    try std.testing.expectEqualStrings("sync", resolveSingleShotMemactExtract("sync", true, false, false));
+    try std.testing.expectEqualStrings("off", resolveSingleShotMemactExtract("sync", true, true, false));
+    try std.testing.expectEqualStrings("async", resolveSingleShotMemactExtract("async", false, false, false));
 }

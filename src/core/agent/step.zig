@@ -911,7 +911,7 @@ fn handleResponseRecovery(
             _ = try loop.history.addAssistantResponse(response);
         }
 
-        try loop.history.addAssistantObservation(advisory);
+        try loop.history.addSystemEventObservation(advisory);
         if (!utils.isSubagent()) {
             main.stderrPrint("\x1b[33m[agent] ⚠️ {s}\x1b[0m\n", .{advisory});
         }
@@ -925,7 +925,7 @@ fn handleResponseRecovery(
             const thinking_tail = buildThinkingTailHint(loop.alloc, response, 512);
             if (thinking_tail) |hint| {
                 defer loop.alloc.free(hint);
-                try loop.history.addAssistantObservation(hint);
+                try loop.history.addSystemEventObservation(hint);
             }
         }
 
@@ -1124,7 +1124,7 @@ fn handleStreamAbortedStop(
     });
     try loop.closeOrphanedToolUses(response);
     const note = if (is_deadline) prompts_mod.deadline_stream_continuation else prompts_mod.idle_stream_continuation;
-    try loop.history.addAssistantObservation(note);
+    try loop.history.addSystemEventObservation(note);
     return .continue_loop;
 }
 

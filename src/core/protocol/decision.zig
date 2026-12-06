@@ -191,6 +191,65 @@ pub fn responseRecoveryClass(validity: ResponseValidity, gen_stop: GenerationSto
     };
 }
 
+fn containsLeakedTokenMarker(text: []const u8) bool {
+    const markers = [_][]const u8{
+        "</｜DSML｜",
+        "<｜DSML｜",
+        "<｜begin▁of▁sentence｜>",
+        "<｜end▁of▁sentence｜>",
+        "<|im_end|>",
+        "<|endoftext|>",
+        "</|DSML|",
+        "<|DSML|",
+    };
+    for (markers) |m| {
+        if (std.mem.indexOf(u8, text, m) != null) return true;
+    }
+    return false;
+}
+
+fn isLeakedDsmlOrSpecialTokenFragment(text: []const u8) bool {
+    // PSEUDOCODE:
+    // 1. Fast-path return false if no leaked DSML or special model token appears.
+    // 2. Scan past any `<｜...>` / `</｜...>` / `<|...>` / `</|...>` spans and
+    //    check whether any non-ellipsis prose remains.
+    // 3. Return true when stripping those leaked tags leaves only whitespace/dots/ellipsis.
+    if (!containsLeakedTokenMarker(text)) return false;
+
+    const prefixes = [_][]const u8{ "</｜", "<｜", "</|", "<|" };
+    var i: usize = 0;
+    while (i < text.len) {
+        var matched_tag = false;
+        for (prefixes) |p| {
+            if (std.mem.startsWith(u8, text[i..], p)) {
+                if (std.mem.indexOfScalarPos(u8, text, i + p.len, '>')) |close_idx| {
+                    i = close_idx + 1;
+                } else if (std.mem.indexOfScalarPos(u8, text, i + p.len, '\n')) |nl_idx| {
+                    i = nl_idx + 1;
+                } else {
+                    i = text.len;
+                }
+                matched_tag = true;
+                break;
+            }
+        }
+        if (matched_tag) continue;
+
+        const c = text[i];
+        if (c == ' ' or c == '\t' or c == '\r' or c == '\n' or c == '.') {
+            i += 1;
+            continue;
+        }
+        // UTF-8 horizontal ellipsis '…' (U+2026 = 0xE2 0x80 0xA6)
+        if (i + 3 <= text.len and text[i] == 0xE2 and text[i + 1] == 0x80 and text[i + 2] == 0xA6) {
+            i += 3;
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
 /// Classifies normalized content before stop-reason dispatch.
 /// Precedence:
 /// 1. Native tools.
@@ -219,7 +278,13 @@ pub fn classifyResponse(response: *const Response, has_codeact: bool) ResponseVa
         },
         .text => |text| {
             if (text.len > 0) has_text = true;
-            if (std.mem.trim(u8, text, " \r\n\t").len > 0) has_meaningful_text = true;
+            if (std.mem.trim(u8, text, " \r\n\t").len > 0) {
+                if (isLeakedDsmlOrSpecialTokenFragment(text)) {
+                    has_malformed_tools = true;
+                } else {
+                    has_meaningful_text = true;
+                }
+            }
         },
         .thinking => |th| {
             if (std.mem.trim(u8, th.thinking, " \r\n\t").len > 0) has_thinking = true;
@@ -595,4 +660,32 @@ test "cancellation takes absolute precedence" {
     try std.testing.expectEqual(AgentDecision.cancel, decideAgentAction(.cancelled, .final_text, false));
     try std.testing.expectEqual(AgentDecision.cancel, decideAgentAction(.natural_end, .final_text, true));
     try std.testing.expectEqual(AgentDecision.cancel, decideAgentAction(.tool_call, .native_tool_calls, true));
+}
+
+test "ISSUE-05: leaked DSML and special token text classifies as malformed_tool_call, never final_text" {
+    const alloc = std.testing.allocator;
+
+    const leaked_samples = [_][]const u8{
+        "...\n</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+        "<｜begin▁of▁sentence｜>",
+        "… <|endoftext|>",
+    };
+    for (leaked_samples) |sample| {
+        var response = Response.init(alloc);
+        defer response.deinit();
+        response.stop_reason = .end_turn;
+        try response.content.append(alloc, .{ .text = try alloc.dupe(u8, sample) });
+
+        const validity = classifyResponse(&response, false);
+        try std.testing.expectEqual(ResponseValidity.malformed_tool_call, validity);
+        try std.testing.expectEqual(AgentDecision.retry_transient, decideAgentAction(.natural_end, validity, false));
+    }
+
+    // Normal prose (even if mentioning an example token inline) stays final_text.
+    var normal = Response.init(alloc);
+    defer normal.deinit();
+    normal.stop_reason = .end_turn;
+    try normal.content.append(alloc, .{ .text = try alloc.dupe(u8, "All checks passed.") });
+    try std.testing.expectEqual(ResponseValidity.final_text, classifyResponse(&normal, false));
+    try std.testing.expectEqual(AgentDecision.deliver_final_answer, decideAgentAction(.natural_end, .final_text, false));
 }

@@ -287,6 +287,20 @@ pub fn addSystemErrorObservation(self: *History, err_msg: []const u8) !void {
     try self.msgs.append(self.alloc, .{ .role = .user, .content = blocks, .tier = .recent });
 }
 
+// PSEUDOCODE:
+// 1. Wrap `text` in <system-event> ... </system-event> markers.
+// 2. Append the wrapped text as a single .text block under `.role = .user`
+//    so OpenAI-compat backends (e.g. DeepSeek) treat it as a user-side
+//    observation instead of an assistant-prefix continuation.
+pub fn addSystemEventObservation(self: *History, text: []const u8) !void {
+    const wrapped = try std.fmt.allocPrint(self.alloc, "<system-event>\n{s}\n</system-event>", .{text});
+    errdefer self.alloc.free(wrapped);
+    const blocks = try self.alloc.alloc(proto.ContentBlock, 1);
+    errdefer self.alloc.free(blocks);
+    blocks[0] = .{ .text = wrapped };
+    try self.msgs.append(self.alloc, .{ .role = .user, .content = blocks, .tier = .recent });
+}
+
 pub fn addAssistantObservation(self: *History, text: []const u8) !void {
     const text_copy = try self.alloc.dupe(u8, text);
     errdefer self.alloc.free(text_copy);
@@ -294,4 +308,20 @@ pub fn addAssistantObservation(self: *History, text: []const u8) !void {
     errdefer self.alloc.free(blocks);
     blocks[0] = .{ .text = text_copy };
     try self.msgs.append(self.alloc, .{ .role = .assistant, .content = blocks, .tier = .recent });
+}
+
+test "addSystemEventObservation appends a user-role system-event block" {
+    const alloc = std.testing.allocator;
+    var history = History.init(alloc);
+    defer history.deinit();
+
+    try history.addSystemEventObservation("retrying after transient error");
+    try std.testing.expectEqual(@as(usize, 1), history.msgs.items.len);
+    const msg = history.msgs.items[0];
+    try std.testing.expectEqual(proto.Role.user, msg.role);
+    try std.testing.expectEqual(@as(usize, 1), msg.content.len);
+    const text = msg.content[0].text;
+    try std.testing.expect(std.mem.startsWith(u8, text, "<system-event>"));
+    try std.testing.expect(std.mem.endsWith(u8, text, "</system-event>"));
+    try std.testing.expect(std.mem.indexOf(u8, text, "retrying after transient error") != null);
 }

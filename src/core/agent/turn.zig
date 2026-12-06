@@ -488,7 +488,7 @@ fn handleInterruptedActError(self: *AgentLoop, act_id: usize) !ActErrorResolutio
 
         const err_msg = try std.fmt.allocPrint(self.alloc, prompts_mod.watchdog_timeout_fmt, .{reason});
         defer self.alloc.free(err_msg);
-        try self.history.addAssistantObservation(err_msg);
+        try self.history.addSystemEventObservation(err_msg);
         self.coordinator.finishAct(act_id, false);
         return .next_act;
     }

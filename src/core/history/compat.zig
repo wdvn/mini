@@ -56,7 +56,13 @@ pub fn convertOrphanToolCalls(self: *History, valid_result_ids: *const std.Strin
         var new_blocks = self.alloc.alloc(proto.ContentBlock, msg.content.len) catch continue;
         for (msg.content, 0..) |block, bi| {
             if (block == .tool_use and !valid_result_ids.contains(block.tool_use.id)) {
-                const formatted = std.fmt.allocPrint(self.alloc, "[Tool Call: {s}({s})]", .{ block.tool_use.name, block.tool_use.input_json }) catch {
+                // Use non-executable prose rather than `[Tool Call: name(args)]` so
+                // models do not imitate pseudo-tool-call syntax as plain text.
+                const formatted = std.fmt.allocPrint(
+                    self.alloc,
+                    "(Note: an earlier '{s}' tool call was interrupted before producing a result; input was: {s})",
+                    .{ block.tool_use.name, block.tool_use.input_json },
+                ) catch {
                     new_blocks[bi] = block;
                     continue;
                 };

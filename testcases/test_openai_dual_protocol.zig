@@ -91,7 +91,9 @@ test "dual-protocol: History.ensureOpenAICompatible removes orphan tool_use with
     const modified = h.ensureOpenAICompatible();
     try testing.expect(modified == true);
     try testing.expect(h.msgs.items[0].content[0] == .text);
-    try testing.expect(std.mem.indexOf(u8, h.msgs.items[0].content[0].text, "[Tool Call: invoke_subagent") != null);
+    const converted = h.msgs.items[0].content[0].text;
+    try testing.expect(std.mem.indexOf(u8, converted, "[Tool Call:") == null);
+    try testing.expect(std.mem.indexOf(u8, converted, "invoke_subagent") != null);
 }
 
 test "dual-protocol: Responses API unescapes tool arguments and executes bash without missing command error" {

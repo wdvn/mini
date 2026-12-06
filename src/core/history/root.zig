@@ -170,7 +170,10 @@ test "ensureOpenAICompatible safely converts orphan tool_use to text" {
 
     try std.testing.expect(h.ensureOpenAICompatible() == true);
     try std.testing.expect(h.msgs.items[0].content[0] == .text);
-    try std.testing.expect(std.mem.indexOf(u8, h.msgs.items[0].content[0].text, "[Tool Call: bash({\"cmd\":\"ls\"})]") != null);
+    const converted = h.msgs.items[0].content[0].text;
+    try std.testing.expect(std.mem.indexOf(u8, converted, "[Tool Call:") == null);
+    try std.testing.expect(std.mem.indexOf(u8, converted, "bash") != null);
+    try std.testing.expect(std.mem.indexOf(u8, converted, "{\"cmd\":\"ls\"}") != null);
 
     // Run 2: already text, no modification
     try std.testing.expect(h.ensureOpenAICompatible() == false);

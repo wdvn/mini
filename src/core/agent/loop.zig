@@ -341,6 +341,9 @@ pub const LastActKind = enum {
     failed,
 };
 
+/// Execution mode recorded into session telemetry (ISSUE-09).
+pub const SessionMode = enum { repl, single_shot, acp, subagent };
+
 /// Main agent loop.
 pub const AgentLoop = struct {
     alloc: Allocator,
@@ -484,6 +487,9 @@ pub const AgentLoop = struct {
     extraction_thread: ?std.Thread = null,
     /// Optional session JSON path for per-act atomic checkpoints (ISSUE-02).
     session_path: ?[]const u8 = null,
+
+    /// Execution mode reported in `session_started` telemetry (ISSUE-09).
+    session_mode: SessionMode = .repl,
 
     /// Consolidated plan state. See plan_integration.zig.
     plan: plan_integration.PlanState,
@@ -786,6 +792,7 @@ fn initWatchdog(alloc: Allocator, io: std.Io, coordinator: *act_queue.ActCoordin
             .last_turn_outcome = .completed,
             .current_act_attempt = 1,
             .last_recovery_class = null,
+            .session_mode = if (utils.isSubagent()) .subagent else .repl,
             .plan = plan_integration.PlanState.init(alloc, io, config, cas),
         };
     }

@@ -447,6 +447,15 @@ fn executeSinglePrompt(alloc: Allocator, io: std.Io, agent: *agent_mod.AgentLoop
     return 0;
 }
 
+/// Resolves the process execution mode for session telemetry (ISSUE-09).
+/// Precedence: subagent > acp > single-shot (`-e` / `--single`) > repl.
+fn resolveSessionMode(is_subagent: bool, args: *const Args) agent_mod.SessionMode {
+    if (is_subagent) return .subagent;
+    if (args.acp) return .acp;
+    if (args.prompt != null or args.single != null) return .single_shot;
+    return .repl;
+}
+
 fn dispatchExecution(
     alloc: std.mem.Allocator,
     io: std.Io,
@@ -454,6 +463,7 @@ fn dispatchExecution(
     cfg: *const config_mod.Config,
     args: *const Args,
 ) !u8 {
+    agent.session_mode = resolveSessionMode(utils.isSubagent(), args);
     if (args.acp) {
         try acp_mod.runServer(alloc, io, agent, cfg);
         return 0;
@@ -839,6 +849,24 @@ test {
     _ = task_retention_mod;
     _ = task_root_mod;
     _ = prompts_mod;
+}
+
+test "resolveSessionMode maps every execution path to its mode" {
+    // Subagent wins over every other flag: a subagent never owns the terminal.
+    try std.testing.expectEqual(
+        agent_mod.SessionMode.subagent,
+        resolveSessionMode(true, &Args{ .prompt = "hi", .acp = true }),
+    );
+    try std.testing.expectEqual(agent_mod.SessionMode.acp, resolveSessionMode(false, &Args{ .acp = true }));
+    try std.testing.expectEqual(
+        agent_mod.SessionMode.single_shot,
+        resolveSessionMode(false, &Args{ .single = "prompt.md" }),
+    );
+    try std.testing.expectEqual(
+        agent_mod.SessionMode.single_shot,
+        resolveSessionMode(false, &Args{ .prompt = "hi" }),
+    );
+    try std.testing.expectEqual(agent_mod.SessionMode.repl, resolveSessionMode(false, &Args{}));
 }
 
 test "resolveSingleShotMemactExtract skips async in single-shot unless forced" {

@@ -205,10 +205,9 @@ fn sessionInfo(self: *AgentLoop, cwd_buf: *[std.fs.max_path_bytes]u8) journal_mo
         .backend = self.backend.name(),
         .model = self.backend.model(),
         .protocol = @tagName(self.backend.client.resolveActiveProtocol()),
-        // `repl` only when stdin is a terminal; `-e`/`--exec` and piped stdin
-        // both run a single prompt, and reporting them as `repl` made every
-        // single-shot run look interactive in the session table.
-        .mode = if (utils.isSubagent()) "subagent" else if (std.c.isatty(0) == 1) "repl" else "single_shot",
+        // Reported from the explicit SessionMode resolved by main.zig; inferring
+        // it from `isatty(0)` mislabelled `--single <file>` runs as `repl` on TTYs.
+        .mode = @tagName(self.session_mode),
     };
 }
 
@@ -418,11 +417,20 @@ pub fn claimActTerminal(claimed: *?usize, act_id: usize) bool {
     return true;
 }
 
+/// Journal description for a dangling act closed on interrupt/termination (ISSUE-09).
+pub fn cancelEventDescription(is_terminating: bool) []const u8 {
+    // PSEUDOCODE: Return distinct reason for SIGTERM/SIGHUP vs interactive SIGINT.
+    return if (is_terminating)
+        "Act cancelled (terminated by SIGTERM)"
+    else
+        "Act cancelled (interrupted by user SIGINT)";
+}
+
 /// Close an act in the journal if it has no terminal event yet. Idempotent.
 pub fn closeActIfDangling(self: *AgentLoop, act_id: usize) void {
     if (!claimActTerminal(&self.act_terminal, act_id)) return;
     const j = if (self.journal) |*jp| jp else return;
-    j.recordEvent(self.io, act_id, .act_cancelled, "Act cancelled (interrupted before completion)") catch {};
+    j.recordEvent(self.io, act_id, .act_cancelled, cancelEventDescription(signals.isTerminating())) catch {};
 }
 
 fn watchdogErrorName(cause: act_queue.WatchdogKillCause) []const u8 {
@@ -441,13 +449,21 @@ fn watchdogEventDescription(cause: act_queue.WatchdogKillCause) []const u8 {
     };
 }
 
+/// Notice printed when an act is interrupted. SIGTERM/SIGHUP is a termination
+/// request, not an interactive cancel, so it must not say "Ctrl+C" (ISSUE-09).
+pub fn interruptNoticeMessage(is_terminating: bool) []const u8 {
+    // PSEUDOCODE: Distinguish termination signal from interactive Ctrl+C.
+    return if (is_terminating) "[Stopped by SIGTERM]" else "[Stopped by user (Ctrl+C)]";
+}
+
 fn handleInterruptedActError(self: *AgentLoop, act_id: usize) !ActErrorResolution {
     // PSEUDOCODE:
     // 1. Both interrupt flavours (watchdog KILL, user Ctrl+C) must close the
     //    act in the journal — otherwise `act_started` is left dangling (#30).
     // 2. Watchdog path: distinguish hard timeout vs supervisor LLM KILL vs
     //    extension cap in journal `error_name` (#73), feed reason to next act.
-    // 3. User path: stop the turn.
+    // 3. User path: stop the turn, printing a notice that reflects whether the
+    //    stop came from SIGTERM/SIGHUP or from an interactive Ctrl+C (ISSUE-09).
     if (self.coordinator.isTimedOut()) {
         const kill_cause = self.coordinator.popPendingTimeoutCause();
         const timeout_ctx = self.coordinator.popPendingTimeoutContext();
@@ -493,14 +509,17 @@ fn handleInterruptedActError(self: *AgentLoop, act_id: usize) !ActErrorResolutio
         return .next_act;
     }
 
+    const notice = interruptNoticeMessage(signals.isTerminating());
     if (main.ui_repl.current_renderer) |r| {
         r.stopWaiting();
         if (r.is_thinking) r.endThinking();
         r.clearInplaceLine();
         r.ensureNewline();
-        r.write(" \x1b[33m[Stopped by user (Ctrl+C)]\x1b[0m\n");
+        var notice_buf: [64]u8 = undefined;
+        const formatted = std.fmt.bufPrint(&notice_buf, " \x1b[33m{s}\x1b[0m\n", .{notice}) catch " [Stopped]\n";
+        r.write(formatted);
     } else {
-        main.stderrPrint("\n\x1b[33m[Stopped by user (Ctrl+C)]\x1b[0m\n", .{});
+        main.stderrPrint("\n\x1b[33m{s}\x1b[0m\n", .{notice});
     }
     self.last_act_failed = true;
     closeActIfDangling(self, act_id);
@@ -1161,4 +1180,11 @@ test "issue30: claimActTerminal is idempotent per act, not globally" {
     // Going back to an older act id is also a no-op — acts are monotonic, so
     // this only guards against a caller passing a stale id.
     try std.testing.expect(claimActTerminal(&claimed, 1));
+}
+
+test "ISSUE-09: interrupt notice and cancel event distinguish SIGTERM from Ctrl+C" {
+    try std.testing.expectEqualStrings("[Stopped by SIGTERM]", interruptNoticeMessage(true));
+    try std.testing.expectEqualStrings("[Stopped by user (Ctrl+C)]", interruptNoticeMessage(false));
+    try std.testing.expect(std.mem.indexOf(u8, cancelEventDescription(true), "SIGTERM") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cancelEventDescription(false), "SIGINT") != null);
 }

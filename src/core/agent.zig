@@ -25,6 +25,7 @@ pub const subagent = @import("agent/subagent.zig");
 
 // Re-export core types and functions
 pub const AgentLoop = loop.AgentLoop;
+pub const SessionMode = loop.SessionMode;
 pub const Backend = backend.Backend;
 pub const AgentFolder = folder.AgentFolder;
 pub const resolveOrInitAgentFolder = folder.resolveOrInitAgentFolder;

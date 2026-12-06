@@ -570,10 +570,39 @@ pub fn isVerificationBashCall(tool_name: []const u8, input_json: []const u8) boo
     return false;
 }
 
+/// Synthesizes interrupted `tool_result` blocks (is_error=true) for any
+/// `tool_use` blocks in `remaining_blocks` that were aborted or never started,
+/// preventing orphan `tool_use` entries in history.
+fn appendInterruptedToolResults(
+    alloc: Allocator,
+    remaining_blocks: []const proto.ContentBlock,
+    results: *ArrayList(proto.ToolResult),
+    allocated_strings: *ArrayList([]u8),
+) !void {
+    // PSEUDOCODE:
+    // 1. Scan remaining_blocks for .tool_use entries
+    // 2. Append an error ToolResult for each so every tool_use has a matching result
+    for (remaining_blocks) |block| {
+        if (block == .tool_use) {
+            const msg = try alloc.dupe(u8, "[interrupted: tool execution was aborted before completion]");
+            try allocated_strings.append(alloc, msg);
+            try results.append(alloc, .{
+                .tool_use_id = block.tool_use.id,
+                .content = msg,
+                .is_error = true,
+            });
+        }
+    }
+}
+
 /// Executes all tool_use blocks in response.
 /// Returns execution summary for act debug logging.
 pub fn executeTools(self: *AgentLoop, act_id: usize, response: *const proto.Response) !ToolExecSummary {
-    // PSEUDOCODE: Iterate blocks, dispatch tool uses, record results to history, update act phase kind
+    // PSEUDOCODE:
+    // 1. Iterate blocks and dispatch each tool_use
+    // 2. If interrupted before or during a tool, flush completed results plus
+    //    synthesized interrupted results for remaining tool_use blocks, then return error.Interrupted
+    // 3. Otherwise record results to history and update act phase kind
     var any_tool_err = false;
     var results = ArrayList(proto.ToolResult).empty;
     defer results.deinit(self.alloc);
@@ -589,6 +618,7 @@ pub fn executeTools(self: *AgentLoop, act_id: usize, response: *const proto.Resp
     var had_mutation = false;
     var had_non_exploratory = false;
     var last_was_mutation = false;
+    var interrupted_from_idx: ?usize = null;
 
     // Same-response duplicate guard: identical tool name + args appearing
     // multiple times in ONE assistant response is almost always a model
@@ -600,8 +630,11 @@ pub fn executeTools(self: *AgentLoop, act_id: usize, response: *const proto.Resp
         seen_calls.deinit(self.alloc);
     }
 
-    for (response.content.items) |block| {
-        if (signals.isInterrupted()) return error.Interrupted;
+    for (response.content.items, 0..) |block, idx| {
+        if (signals.isInterrupted()) {
+            interrupted_from_idx = idx;
+            break;
+        }
         switch (block) {
             .tool_use => |tu| {
                 // PSEUDOCODE: 1. Hash name+args 2. If seen in this response, serve dup note 3. Else record and execute
@@ -628,7 +661,13 @@ pub fn executeTools(self: *AgentLoop, act_id: usize, response: *const proto.Resp
                     .name = try self.alloc.dupe(u8, tu.name),
                     .args_hash = args_hash,
                 });
-                const outcome = try dispatchSingleToolUse(self, act_id, tu, &results, &allocated_strings, &any_tool_err);
+                const outcome = dispatchSingleToolUse(self, act_id, tu, &results, &allocated_strings, &any_tool_err) catch |e| {
+                    if (e == error.Interrupted) {
+                        interrupted_from_idx = idx;
+                        break;
+                    }
+                    return e;
+                };
                 total_dur_ms += outcome.dur_ms;
                 if (outcome.should_break) break;
                 const is_exp = loop_monitor.isExploratoryToolCall(tu.name, tu.input_json);
@@ -648,6 +687,12 @@ pub fn executeTools(self: *AgentLoop, act_id: usize, response: *const proto.Resp
             },
             else => {},
         }
+    }
+
+    if (interrupted_from_idx) |start_idx| {
+        try appendInterruptedToolResults(self.alloc, response.content.items[start_idx..], &results, &allocated_strings);
+        try recordToolResultsToHistory(self, results.items);
+        return error.Interrupted;
     }
 
     try recordToolResultsToHistory(self, results.items);
@@ -680,4 +725,93 @@ test "execution: isVerificationBashCall detects build and test commands" {
     try std.testing.expect(isVerificationBashCall("bash", "{\"command\":\"pytest tests/\"}"));
     try std.testing.expect(!isVerificationBashCall("bash", "{\"command\":\"sed -n '1,20p' src/main.zig\"}"));
     try std.testing.expect(!isVerificationBashCall("file_edit", "{\"path\":\"a.zig\"}"));
+}
+
+test "execution: executeTools flushes synthesized interrupted tool_results when interrupted" {
+    const alloc = std.testing.allocator;
+    const history_mod = @import("../history.zig");
+
+    var agent: AgentLoop = undefined;
+    agent.alloc = alloc;
+    agent.history = history_mod.History.init(alloc);
+    defer agent.history.deinit();
+
+    var resp = proto.Response.init(alloc);
+    defer resp.deinit();
+    try resp.content.append(alloc, .{ .tool_use = .{
+        .id = try alloc.dupe(u8, "call_int_1"),
+        .name = try alloc.dupe(u8, "bash"),
+        .input_json = try alloc.dupe(u8, "{\"command\":\"echo 1\"}"),
+    } });
+    try resp.content.append(alloc, .{ .tool_use = .{
+        .id = try alloc.dupe(u8, "call_int_2"),
+        .name = try alloc.dupe(u8, "bash"),
+        .input_json = try alloc.dupe(u8, "{\"command\":\"echo 2\"}"),
+    } });
+
+    _ = try agent.history.addAssistantResponse(&resp);
+
+    signals.setInterrupted(true);
+    defer signals.setInterrupted(false);
+
+    try std.testing.expectError(error.Interrupted, executeTools(&agent, 1, &resp));
+
+    // Both tool_uses must now have matching error tool_results in history.
+    try std.testing.expectEqual(@as(usize, 2), agent.history.msgs.items.len);
+    const user_msg = agent.history.msgs.items[1];
+    try std.testing.expectEqual(proto.Role.user, user_msg.role);
+    try std.testing.expectEqual(@as(usize, 2), user_msg.content.len);
+    try std.testing.expectEqualStrings("call_int_1", user_msg.content[0].tool_result.tool_use_id);
+    try std.testing.expect(user_msg.content[0].tool_result.is_error);
+    try std.testing.expectEqualStrings("call_int_2", user_msg.content[1].tool_result.tool_use_id);
+    try std.testing.expect(user_msg.content[1].tool_result.is_error);
+    try std.testing.expect(!agent.history.ensureOpenAICompatible());
+}
+
+test "execution: appendInterruptedToolResults preserves prior results and closes remaining tool_uses" {
+    const alloc = std.testing.allocator;
+    const history_mod = @import("../history.zig");
+
+    var agent: AgentLoop = undefined;
+    agent.alloc = alloc;
+    agent.history = history_mod.History.init(alloc);
+    defer agent.history.deinit();
+
+    var resp = proto.Response.init(alloc);
+    defer resp.deinit();
+    try resp.content.append(alloc, .{ .tool_use = .{
+        .id = try alloc.dupe(u8, "call_done_0"),
+        .name = try alloc.dupe(u8, "bash"),
+        .input_json = try alloc.dupe(u8, "{\"command\":\"git status\"}"),
+    } });
+    try resp.content.append(alloc, .{ .tool_use = .{
+        .id = try alloc.dupe(u8, "call_killed_1"),
+        .name = try alloc.dupe(u8, "bash"),
+        .input_json = try alloc.dupe(u8, "{\"command\":\"./scripts/build_mini.sh\"}"),
+    } });
+    _ = try agent.history.addAssistantResponse(&resp);
+
+    var results = ArrayList(proto.ToolResult).empty;
+    defer results.deinit(alloc);
+    var allocated_strings = ArrayList([]u8).empty;
+    defer {
+        for (allocated_strings.items) |s| alloc.free(s);
+        allocated_strings.deinit(alloc);
+    }
+
+    const done_out = try alloc.dupe(u8, "clean");
+    try allocated_strings.append(alloc, done_out);
+    try results.append(alloc, .{ .tool_use_id = "call_done_0", .content = done_out, .is_error = false });
+
+    try appendInterruptedToolResults(alloc, resp.content.items[1..], &results, &allocated_strings);
+    try recordToolResultsToHistory(&agent, results.items);
+
+    try std.testing.expectEqual(@as(usize, 2), agent.history.msgs.items.len);
+    const user_msg = agent.history.msgs.items[1];
+    try std.testing.expectEqual(@as(usize, 2), user_msg.content.len);
+    try std.testing.expectEqualStrings("clean", user_msg.content[0].tool_result.content);
+    try std.testing.expect(!user_msg.content[0].tool_result.is_error);
+    try std.testing.expectEqualStrings("call_killed_1", user_msg.content[1].tool_result.tool_use_id);
+    try std.testing.expect(user_msg.content[1].tool_result.is_error);
+    try std.testing.expect(!agent.history.ensureOpenAICompatible());
 }

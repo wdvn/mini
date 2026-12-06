@@ -7,30 +7,31 @@
 ```
                          ┌──────────────────────────────┐
                          │      Agent Core Loop         │
+                         │   (`src/core/agent/`)        │
                          └──────────────┬───────────────┘
-                                        │ proto.Request
+                                        │ proto.Message[]
                                         ▼
                          ┌──────────────────────────────┐
-                         │   Backend Dispatcher         │
-                         │  (src/core/agent.zig)        │
-                         └──────┬───────────────┬───────┘
-                                │               │
-        ┌───────────────────────┘               └───────────────────────┐
-        ▼                                                               ▼
-┌────────────────────────────────┐                             ┌────────────────────────────────┐
-│   OpenAI-Compatible Backend    │                             │       Claude Backend           │
-│   (src/backends/openai.zig)    │                             │    (src/backends/claude.zig)   │
-├────────────────────────────────┤                             ├────────────────────────────────┤
-│ - Dual-Protocol Auto-Negotiate │                             │ - Messages API Streaming       │
-│ - Provider Profiles & JS Shims │                             │ - Extended Thinking Budget     │
-│ - Chinese Thinking Filter      │                             │ - Prompt Caching               │
-└────────────────────────────────┘                             └────────────────────────────────┘
+                         │  Backend Wrapper & Adaptive  │
+                         │  (`core/agent/backend.zig`,  │
+                         │   `backends/adaptive.zig`)   │
+                         └──────────────┬───────────────┘
+                                        │
+        ┌───────────────────┬───────────┴───────────┬───────────────────┐
+        ▼                   ▼                       ▼                   ▼
+┌────────────────┐  ┌────────────────┐      ┌────────────────┐  ┌────────────────┐
+│ chat_completions│  │   responses    │      │    messages    │  │   decisions    │
+│ /chat/comp...  │  │  /responses    │      │   /messages    │  │ /alpha/decis.. │
+├────────────────┤  ├────────────────┤      ├────────────────┤  ├────────────────┤
+│ image_url UI   │  │ input_image    │      │ base64 image   │  │ text-only      │
+│ profiles/JS    │  │ capability cap │      │ ext thinking   │  │ routing/state  │
+└────────────────┘  └────────────────┘      └────────────────┘  └────────────────┘
 ```
 
-The agent automatically selects the active backend at startup based on configured environment variables:
-1. **OpenAI-Compatible**: Selected when `OPENAI_COMPAT_URL` is set.
-2. **Anthropic Claude**: Selected when `ANTHROPIC_API_KEY` is set.
-3. **Local Ollama**: Fallback when `OLLAMA_HOST` is configured or defaults to `http://localhost:11434`.
+The agent automatically selects the active backend configuration at startup based on environment variables / `config.json`:
+1. **Unified / OpenAI-Compatible (`AdaptiveClient`)**: Selected when `MINI_LLM_URL` or `OPENAI_COMPAT_URL` is set.
+2. **Anthropic Claude (`AdaptiveClient`)**: Selected when `ANTHROPIC_API_KEY` is set (wire protocol `messages`).
+3. **Local Ollama (`AdaptiveClient`)**: Fallback connecting to `OLLAMA_HOST` (default `http://localhost:11434`).
 
 ---
 
@@ -59,26 +60,35 @@ row; there is no per-provider file to copy.
 
 | Profile | Target Provider | Characteristics & Normalization |
 |---|---|---|
-| `deepseek` | DeepSeek official / OpenRouter | DeepSeek Responses API (`/responses`); `reasoning: {effort: "none"|"low"|"high"|"max"}`; strips Chinese thinking tags (`<思考>`, `<推理>`). |
-| `kimi` | Moonshot AI | Formats reasoning parameters; supports large context sliding. |
+| `deepseek` | DeepSeek official / OpenRouter | Responses/Chat protocols; strips Chinese thinking tags (`<思考>`, `<推理>`); normalizes `"medium"`/`"minimal"` effort to `"low"` for DeepSeek V4 models in `src/backends/capabilities.zig`. |
+| `qwen` | Alibaba Cloud DashScope | Manages function calling schema quirks for Qwen series. |
 | `minimax` | MiniMax Hailuo | Custom tool calling serialization adjustments. |
-| `qwen` | Alibaba Cloud DashScope | Manages function calling schema quirks for Qwen 2.5 series. |
 | `glm` | Zhipu AI | Strips Chinese thinking tags (`<思考>`, `<推理>`). |
-| `vllm` | Self-hosted vLLM | Optimizes streaming chunks without reasoning payload overhead. |
+| `kimi` | Moonshot AI | Formats reasoning parameters; supports large context sliding. |
 | `xai` | xAI Grok | Adapts thinking effort formatting. |
-| `generic` | Standard OpenAI / LM Studio | Standard Chat Completions and Responses API implementation. |
+| `openai` | OpenAI official | Standard Responses API (`/responses`) and Chat Completions API. |
+| `vllm` | Self-hosted vLLM | Optimizes streaming chunks without reasoning payload overhead. |
+| `agnes` | Agnes AI gateway | Chat Completions profile for Agnes LLM endpoints. |
+| `generic` | Generic OpenAI-compat / LM Studio | Standard Chat Completions, Responses API, and vision (`image_url` / `input_image`) support. |
 
 ### 2.3. JavaScript Provider Adapters
 
-For providers requiring custom transformations that cannot be captured in static profiles, `mini-agent` supports dynamic JavaScript provider adapters:
-- Set `OPENAI_COMPAT_PROVIDER_JS=/path/to/adapter.js` (or place in `providers/<name>.js`).
-- The adapter script executes inside the embedded QuickJS engine, allowing custom payload mutation, header injection, or response reformatting prior to agent consumption.
+For providers requiring custom transformations that cannot be captured in static profiles, `mini-agent` supports dynamic ES5 JavaScript provider adapters (`src/backends/js_provider.zig`):
+- Set `MINI_PROVIDER_JS` or `OPENAI_COMPAT_PROVIDER_JS=/path/to/adapter.js` (or inspect `providers/<name>.js`).
+- Supported hooks: `extractReasoning(chunk)`, `extractContent(chunk)`, `transformRequest(req)`, and `select(model, url, profile_json)`. (Built-in image/video generation hooks were removed in favor of MCP tools.)
+
+### 2.4. Wire Protocols & Multimodal Image Input (`src/backends/protocols/`)
+
+- **`chat_completions.zig` (`POST /chat/completions`)**: Standard OpenAI Chat Completions; serializes `ImageBlock` parts as `{"type":"image_url","image_url":{"url":"data:<mime>;base64,..."}}`.
+- **`responses.zig` (`POST /responses`)**: OpenAI Responses API; nests `input_image` parts inside a `message` item and normalizes `reasoning.effort` against model capabilities (`capabilities.normalizeEffortForModel`).
+- **`messages.zig` (`POST /messages`)**: Anthropic Messages API with `image` base64 source blocks.
+- **`decisions.zig` (`POST /api/alpha/decisions`)**: OpenRouter Decision Models protocol (text-only `state.query`).
 
 ---
 
-## 3. Anthropic Claude Backend
+## 3. Anthropic Claude & Messages Protocol
 
-The Claude client (`src/backends/claude.zig`) communicates with Anthropic's Messages API over HTTP Server-Sent Events (SSE).
+When `ANTHROPIC_API_KEY` is configured or `MINI_PROTOCOL=messages`, `AdaptiveClient` routes through `src/backends/protocols/messages.zig` over HTTP Server-Sent Events (SSE).
 
 ### 3.1. Extended Thinking Support
 
@@ -93,13 +103,11 @@ The Claude backend automatically injects `cache_control: { "type": "ephemeral" }
 
 ---
 
-## 4. Local Ollama Backend
+## 4. Local Ollama Support
 
-The Ollama client (`src/backends/ollama.zig`) enables completely offline, private agent execution:
+`AdaptiveClient` also supports completely offline execution against a local Ollama server:
 - Connects to `OLLAMA_HOST` (default: `http://localhost:11434`).
-- Uses NDJSON streaming over `/api/chat`.
-- Translates `mini-agent` tools into Ollama function calling format.
-- Automatically handles local models with or without native tool calling support via CodeAct JavaScript fallback.
+- Translates `mini-agent` tools into OpenAI-compatible function calling format (`OLLAMA_MODEL`), with CodeAct JavaScript fallback for models without native tool calling.
 
 ---
 
@@ -117,9 +125,9 @@ Certain providers (such as DeepSeek R1, Qwen reasoning variants, or GLM) output 
 ### 5.2. Capability Cache & Dynamic Thinking Governor
 
 At startup or upon switching models:
-1. The agent queries the `/models` endpoint to probe model metadata.
-2. Caches supported reasoning efforts and token limits in memory.
-3. The **Dynamic Thinking Governor** (`MINI_DYNAMIC_THINKING=1`) inspects upcoming turn complexity and modulates reasoning parameters:
-   - Routine commands and directory listings run with `"low"` or `"minimal"` reasoning.
-   - Refactoring, bug diagnosis, and architecture queries dynamically elevate reasoning to `"high"`.
+1. The agent queries the `/models` endpoint to probe model metadata (such as supported efforts and mandatory reasoning flags).
+2. Caches supported reasoning efforts and token limits in memory (`src/backends/capabilities.zig`), normalizing unsupported levels such as `"medium"`/`"minimal"` on DeepSeek V4 models to `"low"`.
+3. The **Dynamic Thinking Governor** (`MINI_DYNAMIC_THINKING=1`) modulates reasoning effort per act using both turn complexity and the preceding act's phase (`LastActKind`: `.exploratory`, `.mutation`, `.verification_passed`, `.failed`):
+   - Verification passes and exploratory steps modulate downward (`"low"`).
+   - Multi-act mutation chains or failed/recovery acts elevate effort (`"medium"` / `"high"`), capped globally by `MINI_REASONING_MAX_EFFORT`.
    - The agent can also self-adjust thinking via `mini.setThinking("low" | "high")`.

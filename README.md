@@ -2,7 +2,7 @@
 
 [![Zig 0.16.0](https://img.shields.io/badge/Zig-0.16.0-orange.svg)](https://ziglang.org/)
 [![Architecture](https://img.shields.io/badge/Architecture-Code--Centric%20%7C%20QuickJS%20VM-blue.svg)](#core-architecture--codeact-paradigm)
-[![Tests](https://img.shields.io/badge/Tests-544%20passed%20(21%2F21%20steps)-brightgreen.svg)](#testing--verification)
+[![Tests](https://img.shields.io/badge/Tests-3--Tier%20All--In--One-brightgreen.svg)](#testing--verification)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 **`mini-agent`** is a high-performance, autonomous terminal AI coding agent written in **Zig 0.16.0**. It employs a **Code-Centric** execution model: instead of invoking isolated tools one-by-one via repetitive JSON RPC roundtrips, the agent writes structured JavaScript (`ES2023+`) executed inside an embedded, sandboxed QuickJS engine, interacting with the host system via high-speed C-ABI bindings (`mini.*`).
@@ -20,7 +20,7 @@ For in-depth architectural and developer documentation, consult the dedicated ma
 | 📐 [**System Architecture**](docs/architecture.md) | Architectural topology, component decomposition, state machines, and threading model. |
 | ⚡ [**CodeAct Runtime & JS VM**](docs/codeact_runtime.md) | QuickJS sandboxing, Per-Act VM isolation, and complete `mini.*` JavaScript API reference. |
 | ⚙️ [**Configuration & Environment**](docs/configuration.md) | Precedence hierarchy, `.env` file loading, and complete environment variables dictionary. |
-| 🛠️ [**Built-in Tools Reference**](docs/tools.md) | 15 built-in native tools, JSON schemas, operational limits, and safety filters. |
+| 🛠️ [**Built-in Tools Reference**](docs/tools.md) | 16 exposed built-in tools, JSON schemas, operational limits, and safety filters. |
 | 🎯 [**Agent Skills & Commands**](docs/skills.md) | RFC-031 multi-tier skills standard, directory layout, YAML frontmatter, and custom slash commands. |
 | 🔌 [**Model Context Protocol (MCP)**](docs/mcp.md) | External tool integration over stdio JSON-RPC 2.0, `mcp.json` schema, and policy guards. |
 | 🧠 [**Memory, Graph & Planning**](docs/memory_and_planning.md) | MemAct long-term store, Reactive Compaction, Procedural Graph (CSR/CSC), and DAG plans. |
@@ -63,9 +63,9 @@ For in-depth architectural and developer documentation, consult the dedicated ma
                                  ▼               │
     ┌───────────────────────────────────┐        │
     │        Backend Adapter Layer      │        │
-    │ (OpenAI-compat, Claude, Ollama)   │        │
+    │ (`src/backends/adaptive.zig`)     │        │
     │  - Dual-Protocol Auto-Negotiation │        │
-    │  - Streaming SSE / Chunk Parser   │        │
+    │  - Chat / Responses / Messages    │        │
     └─────────────────┬─────────────────┘        │
                       │ 2. SSE Tokens / JS Block │
                       ▼                          │
@@ -88,6 +88,7 @@ For in-depth architectural and developer documentation, consult the dedicated ma
     │ Persistence, Telemetry & Storage Engine                │
     │  - MemAct Memory Store (~/.mini/memory/memory.jsonl)   │
     │  - Procedural Graph (~/.mini/memory/pgraph.jsonl)      │
+    │  - SQLite Metrics Store (~/.mini/metrics.db)           │
     │  - Durable Task Store (~/.mini/tasks/)                 │
     │  - CAS File Snapshots (~/.mini/cas/)                   │
     │  - Write-Ahead Journal (~/.mini/sessions/journal_*.log)│
@@ -216,24 +217,28 @@ Full API specifications and error handling rules: [CodeAct Runtime Manual](docs/
 
 ## Built-in Tools Summary
 
+The registry exposes 16 native tool schemas (7 deferred behind `tool_search` by default when `MINI_DEFERRED_TOOLS=1`) plus internal/CodeAct file & search dispatch (`file_read`, `glob`, `grep`):
+
 | Tool | Category | Summary Description |
 |---|---|---|
-| `bash` | Execution | Runs shell commands with safety filters preventing destructive operations. |
-| `file_read` | Filesystem | Reads file content with 1-indexed pagination and line limits. |
+| `bash` | Execution | Runs shell commands via `/bin/bash` (fallback `/bin/sh`) with safety filters preventing destructive operations. |
 | `file_write` | Filesystem | Writes or overwrites files with automatic CAS pre-mutation snapshotting. |
 | `file_edit` | Filesystem | Performs exact, unique string replacement. |
-| `glob` | Search | Finds paths matching wildcard patterns. |
-| `grep` | Search | Searches text using literal strings or regular expressions. |
 | `http_request` | Network | Outbound HTTP requests via pure Zig `std.http.Client` with timeout and size bounds. |
 | `invoke_subagent` | Multi-Agent | Spawns an isolated child agent to complete a dedicated sub-task. |
 | `batch_invoke_subagents` | Multi-Agent | Executes multiple subagents in parallel for independent tasks. |
+| `compress_done` | Context | Collapses a finished phase into a summary and offloads raw history to disk. |
+| `memory_write` | Memory | Persists durable semantic facts to the MemAct project store. |
 | `artifact_write` | Deliverables | Persists plans, diffs, or reports to session storage with live-preview hooks. |
 | `artifact_read` | Deliverables | Reads saved session artifacts. |
 | `artifact_list` | Deliverables | Lists all deliverables in the active session. |
-| `session_diagnostics` | Telemetry | Inspects session logs, error taxonomy, token metrics, and thinking profiles. |
+| `image_attach` | Vision | Stages a local image file on the turn attachment queue for multimodal inspection. |
+| `session_diagnostics` | Telemetry | Inspects session logs, error taxonomy, SQLite `metrics.db` stats, and thinking profiles. |
 | `skills` | Knowledge | Discovers and inspects RFC-031 multi-tier skills and sub-resources. |
-| `tool_search` | Meta | Performs deferred keyword discovery for extended tool capabilities. |
-| `codeact` | Runtime | Direct JavaScript evaluation inside QuickJS. |
+| `tool_search` | Meta | Performs deferred keyword discovery for hidden built-in and MCP tool schemas. |
+| `codeact` | Runtime | Direct JavaScript evaluation inside QuickJS (`mini.*` including `mini.read`, `mini.glob`, `mini.grep`, `mini.media("attach", path)`). |
+
+> `file_read`, `glob`, and `grep` are intentionally hidden from exposed tool schemas to prefer `bash` or CodeAct batching, while remaining supported internally and via `mini.read`/`mini.glob`/`mini.grep`. Extensible media generation (image/video) is delegated to MCP servers.
 
 Detailed JSON schemas and operational constraints: [Built-in Tools Reference](docs/tools.md).
 
@@ -248,7 +253,7 @@ Usage: mini [options] [prompt]
 
 Options:
   -e, --exec <prompt>      Execute prompt in single-shot mode and exit
-  --single <prompt>        Run single prompt with explicit exit
+  --single <file>          Read prompt from file in single-shot mode and exit
   --mode, -m <mode>        Execution mode: auto (default), codeact, tools
   --model <backend>        Select backend: openai, claude, ollama
   --system <file>          Path to custom markdown system prompt
@@ -260,6 +265,8 @@ Options:
   --install-cron <expr>    Install cron job for single-shot execution
   --hook-command <cmd>     Lifecycle hook command
   --no-mcp                 Disable Model Context Protocol server connections
+  --no-memact-extract      Skip end-of-turn MemAct memory extraction
+  --memact-extract         Force MemAct extraction even in single-shot mode
   --mcp-config <path>      Custom path to mcp.json
   --config <path>          Explicit config.json file (overrides shell env & MINI_CONFIG_FILE)
   -v, --version            Display version information and build timestamp
@@ -270,12 +277,19 @@ Options:
 
 Within interactive REPL mode, commands start with `/`:
 
-- `/help` — Display list of available commands and registered tools.
+- `/help` — Display list of available commands, runtime options, and environment variables.
 - `/clear` — Clear terminal screen and reset turn history.
-- `/model <backend> [model]` — Switch backend (`openai`, `claude`, `ollama`) on the fly.
-- `/session` — Display active session metadata and checkpoint status.
+- `/model <backend> [model]` — Switch backend (`openai`, `claude`, `ollama`) or model on the fly.
+- `/provider <key>` — Switch OpenAI provider profile (`openai`, `deepseek`, `qwen`, `minimax`, `glm`, `kimi`, `xai`, `vllm`, `agnes`, `generic`).
+- `/config [show|set <k> <v>]` — Inspect resolved configuration and runtime settings.
+- `/stats [--since <win>]` — Show aggregate telemetry from `~/.mini/metrics.db`.
+- `/context` — Inspect current context window token breakdown.
+- `/compact` — Manually trigger conversation compaction.
+- `/plan` — Inspect active structured plan status and steps.
+- `/artifact` — List or inspect saved session artifacts.
+- `/terminal-setup` — Inspect or configure terminal keybindings/setup.
 - `/quit`, `/exit`, `/q` — Orderly process exit.
-- `/<custom>` — Any markdown prompt defined in `.agent/commands/<name>.md`.
+- `/<custom>` — Any markdown prompt defined in `.agent/commands/<name>.md` or `~/.mini/commands/<name>.md`.
 
 ---
 
@@ -338,11 +352,11 @@ Key groups accepted by the loader (`src/core/config/types.zig` → `JsonConfig`)
 | **Anthropic / Ollama** | `anthropic_api_key`, `claude_model`, `ollama_host`, `ollama_model` |
 | **Agent & tools** | `execution_mode`, `max_tokens`, `tool_allowlist`, `tool_blocklist`, `deferred_tool_loading` |
 | **Reasoning** | `reasoning_effort`, `reasoning_effort_disabled`, `reasoning_max_tokens`, `thinking_budget_tokens`, `thinking_temperature`, `dynamic_thinking_enabled`, `drop_thinking_in_history`, `slow_turn_threshold_secs`, `max_tokens_continue_cap` |
-| **MemAct & PGraph** | `memact_enabled`, `context_window`, `ctx_safety_margin`, `ctx_compact_threshold`, `memact_top_k`, `memact_memory_budget`, `memact_extract`, `memact_expansion`, `memory_dir`, `memact_pg_enabled`, `memact_pg_advisory`, `memact_pg_h`, `memact_pg_w`, `memact_pg_auto_populate` |
-| **Loop & budget** | `budget_max_tokens`, `action_loop_consecutive_cap`, `action_loop_window_cap`, `action_loop_readonly_warn_cap`, `action_loop_readonly_trip_cap`, `action_loop_macro_cycle_cap`, `action_loop_orbit_cap`, `action_loop_display` |
+| **MemAct, Clearing & PGraph** | `memact_enabled`, `context_window`, `ctx_safety_margin`, `ctx_compact_threshold`, `memact_top_k`, `memact_memory_budget`, `memact_extract`, `memact_expansion`, `memory_dir`, `micro_compact_enabled`, `micro_compact_tool_result_threshold`, `micro_compact_min_age_turns`, `clearing_enabled`, `clearing_trigger_tokens`, `clearing_keep_tool_uses`, `clearing_clear_at_least`, `clearing_exclude_tools`, `memact_pg_enabled`, `memact_pg_advisory`, `memact_pg_h`, `memact_pg_w`, `memact_pg_auto_populate` |
+| **Loop & budget** | `budget_max_tokens`, `max_acts_per_turn`, `action_loop_consecutive_cap`, `action_loop_window_cap`, `action_loop_readonly_warn_cap`, `action_loop_readonly_trip_cap`, `action_loop_macro_cycle_cap`, `action_loop_orbit_cap`, `action_loop_display` |
 | **Planning & watchdog** | `enable_structured_planning`, `plan_drift_detection`, `plan_max_steps`, `plans_dir`, `prompt_enforcement_enabled`, `plan_verification_gate`, `plan_approval_gate`, `post_compact_reinject`, `plan_subagent_dispatch`, `plan_review_gate`, `act_timeout_secs`, `watchdog_tracking_interval_s`, `watchdog_recap_interval`, `watchdog_interval_ms` |
 | **MCP / hooks / history / session** | `mcp_config`, `hook_command`, `hooks_config_path`, `history_enabled`, `session_id`, `session_file` |
-| **Media** | `image_input_enabled`, `image_input_max_per_turn`, `image_input_max_bytes`, `image_gen_enabled`, `image_gen_provider`, `image_gen_model`, `image_gen_size`, `video_gen_enabled`, `video_gen_provider`, `video_gen_model`, `media_output_dir`, `video_poll_timeout_secs` |
+| **Vision Input** | `image_input_enabled`, `image_input_max_per_turn`, `image_input_max_bytes` |
 
 Notes:
 - `~/.mini/config.json` is initialized by `./scripts/setup_home_mini.sh` (template written to `~/.mini/config.json.example`).
@@ -369,7 +383,7 @@ Exhaustive configuration reference & JSON schema: [Configuration Guide](docs/con
 
 ## Testing & Verification
 
-`mini-agent` features a pre-commit verified test suite covering all 21 compilation and verification steps (544+ tests passing, 0 leaks):
+`mini-agent` features a 3-tier pre-commit test suite covering unit tests, security/VM integration testcases, and 13 E2E mock LLM flows (0 leaks under `DebugAllocator`):
 
 ```bash
 # Run entire All-In-One test suite (Unit + Security Integration + E2E Mock LLM)
@@ -390,7 +404,7 @@ Full testing specifications and benchmark evaluation harnesses: [Testing Manual]
 
 1. **Pseudocode First**: Outline changes in comments before modifying code.
 2. **Standard Library**: Do not introduce external dependencies; use Zig standard library facilities.
-3. **Pre-commit Gate**: Ensure `zig build test --summary all` passes with 21/21 steps green prior to proposing changes.
+3. **Pre-commit Gate**: Ensure `zig build test --summary all` passes across all unit, integration testcase, and E2E steps prior to proposing changes.
 
 ---
 

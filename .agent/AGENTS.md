@@ -18,10 +18,10 @@ This document complements the sections above, focusing on **analysis, root cause
 
 4. **Multi-tier Verification**:
    - Reproduce issues with a concise unit test in `testcases/test_*.zig` when feasible.
-   - After applying fixes, run the entire All-In-One test suite: `zig build test --summary all` (all 13/13 steps must pass).
+   - After applying fixes, run the entire All-In-One test suite: `zig build test --summary all` (all unit, integration, and E2E steps must pass).
      - *Tier 1 (Unit)*: Unit tests for core/tools/ui in `src/main.zig`.
-     - *Tier 2 (Security/VM)*: CodeAct security, VM isolation, hooks, CAS file snapshots in `testcases/test_codeact_security.zig`.
-     - *Tier 3 (E2E Mock LLM)*: Run `mini` binary against the mock OpenAI SSE server (`scripts/mock_llm_server.js`, 3 flows: simple text, long stream, multi-turn bash).
+     - *Tier 2 (Security/VM)*: Standalone `testcases/test_*.zig` suites (CodeAct security, VM isolation, hooks, CAS file snapshots, SQLite metrics, protocol serializers).
+     - *Tier 3 (E2E Mock LLM)*: Run `mini` binary against the mock OpenAI SSE server (`scripts/mock_llm_server.js`, 13 flows covering streaming, bash tools, structured planning, recovery, capability clipping, and `@image:` vision ingestion).
    - If isolated execution is needed: `zig build test-unit` (Tiers 1+2), `zig build test-e2e` (Tier 3), or `zig build test -Dskip-e2e=true`.
 
 ## 2. Standard RCA Workflow
@@ -52,12 +52,12 @@ This document complements the sections above, focusing on **analysis, root cause
 
 ## 3. Technical Component Map for Debugging
 
-- **Agent Core Loop**: `src/core/agent.zig` (act loop, HTTP error classification, journaling, reactive compaction, 4 stopping rules).
+- **Agent Core Loop**: `src/core/agent/` (`loop.zig`, `turn.zig`, `step.zig`, `execution.zig`, `loop_monitor.zig`), HTTP error classification, journaling, reactive compaction, and 4 stopping rules.
 - **CodeAct VM & JS Bindings**: `src/runtime/quickjs_engine.zig`, `src/runtime/js_bindings.zig` (Per-Act VM isolation, policy & hook enforcement, CAS file snapshotting).
-- **Backends & Adapters**: `src/backends/openai.zig` (Dual-protocol auto-negotiation, responses API, usage & reasoning parsing), `src/backends/claude.zig`, `src/backends/ollama.zig`.
+- **Backends & Adapters**: `src/backends/adaptive.zig` + `src/backends/protocols/` (`chat_completions.zig`, `responses.zig`, `messages.zig`, `decisions.zig`), `src/backends/providers/mod.zig`, `src/backends/capabilities.zig`, `src/backends/js_provider.zig`.
 - **UI & Terminal Stream**: `src/ui/chat_stream.zig` (TurnRenderer, in-place retry replacements, ANSI truncation, raw backend error formatting), `src/ui/repl.zig`, `src/ui/editor.zig`, `src/ui/paste.zig`.
-- **Memory & History**: `src/core/history.zig`, `src/core/memact/`.
-- **Tools & Registry**: `src/tooling/registry.zig` (15 built-in tools + MCP dispatcher), `src/tools/session_diagnostics.zig`, `src/core/skills.zig`.
+- **Memory & History**: `src/core/history/`, `src/core/memact/`.
+- **Tools & Registry**: `src/tooling/registry.zig` (16 exposed built-in tools + internal file/search dispatch + MCP dispatcher), `src/tools/session_diagnostics.zig`, `src/core/skills.zig`.
 
 ## 4. Tool Execution & Structured Planning Guidelines
 

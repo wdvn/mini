@@ -14,12 +14,12 @@
            ▼                            ▼                            ▼
 ┌──────────────────────┐    ┌──────────────────────┐    ┌──────────────────────┐
 │  Tier 1: Unit Tests  │    │ Tier 2: Integration  │    │  Tier 3: Mock LLM    │
-│  (src/main.zig)      │    │ (Security & VM)      │    │  (scripts/mock_...js)│
+│  (src/main.zig)      │    │ (testcases/test_*.zig│    │  (scripts/mock_...js)│
 ├──────────────────────┤    ├──────────────────────┤    ├──────────────────────┤
-│ - Core agent loop    │    │ - Per-Act isolation  │    │ - Simple text flow   │
-│ - JSON & ANSI parser │    │ - Allow/block policy │    │ - SSE stream flow    │
-│ - CSR Graph engine   │    │ - CAS rollback       │    │ - Multi-turn tool    │
-│ - Protocol & types   │    │ - Memory leak audit  │    │   calling flow       │
+│ - Core agent loop    │    │ - Per-Act isolation  │    │ - Simple/long stream │
+│ - JSON & ANSI parser │    │ - Allow/block policy │    │ - Bash multi-turn    │
+│ - CSR Graph engine   │    │ - CAS & SQLite metrics│   │ - Plan & recovery    │
+│ - Protocol & types   │    │ - Memory leak audit  │    │ - Vision (@image)    │
 └──────────────────────┘    └──────────────────────┘    └──────────────────────┘
 ```
 
@@ -29,7 +29,7 @@
 
 | Target Command | Description | Node.js Required? |
 |---|---|---|
-| `zig build test --summary all` | Runs complete 3-tier suite (all 21 build steps, 544+ tests). Pre-commit standard. | Yes |
+| `zig build test --summary all` | Runs the complete 3-tier suite (unit tests, standalone testcases, and 13 E2E mock LLM tests). Pre-commit standard. | Yes |
 | `zig build test-unit` | Runs Tier 1 (Unit) and Tier 2 (Security/VM integration) tests only. Fast local iteration. | No |
 | `zig build test -Dskip-e2e=true` | Equivalent to `test-unit`. Skips external server dependencies. | No |
 | `zig build test-e2e` | Runs only Tier 3 E2E mock server tests against compiled `mini` binary. | Yes |
@@ -46,18 +46,15 @@ Direct unit tests compiled across all submodules from `src/main.zig`:
 - **Algorithms**: CSR graph compilation, DFS cycle detection, BFS neighborhood traversal, and BM25 ranking.
 - **UI**: UTF-8 line editor arithmetic, bracketed paste state machine, and streaming markdown lexer.
 
-### 3.2. Tier 2: Security & VM Integration Tests (`testcases/test_codeact_security.zig`)
-Validates system security invariants under simulated adversarial conditions:
+### 3.2. Tier 2: Standalone Integration & Security Suites (`testcases/test_*.zig`)
+Dedicated test binaries verify system invariants, regression cases, and subsystems (`test_codeact_security.zig`, `test_metrics_*.zig`, `test_protocol_*.zig`, `test_plan_*.zig`, `test_three_threads_watchdog.zig`, `test_process_parent_death`):
 - **Per-Act VM Isolation**: Verifies that variables declared in Act 1 (`const x = 10;`) do not contaminate Act 2, and that syntax collisions raise clean errors rather than process aborts.
 - **Policy Enforcement**: Asserts that tools excluded by `MINI_TOOL_ALLOWLIST` or listed in `MINI_TOOL_BLOCKLIST` fail with a `TypeError` when called via `mini.*` in JavaScript.
-- **CAS Rollback**: Modifies files, simulates a failure, and verifies exact restoration from the Content-Addressed Storage snapshot.
+- **CAS Rollback & Metrics**: Verifies CAS snapshots, atomic checkpoints, SQLite `metrics.db` dual-write/shadow parity, and protocol serializers.
 - **Memory Leak Audit**: Evaluates teardown sequences with `std.heap.Check.ok` to ensure zero memory leaks upon process exit.
 
 ### 3.3. Tier 3: End-to-End Mock LLM Suite
-Spawns an independent Node.js server (`scripts/mock_llm_server.js`) on port 8399 that mimics OpenAI SSE responses, then tests the compiled `mini` binary against three core workflows:
-1. **Simple Text**: Validates request formulation, single-turn completion, and exit code.
-2. **Streaming Text**: Verifies token-by-token SSE assembly, markdown formatting, and thinking block parsing.
-3. **Multi-Turn Bash Calling**: Simulates a model executing shell commands, feeding stdout observations back to the mock server, and continuing until `stop_reason: "end_turn"`.
+Spawns an independent Node.js server (`scripts/mock_llm_server.js`) on port 8399 mimicking OpenAI SSE/JSON endpoints and runs 13 E2E checks (`scripts/run_tests_with_mock.sh`) against the compiled `mini` binary, including simple text, long SSE streaming, multi-turn `bash`, structured plan persistence & journal events, recovery regressions, usage telemetry, slow-turn alerts, model capability effort clipping, and `@image:<path>` vision ingestion.
 
 ---
 

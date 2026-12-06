@@ -45,11 +45,18 @@ MemAct organizes memories into three functional categories:
    - Takes up to `MINI_MEMACT_TOP_K` (default: 8) items within the token budget `MINI_MEMACT_MEMORY_BUDGET` (default: 2000 tokens).
    - Injects the resulting block into the system context.
 
+### 1.4. Memory Extraction Lifecycle
+- **Explicit Writes**: Models can store durable facts immediately during execution using the `memory_write` tool.
+- **Single-Shot Optimization**: In single-shot runs (`-e` / `--single`), end-of-turn `async` extraction is skipped automatically so headless workers exit without background teardown delays (override with `--memact-extract`; disable everywhere with `--no-memact-extract`). When extraction runs, reasoning effort is temporarily clamped to `"low"`.
+
 ---
 
-## 2. Reactive Context Compaction
+## 2. Phase Compression & Reactive Context Compaction
 
-Large tasks that span many turns can exhaust the model's context window. Rather than proactively compressing context on every turn, `mini-agent` uses **Reactive Compaction**.
+Large tasks that span many turns can exhaust the model's context window. `mini-agent` combines proactive phase offloading with **Reactive Compaction**:
+
+- **Phase Compression (`compress_done`)**: Upon finishing a discrete sub-task, the model can collapse intermediate tool calls/results into a single `[Phase Summary]` while offloading raw messages to disk.
+- **Micro-Compaction & Tool Clearing (`MINI_MICRO_COMPACT_*`, `MINI_CLEARING_*`)**: Automatically compacts oversized aged tool results and trims old tool outputs once context usage exceeds the clearing threshold, preserving the most recent `MINI_CLEARING_KEEP_TOOL_USES` turns.
 
 ### 2.1. The Reactive Compaction Mechanism
 

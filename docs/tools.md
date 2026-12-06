@@ -1,13 +1,13 @@
 # Built-in Tools Reference
 
-`mini-agent` includes 15 native tools implemented in Zig. In standard JSON tool-calling mode, the model receives JSON schemas and emits structured tool invocations. In CodeAct mode, the same tools are available through the `mini.*` JavaScript runtime bridge.
+`mini-agent` exposes **16 built-in native tool schemas** in `src/tooling/registry.zig` (when `MINI_DEFERRED_TOOLS=1`, 9 essential tools are sent upfront and 7 deferred tools are revealed on demand via `tool_search`). In addition, `file_read`, `glob`, and `grep` remain internally dispatchable and available via `mini.*` in CodeAct mode, while omitted from exposed native schemas so the model prefers `bash` or CodeAct batching.
 
-All tools pass through the centralized policy guard in `src/tooling/registry.zig`, which strictly enforces allowlist and blocklist rules (`MINI_TOOL_ALLOWLIST`, `MINI_TOOL_BLOCKLIST`).
+All tools pass through the centralized policy guard in `src/tooling/registry.zig`, which strictly enforces allowlist and blocklist rules (`MINI_TOOL_ALLOWLIST`, `MINI_TOOL_BLOCKLIST`). Business-level failures (e.g., non-zero `bash` exit codes or failed `file_edit` matches) propagate `is_error = true` to both model observations and `~/.mini/metrics.db` (`tool.ok = 0`).
 
 ---
 
 ## 1. `bash`
-Executes a shell command on the host system via `/bin/sh -c` and returns combined standard output and standard error.
+Executes a shell command on the host system, preferring `/bin/bash -c` (falling back to `/usr/bin/bash`, then `/bin/sh` if bash is absent), so bashisms such as `${PIPESTATUS[0]}`, arrays, and `set -o pipefail` work reliably. Returns combined standard output and standard error, setting `is_error = true` whenever exit status is non-zero or terminated by a signal.
 
 - **Input Schema**:
   ```json
@@ -33,7 +33,7 @@ Executes a shell command on the host system via `/bin/sh -c` and returns combine
 
 ---
 
-## 2. `file_read`
+## 2. `file_read` *(Internal / CodeAct `mini.read`)*
 Reads content from a file with line-number indexing and pagination support.
 
 - **Input Schema**:
@@ -97,7 +97,7 @@ Performs an exact string replacement within an existing file.
 
 ---
 
-## 5. `glob`
+## 5. `glob` *(Internal / CodeAct `mini.glob`)*
 Finds files matching wildcard patterns relative to a target directory.
 
 - **Input Schema**:
@@ -115,7 +115,7 @@ Finds files matching wildcard patterns relative to a target directory.
 
 ---
 
-## 6. `grep`
+## 6. `grep` *(Internal / CodeAct `mini.grep`)*
 Searches text across files in a directory using literal strings or regular expressions.
 
 - **Input Schema**:
@@ -258,8 +258,58 @@ Meta-tool for deferred tool discovery. When `MINI_DEFERRED_TOOLS=1`, non-core to
 
 ---
 
-## 13. `codeact`
-Evaluates JavaScript synchronously in the embedded QuickJS engine with access to the full `mini.*` runtime API (`mini.read`, `mini.write`, `mini.patch`, `mini.sh`, `mini.glob`, `mini.grep`, `mini.http`, `mini.sessions`, `mini.setThinking`, `mini.artifact`, `mini.skill`).
+## 13. `compress_done`
+Collapses a finished self-contained phase out of live conversation context into a concise `[Phase Summary]`, offloading raw intermediate tool calls and outputs to disk for crash recovery.
+
+- **Input Schema**:
+  ```json
+  {
+    "type": "object",
+    "properties": {
+      "summary": { "type": "string", "description": "One-line summary of the finished phase (what was done + key outputs/paths)" },
+      "keep_tail": { "type": "string", "description": "Optional number of most-recent messages to keep verbatim (default: 8)" }
+    },
+    "required": ["summary"]
+  }
+  ```
+
+---
+
+## 14. `memory_write`
+Persists a durable semantic fact to `~/.mini/memory/<project_hash>/memory.jsonl` with deduplication, per-entry token limits, and per-session write caps.
+
+- **Input Schema**:
+  ```json
+  {
+    "type": "object",
+    "properties": {
+      "content": { "type": "string", "description": "Self-contained fact worth surviving the session" },
+      "kind": { "type": "string", "description": "Optional label: decision | constraint | failing_test | file_state" }
+    },
+    "required": ["content"]
+  }
+  ```
+
+---
+
+## 15. `image_attach`
+Stages a local image file on the active turn's attachment queue so multimodal backends (`chat_completions`, `responses`, `messages`) can inspect it on the next model call. Controlled by `MINI_IMAGE_INPUT_ENABLED`, `MINI_IMAGE_INPUT_MAX_PER_TURN`, and `MINI_IMAGE_INPUT_MAX_BYTES`. *(Image/video generation is delegated to MCP servers rather than built-in tools.)*
+
+- **Input Schema**:
+  ```json
+  {
+    "type": "object",
+    "properties": {
+      "path": { "type": "string", "description": "Path to local image file to attach" }
+    },
+    "required": ["path"]
+  }
+  ```
+
+---
+
+## 16. `codeact`
+Evaluates JavaScript synchronously in the embedded QuickJS engine with access to the full `mini.*` runtime API (`mini.read`, `mini.write`, `mini.patch`, `mini.sh`, `mini.glob`, `mini.grep`, `mini.http`, `mini.sessions`, `mini.sessionDetail`, `mini.sessionKill`, `mini.setThinking`, `mini.artifact`, `mini.media`, `mini.skill`, `mini.home`).
 
 - **Input Schema**:
   ```json

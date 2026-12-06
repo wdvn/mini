@@ -142,8 +142,8 @@ Every key in `config.json` maps 1:1 to an environment variable. The **JSON Key**
 | `MINI_MODEL` | `mini_model` | String | `gpt-4o-mini` | Unified model identifier. Takes precedence over `OPENAI_COMPAT_MODEL`. |
 | `OPENAI_COMPAT_MODEL` | `openai_compat_model` | String | `gpt-4o-mini` | Model identifier. Legacy alias. |
 | `OPENAI_COMPAT_API_HEADER` | `openai_compat_api_header` | String | `Authorization` | HTTP header name containing the API key. |
-| `MINI_PROTOCOL` | `mini_protocol`, `openai_protocol` | Enum | `auto` | Protocol mode: `auto` (auto-negotiates `/chat/completions` vs `/responses` vs `/messages`), `chat_completions`, `responses`, or `messages`. |
-| `MINI_PROVIDER` | `mini_provider` | String | `generic` | Provider profile identifier (`deepseek`, `kimi`, `minimax`, `qwen`, `glm`, `vllm`, `xai`, `generic`). |
+| `MINI_PROTOCOL` | `mini_protocol`, `openai_protocol` | Enum | `auto` | Protocol mode: `auto` (auto-negotiates `/chat/completions` vs `/responses`), `chat_completions`, `responses`, `messages`, or `decisions`. |
+| `MINI_PROVIDER` | `mini_provider` | String | `generic` | Provider profile identifier (`deepseek`, `qwen`, `minimax`, `glm`, `kimi`, `xai`, `openai`, `vllm`, `agnes`, `generic`). |
 | `OPENAI_COMPAT_PROVIDER` | `openai_compat_provider`, `openai_provider` | String | `generic` | Legacy alias for the provider profile identifier. |
 | `MINI_PROVIDER_JS` | `mini_provider_js`, `openai_compat_provider_js` | String | — | Path to a custom JavaScript provider adapter script. |
 | `MINI_USE_COMPLETION_TOKENS` | `openai_compat_use_completion_tokens` | Boolean | `0` | Set `1` to send `max_completion_tokens` instead of `max_tokens` in request payloads. |
@@ -164,12 +164,14 @@ Every key in `config.json` maps 1:1 to an environment variable. The **JSON Key**
 | `MINI_TOOL_BLOCKLIST` | `tool_blocklist` | String | — | Comma-separated list of blocked tool names. |
 | `MINI_DEFERRED_TOOLS` | `deferred_tool_loading` | Boolean | `1` | Set `0` to disable deferred tool loading via the `tool_search` meta-tool. |
 | `MINI_BUDGET_MAX_TOKENS` | `budget_max_tokens` | Integer | `10000000` | Cumulative token budget cap for an entire task. |
+| `MINI_MAX_ACTS_PER_TURN` | `max_acts_per_turn` | Integer | `100` | Maximum number of acts allowed in a single turn. |
 
 ### 2.3. Reasoning & Thinking Controls
 
 | Variable | JSON Key | Type | Default | Description |
 |---|---|---|---|---|
-| `MINI_REASONING_EFFORT` | `reasoning_effort` | String | `null` | Reasoning effort for supported models: `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`, or `"none"`. |
+| `MINI_REASONING_EFFORT` | `reasoning_effort` | String | `null` | Initial/default reasoning effort for supported models: `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`, or `"none"`. |
+| `MINI_REASONING_MAX_EFFORT` | — | String | `null` | Hard upper ceiling on dynamically modulated reasoning effort (`"none"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`). |
 | `MINI_REASONING_EFFORT_DISABLED` | `reasoning_effort_disabled` | Boolean | `0` | Set `1` to strip reasoning effort parameters from all API requests. |
 | `MINI_REASONING_MAX_TOKENS` | `reasoning_max_tokens` | Integer | `null` | Explicit token budget ceiling for reasoning/thinking blocks. |
 | `MINI_DYNAMIC_THINKING` | `dynamic_thinking_enabled` | Boolean | `1` | Enables adaptive thinking governor, adjusting reasoning effort per turn based on complexity. |
@@ -189,9 +191,19 @@ Every key in `config.json` maps 1:1 to an environment variable. The **JSON Key**
 | `MINI_CTX_SAFETY_MARGIN` | `ctx_safety_margin` | Float | `0.15` | Safety margin deducted from total context capacity. |
 | `MINI_MEMACT_TOP_K` | `memact_top_k` | Integer | `8` | Maximum relevant memory records injected into the context prompt. |
 | `MINI_MEMACT_MEMORY_BUDGET` | `memact_memory_budget` | Integer | `2000` | Maximum token allotment reserved for the retrieved memory block. |
-| `MINI_MEMACT_EXTRACT` | `memact_extract` | Enum | `async` | Long-term memory extraction mode: `async` (background task), `sync`, or `off`. |
+| `MINI_MEMACT_EXTRACT` | `memact_extract` | Enum | `async` | Long-term memory extraction mode: `async` (background task), `sync`, or `off`. Automatically skipped in single-shot mode (`-e`/`--single`) unless `--memact-extract` is passed (`--no-memact-extract` disables extraction in all modes). |
 | `MINI_MEMACT_EXPANSION` | `memact_expansion` | Boolean | `1` | Set `0` to disable dual-path BM25 query expansion during memory retrieval. |
 | `MINI_MEMORY_DIR` | `memory_dir` | Path | `~/.mini/memory` | Custom directory for persisting project memory and knowledge stores. |
+| `MINI_CLEARING_ENABLED` | `clearing_enabled` | Boolean | `1` | Enable automatic old tool-result clearing as context usage rises. |
+| `MINI_CLEARING_TRIGGER_TOKENS` | `clearing_trigger_tokens` | Integer | `0` | Explicit token count threshold to trigger clearing (`0` uses `MINI_CLEARING_THRESHOLD_RATIO`). |
+| `MINI_CLEARING_THRESHOLD_RATIO` | — | Float | `0.55` | Fraction of `clearing_effective_window` triggering clearing when trigger tokens is `0`. |
+| `MINI_CLEARING_EFFECTIVE_WINDOW` | — | Integer | `0` | Effective window override for clearing (`0` uses resolved `context_window`). |
+| `MINI_CLEARING_KEEP_TOOL_USES` | `clearing_keep_tool_uses` | Integer | `3` | Number of most recent tool uses whose outputs are preserved untouched. |
+| `MINI_CLEARING_CLEAR_AT_LEAST` | `clearing_clear_at_least` | Integer | `5000` | Minimum tokens reclaimed before clearing runs. |
+| `MINI_CLEARING_EXCLUDE_TOOLS` | `clearing_exclude_tools` | String | `memory_write,plan_update,compact` | Comma-separated tool names whose results are never cleared. |
+| `MINI_MICRO_COMPACT_ENABLED` | `micro_compact_enabled` | Boolean | `1` | Compact oversized individual tool outputs after aging across turns. |
+| `MINI_MICRO_COMPACT_TOOL_RESULT_THRESHOLD` | `micro_compact_tool_result_threshold` | Integer | `8000` | Byte threshold above which aged tool results are micro-compacted. |
+| `MINI_MICRO_COMPACT_MIN_AGE_TURNS` | `micro_compact_min_age_turns` | Integer | `3` | Minimum turn age before micro-compaction applies to a tool result. |
 
 ### 2.5. Procedural Graph (PGraph)
 
@@ -209,8 +221,8 @@ Every key in `config.json` maps 1:1 to an environment variable. The **JSON Key**
 |---|---|---|---|---|
 | `MINI_LOOP_CONSECUTIVE_CAP` | `action_loop_consecutive_cap` | Integer | `3` | Maximum consecutive identical tool calls before circuit breaker trips. |
 | `MINI_LOOP_WINDOW_CAP` | `action_loop_window_cap` | Integer | `4` | Maximum identical tool calls within a sliding window before tripping. |
-| `MINI_LOOP_READONLY_WARN` | `action_loop_readonly_warn_cap` | Integer | `5` | Consecutive read-only exploratory actions before warning advisory is logged. |
-| `MINI_LOOP_READONLY_TRIP` | `action_loop_readonly_trip_cap` | Integer | `10` | Consecutive read-only actions before tripping the circuit breaker. |
+| `MINI_LOOP_READONLY_WARN` | `action_loop_readonly_warn_cap` | Integer | `5` | Consecutive exploratory/read-only actions (including read-only `bash` commands) before a warning advisory is logged. |
+| `MINI_LOOP_READONLY_TRIP` | `action_loop_readonly_trip_cap` | Integer | `10` | Consecutive exploratory/read-only actions (including read-only `bash` commands such as `cd ... && cat/sed/grep/git diff`) before tripping the `readonly_budget` breaker. |
 | `MINI_LOOP_MACRO_CYCLE_CAP` | `action_loop_macro_cycle_cap` | Integer | `2` | Repetition threshold for alternating macro-tool cycles. |
 | `MINI_LOOP_ORBIT_CAP` | `action_loop_orbit_cap` | Integer | `2` | Repetition threshold for orbiting (A→B→A→B) tool sequences. |
 | `MINI_ACTION_LOOP_DISPLAY` | `action_loop_display` | Boolean | `1` | Set `0` to suppress action loop warnings from terminal output. |
@@ -243,22 +255,15 @@ Every key in `config.json` maps 1:1 to an environment variable. The **JSON Key**
 | `MINI_WATCHDOG_RECAP_INTERVAL` | `watchdog_recap_interval` | Integer | `10` | Number of acts between watchdog recap summaries. |
 | `MINI_WATCHDOG_INTERVAL_MS` | `watchdog_interval_ms` | Integer | `200` | Watchdog poll interval in milliseconds. |
 
-### 2.9. Media & Vision Generation
+### 2.9. Vision Input (Image Attachments)
+
+> Note: Built-in image/video generation settings (`MINI_IMAGE_GEN_*`, `MINI_VIDEO_GEN_*`, `MINI_MEDIA_OUTPUT_DIR`) were removed; extensible media generation is delegated to external MCP servers (`~/.mini/mcp.json`).
 
 | Variable | JSON Key | Type | Default | Description |
 |---|---|---|---|---|
-| `MINI_IMAGE_INPUT_ENABLED` | `image_input_enabled` | Boolean | `1` | Enables ingestion of `@image:<path>` markers in user prompts. |
-| `MINI_IMAGE_INPUT_MAX_PER_TURN` | `image_input_max_per_turn` | Integer | `5` | Maximum image attachments parsed in a single turn. |
+| `MINI_IMAGE_INPUT_ENABLED` | `image_input_enabled` | Boolean | `1` | Enables `@image:<path>` prompt parsing and the `image_attach` / `mini.media("attach", path)` vision loop-back tool. |
+| `MINI_IMAGE_INPUT_MAX_PER_TURN` | `image_input_max_per_turn` | Integer | `5` | Maximum image attachments parsed/attached in a single turn. |
 | `MINI_IMAGE_INPUT_MAX_BYTES` | `image_input_max_bytes` | Integer | `10485760` | Maximum file size for input images (default: 10 MB). |
-| `MINI_IMAGE_GEN_ENABLED` | `image_gen_enabled` | Boolean | `0` | Set `1` to enable the `generate_image` tool. |
-| `MINI_IMAGE_GEN_PROVIDER` | `image_gen_provider` | String | `openai` | Provider used for image generation (`agnes` is auto-selected for agnes backends). |
-| `MINI_IMAGE_GEN_MODEL` | `image_gen_model` | String | `gpt-image-1` | Model ID for image generation (e.g. `dall-e-3`). |
-| `MINI_IMAGE_GEN_SIZE` | `image_gen_size` | String | `1024x1024` | Target resolution for generated images. |
-| `MINI_VIDEO_GEN_ENABLED` | `video_gen_enabled` | Boolean | `0` | Set `1` to enable the `generate_video` tool. |
-| `MINI_VIDEO_GEN_PROVIDER` | `video_gen_provider` | String | `openai` | Provider used for video generation. |
-| `MINI_VIDEO_GEN_MODEL` | `video_gen_model` | String | `sora-2` | Model ID for video generation. |
-| `MINI_MEDIA_OUTPUT_DIR` | `media_output_dir` | Path | `<workspace>/media` | Directory where generated images and videos are written. |
-| `MINI_VIDEO_POLL_TIMEOUT_SECS` | `video_poll_timeout_secs` | Integer | `300` | Maximum time to poll an asynchronous video generation job. |
 
 ### 2.10. Observability & Lifecycle Hooks
 

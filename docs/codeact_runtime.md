@@ -124,7 +124,7 @@ Searches file contents using regular expressions or literal strings.
 #### `mini.sh(command, opts?)`
 Executes a shell command synchronously and returns the output.
 - **Arguments**:
-  - `command` (`string`): Shell command to execute (via `/bin/sh -c`).
+  - `command` (`string`): Shell command to execute (prefers `/bin/bash -c`, falling back to `/usr/bin/bash`, then `/bin/sh`).
   - `opts` (`object`, optional): `{ timeout_ms?: number, cwd?: string }`.
 - **Returns**: `string` — Combined `stdout` and `stderr` output.
 - **Security**: Commands matching dangerous patterns (e.g., `rm -rf /`, `> /dev/sd*`) are blocked by the safety filter.
@@ -220,6 +220,19 @@ Persists a deliverable (such as an implementation plan, architectural diagram, o
   - `metadata` (`object`, optional): Key-value metadata annotations.
 - **Returns**: `string` — Absolute file path where the artifact is saved. Triggers the `artifact_saved` lifecycle hook for external live-preview consumers.
 
+#### `mini.media(kind, path)`
+Attaches a local image file to the active turn for multimodal vision loop-back (`kind` must be `"attach"`; extensible image/video generation is provided via MCP tools).
+- **Arguments**:
+  - `kind` (`string`): Must be `"attach"`.
+  - `path` (`string`): Path to a local PNG/JPEG/WEBP/GIF file.
+- **Returns**: `object` — `{ ok: boolean, path: string, media_type: string, bytes: number, message?: string }`.
+
+#### `mini.sessions()` / `mini.sessionDetail(pid)` / `mini.sessionKill(pid, signal?)`
+Inspects active or recent session journals and manages child/peer session processes:
+- `mini.sessions()`: Lists tracked sessions from `~/.mini/sessions/`.
+- `mini.sessionDetail(pid)`: Returns parsed journal details for a process ID.
+- `mini.sessionKill(pid, signal?)`: Sends a signal (`15` `SIGTERM` by default, or `9` `SIGKILL`) to a tracked PID.
+
 ---
 
 ### 3.6. Cognitive Control & Environment Properties
@@ -242,6 +255,10 @@ Reads an environment variable from the active process environment.
 #### `mini.sessionId`
 - **Type**: `string`.
 - **Description**: The active session identifier.
+
+#### `mini.home`
+- **Type**: `string`.
+- **Description**: Resolved `MINI_HOME` root directory (default: `~/.mini`).
 
 ---
 

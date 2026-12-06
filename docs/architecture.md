@@ -6,6 +6,7 @@
 
 The system is implemented entirely in **Zig 0.16.0** using the standard library and:
 - **QuickJS** (statically linked): ES2023+ JavaScript engine for CodeAct execution.
+- **SQLite** (statically linked `libsqlite3`): Structured session telemetry and metrics aggregation (`~/.mini/metrics.db`).
 - **Pure Zig HTTP/TLS** (`std.http.Client` & `src/lib/http_request.zig`): High-performance, streaming HTTP/1.1 and TLS transport built into the Zig standard library with zero external networking dependencies (no `libcurl`).
 
 All runtime functionality—including the REPL line editor with bracketed paste, event-sourced memory, DAG-based plan orchestration, durable task checkpoints, and an Agent Client Protocol (ACP) server—compiles into a single self-contained binary with zero external runtime dependencies.
@@ -13,13 +14,13 @@ All runtime functionality—including the REPL line editor with bracketed paste,
 ```
 src/
 ├── main.zig              # Composition root: CLI parsing, DI wiring, execution dispatcher
-├── core/                 # Agent loop, config, history, journaling, CAS, tasks, planning
+├── core/                 # Agent loop, config, history, metrics, journaling, CAS, tasks, planning
 ├── runtime/              # QuickJS engine, JS bindings (mini.*), background process manager
-├── tools/                # Native tool implementations (bash, file, grep, http, subagents)
+├── tools/                # Native tool implementations (bash, file, grep, http, image_attach, subagents)
 ├── tooling/              # Tool registry, multi-tier policy guards, MCP client
 ├── ui/                   # Terminal line editor (UTF-8), REPL, streaming chat renderer
-├── backends/             # AI providers: OpenAI-compat, Claude, Ollama, provider profiles
-├── lib/                  # Graph engine (CSR/CSC), HTTP client, image/media processing
+├── backends/             # Adaptive client, wire protocols, provider profiles, JS shims
+├── lib/                  # Graph engine (CSR/CSC), HTTP client, image input processing
 └── acp/                  # Agent Client Protocol server (JSON-RPC 2.0 stdio)
 ```
 
@@ -58,9 +59,9 @@ The following diagram illustrates the end-to-end data flow and component relatio
                                  ▼               │
     ┌───────────────────────────────────┐        │
     │        Backend Adapter Layer      │        │
-    │ (OpenAI-compat, Claude, Ollama)   │        │
+    │ (`src/backends/adaptive.zig`)     │        │
     │  - Dual-Protocol Auto-Negotiation │        │
-    │  - Streaming SSE / Chunk Parser   │        │
+    │  - Chat / Responses / Messages    │        │
     └─────────────────┬─────────────────┘        │
                       │ 2. SSE Tokens / JS Block │
                       ▼                          │
@@ -83,6 +84,7 @@ The following diagram illustrates the end-to-end data flow and component relatio
     │ Persistence, Telemetry & Storage Engine                │
     │  - MemAct Memory Store (~/.mini/memory/memory.jsonl)   │
     │  - Procedural Graph (~/.mini/memory/pgraph.jsonl)      │
+    │  - SQLite Metrics Store (~/.mini/metrics.db)           │
     │  - Durable Task Store (~/.mini/tasks/)                 │
     │  - CAS File Snapshots (~/.mini/cas/)                   │
     │  - Write-Ahead Journal (~/.mini/sessions/journal_*.log)│
@@ -93,16 +95,16 @@ The following diagram illustrates the end-to-end data flow and component relatio
 
 ## 3. Core Subsystems
 
-### 3.1. Agent Loop & State Machine (`src/core/agent.zig`)
+### 3.1. Agent Loop & State Machine (`src/core/agent/`)
 
-The agent loop orchestrates multi-turn reasoning and acting cycles until a completion condition is reached:
+The agent loop (`loop.zig`, `turn.zig`, `step.zig`, `execution.zig`, `loop_monitor.zig`) orchestrates multi-turn reasoning and acting cycles until a completion condition is reached:
 
-1. **Context Preparation**: Assembles the conversation history, injects workspace context (`AGENTS.md`, detected project markers), retrieves relevant long-term memories via MemAct, and generates tool definitions matching active policy rules.
-2. **Streaming Execution**: Dispatches context to the active backend over an SSE HTTP connection. The streaming tokens pass through `StreamEventParser` in `src/ui/chat_stream.zig`, segregating reasoning/thinking blocks from code/text.
+1. **Context Preparation**: Assembles conversation history, injects workspace context (`AGENTS.md`, detected project markers), retrieves relevant long-term memories via MemAct, and generates tool definitions matching active policy rules and explicit `SessionMode` (`repl`, `single_shot`, `acp`, `subagent`).
+2. **Streaming Execution**: Dispatches context to the active backend over an SSE HTTP connection while reporting stream deltas to `ActCoordinator.recordStreamProgress`. Tokens pass through `StreamEventParser` in `src/ui/chat_stream.zig`, segregating reasoning/thinking blocks from code/text, and responses are checked by `src/core/protocol/decision.zig` (including a guard rejecting leaked DSML/special-token fragments as malformed responses).
 3. **Execution Routing**:
-   - If the model emits standard text with an `end_turn` signal, the turn finalizes and control returns to the user.
-   - If the model emits a ```js code block (CodeAct mode) or JSON `tool_use`, the payload is routed to the runtime layer.
-4. **Observation Feedback**: The stdout/stderr, return values, or tool errors are formatted into a `tool_result` message and appended to `History`.
+   - If the model emits standard text with an `end_turn` signal (passing validation), the turn finalizes and control returns to the user.
+   - If the model emits a ```js code block (CodeAct mode) or JSON `tool_use`, the payload is routed to the runtime layer, while `loop_monitor.zig` tracks exploratory/read-only calls (including read-only `bash` commands) for circuit breaking.
+4. **Observation & Recovery Feedback**: Tool stdout/stderr, return values, and business errors (`is_error`) are recorded as `tool_result` messages; watchdog/recovery observations are appended as user-role `<system-event>` messages to avoid assistant-prefix continuation bugs.
 5. **Reactive Context Compaction**: If an API call fails with HTTP 400 (Context Length Exceeded), the compaction engine automatically triggers, creating an extractive summary of turns at index 1 while preserving the root user prompt at index 0, and re-dispatches the request.
 
 ### 3.2. CodeAct JavaScript Engine (`src/runtime/`)
@@ -115,8 +117,8 @@ The CodeAct runtime executes model-generated JavaScript in a controlled environm
   - File operations (`mini.read`, `mini.write`, `mini.patch`, `mini.exists`, `mini.stat`)
   - Command execution (`mini.sh`, `mini.shStream`, `mini.shBackground`)
   - Process lifecycle (`mini.jobStatus`, `mini.jobLogs`, `mini.jobKill`)
-  - Network requests (`mini.http`)
-  - Skill and knowledge loading (`mini.skill`, `mini.artifact`)
+  - Network & session telemetry (`mini.http`, `mini.sessions`, `mini.sessionDetail`, `mini.sessionKill`)
+  - Skill, knowledge & vision attachment (`mini.skill`, `mini.artifact`, `mini.media("attach", path)`)
   - Dynamic thinking regulation (`mini.setThinking`)
 - **Safety Interceptor**: Automatically converts legacy pseudo-XML tags (such as `<file_read>` or `<bash>`) into syntactically valid JavaScript before evaluation.
 
@@ -130,15 +132,15 @@ All tool executions—whether initiated via CodeAct `mini.*` calls or direct JSO
 
 ### 3.4. Provider Abstraction & Dual-Protocol Negotiation (`src/backends/`)
 
-`mini-agent` normalizes provider discrepancies across AI providers:
+`mini-agent` normalizes wire differences across AI providers through a unified adaptive backend stack:
 
-- **OpenAI-Compatible (`backends/openai.zig`)**:
-  - **Dual-Protocol Auto-Negotiation**: Automatically arbitrates between the traditional Chat Completions API (`/v1/chat/completions`) and the newer Responses API (`/v1/responses`).
-  - **Session Protocol Cache**: Remembers negotiated endpoint protocols to eliminate probing overhead on subsequent turns.
-  - **Chinese Thinking Tag Filter**: Cleanses raw stream outputs of reasoning tokens like `<思考>` or `<推理>`.
-  - **Provider Profiles (`backends/providers/`)**: Dedicated profiles configure provider-specific parameters for DeepSeek, Kimi, MiniMax, Qwen, GLM, vLLM, and xAI.
-- **Anthropic Claude (`backends/claude.zig`)**: Native Messages API streaming, thinking token budgets, and input cache control.
-- **Ollama (`backends/ollama.zig`)**: Local LLM execution over HTTP streaming.
+- **Unified Adaptive Client (`backends/adaptive.zig`)**: Routes requests for OpenAI-compatible gateways, Anthropic Claude, and Ollama through modular wire protocol serializers under `src/backends/protocols/`:
+  - `chat_completions.zig` (`POST /chat/completions`) — supports `image_url` base64 image inputs.
+  - `responses.zig` (`POST /responses`) — supports `input_image` parts inside `message` items and reasoning effort normalization via `backends/capabilities.zig`.
+  - `messages.zig` (`POST /messages`) — Anthropic Messages API streaming, extended thinking budgets, prompt caching, and base64 `image` blocks.
+  - `decisions.zig` (`POST /api/alpha/decisions`) — OpenRouter Decision Models text-only protocol.
+- **Dual-Protocol Auto-Negotiation & Cache**: Automatically arbitrates between Chat Completions and Responses APIs and caches the working protocol per session.
+- **Provider Profiles (`backends/providers/mod.zig`)**: Dedicated profiles for `deepseek`, `qwen`, `minimax`, `glm`, `kimi`, `xai`, `openai`, `vllm`, `agnes`, and `generic`, plus custom ES5 JS adapters (`backends/js_provider.zig`) and `<思考>`/`<推理>` thinking tag filtering (`backends/thinking_filter.zig`).
 
 ### 3.5. Memory & Procedural Graph Engine (`src/core/memact/`, `src/lib/graph/`)
 
@@ -165,9 +167,9 @@ For complex engineering tasks, `mini-agent` uses a Directed Acyclic Graph (DAG) 
 
 Following RFC-030, tasks survive crashes, interruptions, and power loss:
 
-- **Checkpoint Persistence**: Conversation history and task metadata are durably appended to disk at act boundaries (`~/.mini/tasks/<task_id>/`).
+- **Checkpoint Persistence**: Durable task checkpoints (`~/.mini/tasks/<task_id>/`) and atomic per-act session JSON checkpoints (`src/core/history/backup.zig`) preserve completed acts across crashes or `SIGTERM`/`SIGINT` termination.
 - **Resumption**: Running `mini --resume <task_id>` or `mini --continue` loads the full conversation history up to the last successful act and continues without redundant re-planning.
-- **Atomic Journaling (WAL)**: `journal_<pid>.jsonl` records structured act events, token consumption metrics, and execution latencies.
+- **Atomic Journaling & SQLite Metrics**: `journal_<pid>.jsonl` records structured act events while `~/.mini/metrics.db` (`src/core/metrics/`) aggregates sessions, acts, token usage, tool error telemetry, and latencies.
 
 ### 3.8. Two-Tier Configuration & Context Discovery (`src/core/config/`)
 
@@ -190,17 +192,16 @@ The configuration subsystem enforces a clean two-tier separation between user-wi
 
 ## 4. Concurrency & Process Model
 
-`mini-agent` maintains a deterministic single-process core with controlled external concurrency:
+`mini-agent` separates interactive UI, supervision, and execution across a 3-thread coordinator (`src/core/act_queue.zig`) plus managed background jobs:
 
-1. **Main Agent Thread**: Executes the REPL, reads CLI input, drives the state machine, and evaluates QuickJS scripts.
-2. **Watchdog & Telemetry Coordinator (`src/core/watchdog.zig`)**:
-   - Periodically monitors long-running generation turns.
-   - Alerts the user if generation exceeds `slow_turn_threshold_secs`.
-   - Triggers the QuickJS interrupt handler if execution hangs.
-3. **Background Process Manager (`src/runtime/process_manager.zig`)**:
-   - Spawns asynchronous child processes via `mini.shBackground`.
-   - Redirects stdout and stderr to isolated log files in `~/.mini/jobs/`.
-   - Provides non-blocking polling (`mini.jobStatus`), log slicing (`mini.jobLogs`), and process group termination (`mini.jobKill`).
+1. **Thread 1 — Main REPL / CLI Thread**: Handles user input, rendering (`TurnRenderer`), and turn dispatch.
+2. **Thread 2 — Watchdog Supervisor (`src/core/watchdog.zig`)**:
+   - Polls `ActCoordinator` state and `recordStreamProgress` telemetry (`think`/`text`/`tool` delta bytes and timestamps).
+   - Auto-extends active `.calling_llm` streams (up to the grace cap) so long thinking/tool streams are not falsely killed as hung.
+   - Consults the 1-call LLM supervisor (passing live stream status) on stalled acts and triggers interrupts cleanly.
+3. **Thread 3 — Act Executor**: Runs LLM streaming requests, evaluates QuickJS scripts (with per-act CPU burst watchdog), and executes tools.
+4. **Background Process Manager (`src/runtime/process_manager.zig`)**:
+   - Spawns detached child processes via `mini.shBackground`, logging stdout/stderr to `~/.mini/jobs/` with polling (`mini.jobStatus`), log slicing (`mini.jobLogs`), and termination (`mini.jobKill`).
 
 ---
 

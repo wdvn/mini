@@ -89,17 +89,18 @@ mini-agent --session refactor-ui -e "Continue with step 2"
 mini-agent --session-file ./history.json
 ```
 
-- When `--session` is provided, the agent loads previous messages upon startup and automatically persists the updated history upon exit.
+- When `--session` or `--session-file` is provided, the agent loads previous messages on startup, persists an **atomic per-act checkpoint** (`<path>.tmp.<pid>` renamed over `<path>` via `src/core/history/backup.zig`) after each completed act, and writes on clean turn exit (`main.zig` unwinds all `defer` blocks even on non-zero single-shot exits).
 - History saving can be globally suppressed using `MINI_NO_HISTORY=1`.
 
 ---
 
-## 3. Write-Ahead Journaling (WAL) & Observability
+## 3. Write-Ahead Journaling (WAL) & SQLite Telemetry (`metrics.db`)
 
-`mini-agent` writes an event-sourced audit log for every session to enable post-mortem analysis and telemetry inspection:
-```
-~/.mini/sessions/journal_<pid>.jsonl
-```
+`mini-agent` records both per-process JSONL event journals (`~/.mini/sessions/journal_<pid>.jsonl`) and a unified SQLite telemetry store (`~/.mini/metrics.db` via `src/core/metrics/`):
+
+- **Explicit `SessionMode`**: Each session's `mode` (`repl`, `single_shot`, `acp`, or `subagent`) is passed explicitly from `src/main.zig` into `AgentLoop`, so `--single <file>` runs launched on a PTY are accurately recorded as `single_shot` rather than `repl`.
+- **Tool Outcome Propagation**: Business-level failures (non-zero `bash` exit codes, missing `file_edit` matches, `file_write` permission errors) set `tool.ok = 0` in `metrics.db`.
+- **Interrupt vs. Termination Clarity**: Interactive interrupts print `[Stopped by user (Ctrl+C)]` (`Act cancelled (interrupted by user SIGINT)`), while `SIGTERM`/`SIGHUP` termination prints `[Stopped by SIGTERM]` (`Act cancelled (terminated by SIGTERM)`).
 
 ### 3.1. Journal Event Taxonomy
 
@@ -115,7 +116,8 @@ Each line is a self-contained JSON object recording a lifecycle event:
 | `llm_provider_error` | Upstream outage (HTTP 500, 502, 503, Cloudflare 520, 522). |
 | `memact_compacted` | Reactive compaction event showing pre- and post-compaction token counts. |
 | `task_completed` | Orderly task finalization. |
-| `task_interrupted` | User abort via SIGINT (Ctrl+C). |
+| `task_interrupted` | Process interruption or termination (`SIGINT` vs `SIGTERM`). |
+| `act_cancelled` | Dangling act closed on interrupt (`Act cancelled (terminated by SIGTERM)` vs `Act cancelled (interrupted by user SIGINT)`). |
 
 ### 3.2. Telemetry & Token Usage Tracking
 

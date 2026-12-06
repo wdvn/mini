@@ -13,10 +13,10 @@ src/
   main.zig            — entry point, REPL wiring
   core/               — agent loop, config, history, hooks, protocol, JSON utils
   runtime/            — CodeAct engine, JS bindings (mini.*), process manager (background jobs)
-  tools/              — tool implementations (bash, file, glob, grep, http, search, subagent, ...)
+  tools/              — tool implementations (bash, file, glob, grep, http, artifact, compress, image_attach, memory, session_diagnostics, subagent, ...)
   tooling/            — MCP client, tool registry
   ui/                 — terminal UI: editor.zig (line editor), repl.zig
-  backends/           — AI providers: openai.zig, claude.zig, ollama.zig, sse.zig
+  backends/           — adaptive.zig, protocols/ (chat_completions, responses, messages, decisions), providers/mod.zig, capabilities.zig, js_provider.zig
   acp/                — ACP server
 docs/                 — proposals, technical documentation (English)
 scripts/build_release.sh
@@ -77,21 +77,21 @@ When writing or modifying code, follow this 3-step workflow:
 - **Per-Act VM Isolation**: Each Act initializes an independent `JSContext` to eliminate global variable scope pollution (`const`/`let`) across turns.
 - **MemAct Reactive Compaction**: Reactive-only context compression (triggers only when backend returns context limit error, drops-all and inserts summary at index 1, preserving original prompt at index 0).
 - **Procedural Graph**: Procedural knowledge stored as event-sourced directed graph in `~/.mini/memory/<project_hash>/pgraph.jsonl`. Dynamically localizes active tool nodes, extracts 2-hop neighborhood, injects ephemeral guidance blocks, and automatically learns frequent tool transitions (N >= 3).
-- **Structured Planning System**: LLM-driven planning with DAG dependency resolution (`core/plan.zig`), dual-format JSON/Markdown extraction (`core/plan_parser.zig`), execution lifecycle (`core/plan_executor.zig`), drift detection with soft-enforcement (`core/plan_monitor.zig`), CAS cross-turn plan persistence (`core/plan_store.zig`), and plan-aware tool registry filtering (`tooling/registry.zig`). Configured via `enable_structured_planning`.
+- **Structured Planning System**: LLM-driven planning with DAG dependency resolution (`core/plan.zig`), dual-format JSON/Markdown extraction (`core/plan/parser.zig`), execution lifecycle (`core/plan/executor.zig`), drift detection with soft-enforcement (`core/plan/monitor.zig`), CAS cross-turn plan persistence (`core/plan/store.zig`), and plan-aware tool registry filtering (`tooling/registry.zig`). Configured via `enable_structured_planning`.
 - **Dual-Protocol Auto-Negotiation**: Automatically switch and remember protocol between Chat Completions API and Responses API for OpenAI-compatible endpoints.
 - **Provider Abstraction Layer**: Normalizes wire protocol differences across OpenAI-compatible endpoints (`OPENAI_COMPAT_PROVIDER` or auto-detect from URL). Manages protocol selection (Chat Completions vs Responses API), reasoning parameter format, reasoning echo policy (DeepSeek assistant history), and Chinese thinking tag filtering (`<思考>`, `<推理>`, etc.).
 - **Execution Rules**: The agent strictly follows core execution rules (Stop on Completion, Confirm Before Mutation, Avoid Action Loops & Plan Ahead, Cognitive Efficiency).
 - Backends conform to `core/protocol.zig`; do not make direct HTTP calls in the agent loop.
 - Editor (`ui/editor.zig`) supports incremental bracketed paste parser (`ui/paste.zig`), UTF-8 width, single-line byte-based editing (multiline composer FSM on the roadmap).
-- History persistence is planned using SQLite (libsqlite3 reserved in `build.zig`).
+- Telemetry and session metrics are persisted in SQLite (`~/.mini/metrics.db` via `src/core/metrics/`, statically linked `libsqlite3`).
 
 ## Testing
 
-- **Standard pre-commit command**: Run `zig build test` (or `zig build test --summary all`), all 13/13 steps must pass.
+- **Standard pre-commit command**: Run `zig build test` (or `zig build test --summary all`); all unit, testcase, and E2E steps must pass.
 - **All-In-One Architecture**:
   1. *Tier 1 (Unit tests)*: Test all modules in `src/main.zig`.
-  2. *Tier 2 (Integration testcases)*: Test CodeAct VM isolation, security blocklist/allowlist, hooks, CAS file snapshots (`testcases/test_codeact_security.zig`).
-  3. *Tier 3 (E2E Mock LLM)*: Builds `mini` binary, spawns `node scripts/mock_llm_server.js` independently on port 8399 and tests 3 complete flows (`simple text`, `long text streaming`, `tool call bash multi-turn`).
+  2. *Tier 2 (Integration testcases)*: Standalone `testcases/test_*.zig` suites (CodeAct VM isolation, security blocklist/allowlist, hooks, CAS file snapshots, SQLite metrics, protocol serializers, planning).
+  3. *Tier 3 (E2E Mock LLM)*: Builds `mini` binary, spawns `node scripts/mock_llm_server.js` independently on port 8399 and runs 13 E2E flows (streaming, bash tools, structured planning, recovery, capability clipping, vision ingestion).
 - **Flexible Options**:
   - When Node.js is unavailable or for faster iterations: `zig build test-unit` or `zig build test -Dskip-e2e=true`.
   - When running E2E tests only: `zig build test-e2e`.

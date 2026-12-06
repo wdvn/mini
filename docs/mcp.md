@@ -7,7 +7,7 @@
 - **stdio** — spawns the server as a child process and exchanges newline-delimited JSON-RPC over its stdin/stdout.
 - **Streamable HTTP** — POSTs JSON-RPC to a remote endpoint, handling `text/event-stream` (SSE) responses and `Mcp-Session-Id` session tracking. No ambient bridge process is involved: the wire logic lives in `src/tooling/mcp_http.js`, compiled to QuickJS bytecode by `qjsc` at build time, and performs HTTP through the TLS-capable client in `src/lib/http_request.zig`.
 
-This integration allows the agent to consume rich ecosystems of specialized external servers (such as database query engines, browser automation, cloud APIs, and filesystem servers) without modifying `mini-agent` source code.
+This integration allows the agent to consume rich ecosystems of specialized external servers (such as database query engines, browser automation, image/video generation, cloud APIs, and filesystem servers) without coupling them into `mini-agent`'s core protocol or binary.
 
 ```
 ┌────────────────────────────────────────────────────────┐

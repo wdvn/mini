@@ -96,6 +96,38 @@ pub fn appendExecutionOutput(chunk: []const u8) void {
     }
 }
 
+/// Kind of LLM stream delta (ISSUE-04). Mirrors `act_queue.StreamKind`
+/// without importing core/act_queue.zig from the backend layer.
+pub const StreamProgressKind = enum { think, text, tool };
+
+/// Callback for LLM stream deltas (backend decode -> ActCoordinator).
+pub const StreamListener = *const fn (kind: StreamProgressKind, bytes: usize, snippet: []const u8) void;
+var g_stream_listener: ?StreamListener = null;
+
+/// Set in-memory LLM stream progress listener.
+pub fn setStreamListener(listener: ?StreamListener) void {
+    while (!g_hooks_mutex.tryLock()) {}
+    defer g_hooks_mutex.unlock();
+    g_stream_listener = listener;
+}
+
+/// Get current in-memory LLM stream progress listener.
+pub fn getStreamListener() ?StreamListener {
+    while (!g_hooks_mutex.tryLock()) {}
+    defer g_hooks_mutex.unlock();
+    return g_stream_listener;
+}
+
+/// Forward an LLM stream delta (think/text/tool_call bytes) to the listener.
+pub fn recordStreamProgress(kind: StreamProgressKind, bytes: usize, snippet: []const u8) void {
+    while (!g_hooks_mutex.tryLock()) {}
+    const listener = g_stream_listener;
+    g_hooks_mutex.unlock();
+    if (listener) |ln| {
+        ln(kind, bytes, snippet);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tool call ids
 //

@@ -235,12 +235,27 @@ fn agentOutputListener(chunk: []const u8) void {
     }
 }
 
+fn agentStreamListener(kind: hooks_mod.StreamProgressKind, bytes: usize, snippet: []const u8) void {
+    while (!g_agent_mutex.tryLock()) {}
+    const agent = g_active_agent;
+    g_agent_mutex.unlock();
+    if (agent) |a| {
+        const mapped: act_queue.StreamKind = switch (kind) {
+            .think => .think,
+            .text => .text,
+            .tool => .tool,
+        };
+        a.coordinator.recordStreamProgress(mapped, bytes, snippet);
+    }
+}
+
 pub fn activateTurnHooks(agent: *AgentLoop) void {
     while (!g_agent_mutex.tryLock()) {}
     g_active_agent = agent;
     g_agent_mutex.unlock();
     hooks_mod.setToolListener(&agentToolListener);
     hooks_mod.setOutputListener(&agentOutputListener);
+    hooks_mod.setStreamListener(&agentStreamListener);
 }
 
 pub fn deactivateTurnHooks() void {
@@ -249,6 +264,7 @@ pub fn deactivateTurnHooks() void {
     g_agent_mutex.unlock();
     hooks_mod.setToolListener(null);
     hooks_mod.setOutputListener(null);
+    hooks_mod.setStreamListener(null);
 }
 
 /// Returns the currently active AgentLoop (set during `activateTurnHooks`),
@@ -1949,8 +1965,11 @@ fn recordSkillLoaded(self: *AgentLoop, tool_name: []const u8, input_json: ?[]con
     fn buildTimeoutSupervisorPrompt(alloc: Allocator, ctx: watchdog_mod.DecisionContext) ![]const u8 {
         // PSEUDOCODE:
         // 1. Format action description, elapsed time, and output log tail
-        // 2. Return formatted prompt string
+        // 2. Append the LLM stream status line (ISSUE-04) so the supervisor can
+        //    tell an actively streaming LLM apart from a silent hang
+        // 3. Return formatted prompt string
         var prompt_buf = utils.BufWriter.init(alloc);
+        errdefer prompt_buf.deinit();
         try prompt_buf.print(prompts_mod.watchdog_supervisor_decision_prompt_fmt, .{
             ctx.act_id,
             ctx.action_desc,
@@ -1959,7 +1978,21 @@ fn recordSkillLoaded(self: *AgentLoop, tool_name: []const u8, input_json: ?[]con
             ctx.log_tail.len,
             ctx.log_tail,
         });
-        return prompt_buf.list.items;
+        const age_s: f64 = if (ctx.last_chunk_age_ms < 0)
+            0.0
+        else
+            @as(f64, @floatFromInt(@max(@as(i64, 0), ctx.last_chunk_age_ms))) / 1000.0;
+        try prompt_buf.print(
+            "LLM stream status: streaming_active={s}, last_chunk_age_s={d:.1}s, think_bytes={d}, text_bytes={d}, tool_bytes={d}\n",
+            .{
+                if (ctx.streaming_active) "true" else "false",
+                age_s,
+                ctx.stream_think_bytes,
+                ctx.stream_text_bytes,
+                ctx.stream_tool_bytes,
+            },
+        );
+        return prompt_buf.toOwnedSlice();
     }
 
     /// Evaluates whether the long-running action is making valid progress (WAIT) or stuck/hung (KILL).
@@ -3181,5 +3214,28 @@ test "memact - maybeExtractMemories is no-op when terminating or interrupted" {
 
     try loop.maybeExtractMemories();
     try std.testing.expect(loop.extraction_thread == null);
+}
+
+test "ISSUE-04: buildTimeoutSupervisorPrompt includes active stream status" {
+    const alloc = std.testing.allocator;
+    const prompt = try AgentLoop.buildTimeoutSupervisorPrompt(alloc, .{
+        .act_id = 3,
+        .elapsed_s = 120,
+        .timeout_s = 120,
+        .action_desc = "calling_llm",
+        .log_tail = "partial think",
+        .streaming_active = true,
+        .last_chunk_age_ms = 400,
+        .stream_think_bytes = 12400,
+        .stream_text_bytes = 32,
+        .stream_tool_bytes = 4200,
+    });
+    defer alloc.free(prompt);
+
+    try std.testing.expect(std.mem.indexOf(u8, prompt, "streaming_active=true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prompt, "last_chunk_age_s=0.4s") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prompt, "think_bytes=12400") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prompt, "text_bytes=32") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prompt, "tool_bytes=4200") != null);
 }
 

@@ -63,6 +63,17 @@ pub const ActMonitorState = struct {
     }
 };
 
+/// Kind of LLM stream delta observed (ISSUE-04).
+pub const StreamKind = enum { think, text, tool };
+
+/// Snapshot of LLM streaming progress for the current act (ISSUE-04).
+pub const StreamProgress = struct {
+    last_chunk_ms: i64 = 0,
+    think_bytes: u64 = 0,
+    text_bytes: u64 = 0,
+    tool_bytes: u64 = 0,
+};
+
 /// Record of a tool execution for trajectory recap analysis.
 pub const ToolRecord = struct {
     tool_name_buf: [48]u8 = [_]u8{0} ** 48,
@@ -121,6 +132,14 @@ pub const ActCoordinator = struct {
     /// Typed cause of the pending watchdog termination (#73).
     pending_timeout_cause: WatchdogKillCause = .hard_timeout,
 
+    // LLM streaming progress (ISSUE-04). Written lock-free by the streaming
+    // thread, read by Thread 2 (Watchdog) to distinguish "zero output" from
+    // "actively streaming".
+    last_stream_chunk_ms: std.atomic.Value(i64) = std.atomic.Value(i64).init(0),
+    stream_think_bytes: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    stream_text_bytes: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    stream_tool_bytes: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+
     // Turn completion tracking
     turn_active: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     turn_completed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -173,6 +192,12 @@ pub const ActCoordinator = struct {
         self.state.is_timed_out = false;
         self.state.act_log_total = 0;
 
+        // Reset LLM streaming progress for the new act (ISSUE-04).
+        self.last_stream_chunk_ms.store(0, .seq_cst);
+        self.stream_think_bytes.store(0, .seq_cst);
+        self.stream_text_bytes.store(0, .seq_cst);
+        self.stream_tool_bytes.store(0, .seq_cst);
+
         self.trajectory_len = 0;
         self.trajectory_head = 0;
         self.act_log_len = 0;
@@ -213,6 +238,11 @@ pub const ActCoordinator = struct {
             self.state.act_id = act_id;
             self.state.act_start_ms = now;
             self.state.last_reported_10s = 0;
+            // Stream progress belongs to the previous act — reset it (ISSUE-04).
+            self.last_stream_chunk_ms.store(0, .seq_cst);
+            self.stream_think_bytes.store(0, .seq_cst);
+            self.stream_text_bytes.store(0, .seq_cst);
+            self.stream_tool_bytes.store(0, .seq_cst);
         }
         self.state.status = status;
         self.state.last_heartbeat_ms = now;
@@ -258,6 +288,43 @@ pub const ActCoordinator = struct {
                 self.act_log_len += 1;
             }
         }
+    }
+
+    /// Record an LLM stream delta (think/text/tool_call) for the active act.
+    /// Called from the streaming decode path (Thread 3 / backend) so the
+    /// Watchdog can tell an actively streaming LLM apart from a silent hang.
+    pub fn recordStreamProgress(self: *ActCoordinator, kind: StreamKind, bytes: usize, snippet: []const u8) void {
+        // PSEUDOCODE (ISSUE-04):
+        // 1. Timestamp the chunk (release-store) so the Watchdog sees a fresh
+        //    last_chunk_ms as soon as the byte counter becomes visible.
+        // 2. Bump the matching per-kind byte counter (monotonic add).
+        // 3. Forward a bounded snippet to the act log tail (or renew the
+        //    heartbeat when there is no snippet to log).
+        self.last_stream_chunk_ms.store(utils.milliTimestamp(), .release);
+        const field = switch (kind) {
+            .think => &self.stream_think_bytes,
+            .text => &self.stream_text_bytes,
+            .tool => &self.stream_tool_bytes,
+        };
+        _ = field.fetchAdd(@intCast(bytes), .monotonic);
+        if (snippet.len > 0) {
+            self.appendActLog(snippet[0..@min(snippet.len, 256)]);
+        } else {
+            self.renewHeartbeat();
+        }
+    }
+
+    /// Snapshot of the current act's LLM streaming progress (Thread 2 reader).
+    pub fn getStreamProgress(self: *const ActCoordinator) StreamProgress {
+        // PSEUDOCODE (ISSUE-04):
+        // 1. Acquire-load each atomic counter independently.
+        // 2. Return as a plain struct so the Watchdog can reason without locks.
+        return .{
+            .last_chunk_ms = self.last_stream_chunk_ms.load(.acquire),
+            .think_bytes = self.stream_think_bytes.load(.monotonic),
+            .text_bytes = self.stream_text_bytes.load(.monotonic),
+            .tool_bytes = self.stream_tool_bytes.load(.monotonic),
+        };
     }
 
     /// Copy the per-act log tail into `out` (Thread 2 Watchdog reads on timeout).
@@ -525,4 +592,45 @@ test "issue30: resetTurn still resets the monitoring state it always did" {
     try std.testing.expectEqual(@as(usize, 0), state.act_id);
     try std.testing.expect(!state.is_timed_out);
     try std.testing.expect(coord.popPendingTimeoutContext() == null);
+}
+
+test "ActCoordinator: recordStreamProgress tracks think/text/tool bytes and resets per act" {
+    // ISSUE-04: LLM stream deltas must be observable so the Watchdog never
+    // kills an act that is actively streaming.
+    const alloc = std.testing.allocator;
+    var coord = ActCoordinator.init(alloc);
+    defer coord.deinit();
+
+    coord.resetTurn();
+
+    const before = coord.getStreamProgress();
+    try std.testing.expectEqual(@as(i64, 0), before.last_chunk_ms);
+    try std.testing.expectEqual(@as(u64, 0), before.think_bytes);
+
+    coord.recordStreamProgress(.think, 10, "thinking...");
+    coord.recordStreamProgress(.text, 20, "hello");
+    coord.recordStreamProgress(.tool, 30, "{\"cmd\":");
+
+    const sp = coord.getStreamProgress();
+    try std.testing.expect(sp.last_chunk_ms > 0);
+    try std.testing.expectEqual(@as(u64, 10), sp.think_bytes);
+    try std.testing.expectEqual(@as(u64, 20), sp.text_bytes);
+    try std.testing.expectEqual(@as(u64, 30), sp.tool_bytes);
+
+    // Snippet must land in the act log tail.
+    var log_buf: [256]u8 = undefined;
+    const tail = coord.getActLogTail(&log_buf);
+    try std.testing.expect(std.mem.indexOf(u8, tail.data, "hello") != null);
+
+    // Empty snippet renews the heartbeat instead of logging.
+    coord.recordStreamProgress(.text, 5, "");
+    try std.testing.expectEqual(@as(u64, 25), coord.getStreamProgress().text_bytes);
+
+    // A new act resets all stream counters.
+    coord.updateStatus(2, .calling_llm, "next act");
+    const reset = coord.getStreamProgress();
+    try std.testing.expectEqual(@as(i64, 0), reset.last_chunk_ms);
+    try std.testing.expectEqual(@as(u64, 0), reset.think_bytes);
+    try std.testing.expectEqual(@as(u64, 0), reset.text_bytes);
+    try std.testing.expectEqual(@as(u64, 0), reset.tool_bytes);
 }

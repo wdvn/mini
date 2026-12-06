@@ -10,6 +10,7 @@ const std = @import("std");
 const proto = @import("../../core/protocol.zig");
 const json = @import("../../core/json.zig");
 const ThinkingFilter = @import("../thinking_filter.zig").Filter;
+const hooks = @import("../../core/hooks.zig");
 const JsProviderAdapter = @import("../js_provider.zig").JsProviderAdapter;
 
 pub const chat_completions = @import("chat_completions.zig");
@@ -119,6 +120,7 @@ pub const StreamCtx = struct {
                 self.think_accum_init = true;
             }
             try self.think_accum.appendSlice(self.alloc, text);
+            hooks.recordStreamProgress(.think, text.len, text);
             if (self.think_cb) |cb| cb(text);
         } else {
             if (!self.text_accum_init) {
@@ -126,6 +128,7 @@ pub const StreamCtx = struct {
                 self.text_accum_init = true;
             }
             try self.text_accum.appendSlice(self.alloc, text);
+            hooks.recordStreamProgress(.text, text.len, text);
             if (self.text_cb) |cb| cb(text);
         }
     }
@@ -153,6 +156,11 @@ pub const StreamCtx = struct {
         name: ?[]const u8,
         args: ?[]const u8,
     ) !void {
+        // ISSUE-04: tool_call deltas also count as LLM stream progress.
+        const delta_bytes: usize = (if (name) |n| n.len else 0) + (if (args) |a| a.len else 0);
+        if (delta_bytes > 0) {
+            hooks.recordStreamProgress(.tool, delta_bytes, args orelse name orelse "");
+        }
         var slot: ?usize = null;
         if (id) |tcid| {
             for (self.tool_calls.items, 0..) |tc, i| {

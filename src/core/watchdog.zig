@@ -74,6 +74,14 @@ pub const DecisionContext = struct {
     timeout_s: u32,
     action_desc: []const u8,
     log_tail: []const u8,
+    /// ISSUE-04: LLM stream awareness so the supervisor can distinguish an
+    /// actively streaming LLM from a silent hang. Defaulted so existing
+    /// struct initializers keep compiling.
+    streaming_active: bool = false,
+    last_chunk_age_ms: i64 = -1,
+    stream_think_bytes: u64 = 0,
+    stream_text_bytes: u64 = 0,
+    stream_tool_bytes: u64 = 0,
 };
 
 pub const DecisionFn = *const fn (ctx: DecisionContext) TimeoutDecision;
@@ -181,6 +189,25 @@ pub const Watchdog = struct {
         //    so downstream journal telemetry distinguishes model decisions from real hangs (#73).
         var decision = TimeoutDecision{ .should_kill = true };
         const consulted_supervisor = self.decision_fn != null;
+
+        // ISSUE-04: read LLM stream progress before consulting the supervisor.
+        // An actively streaming LLM (recent chunk < 10s ago) is never a hang.
+        const sp = self.coordinator.getStreamProgress();
+        const age_ms: i64 = if (sp.last_chunk_ms > 0)
+            @max(@as(i64, 0), utils.milliTimestamp() - sp.last_chunk_ms)
+        else
+            -1;
+        const streaming_active = (age_ms >= 0 and age_ms < 10_000);
+
+        if (state.status == .calling_llm and streaming_active and self.extension_count < 3) {
+            self.extension_count += 1;
+            self.current_act_timeout_s = elapsed_s + 60;
+            if (self.config.verbose_stderr) {
+                emitNotice(self, self.io, "\x1b[36m[watchdog]\x1b[0m 🌊 LLM stream active (last chunk {d}ms ago), extending +60s (new limit: {d}s)\n", .{ age_ms, self.current_act_timeout_s });
+            }
+            return;
+        }
+
         if (self.decision_fn) |dec_fn| {
             self.is_consulting_decision = true;
             defer self.is_consulting_decision = false;
@@ -200,6 +227,11 @@ pub const Watchdog = struct {
                 .timeout_s = effective_timeout,
                 .action_desc = state.getActionDesc(),
                 .log_tail = tail_res.data,
+                .streaming_active = streaming_active,
+                .last_chunk_age_ms = age_ms,
+                .stream_think_bytes = sp.think_bytes,
+                .stream_text_bytes = sp.text_bytes,
+                .stream_tool_bytes = sp.tool_bytes,
             });
         }
 
@@ -523,4 +555,81 @@ test "Watchdog: recap analysis and advisory injection (10-act interval)" {
     // Should detect trajectory and mention cycle or recap
     try std.testing.expect(std.mem.indexOf(u8, adv_opt.?, "[Watchdog Checkpoint & Recap (Act 3)]") != null);
     try std.testing.expect(std.mem.indexOf(u8, adv_opt.?, "file_read → grep → file_read") != null);
+}
+
+var test_decision_calls: usize = 0;
+var test_last_decision_ctx: DecisionContext = .{
+    .act_id = 0,
+    .elapsed_s = 0,
+    .timeout_s = 0,
+    .action_desc = "",
+    .log_tail = "",
+};
+
+fn testStaleDecisionFn(ctx: DecisionContext) TimeoutDecision {
+    test_decision_calls += 1;
+    test_last_decision_ctx = ctx;
+    var dec = TimeoutDecision{ .should_kill = true };
+    const msg = "stale stream";
+    @memcpy(dec.reason_buf[0..msg.len], msg);
+    dec.reason_len = msg.len;
+    return dec;
+}
+
+test "Watchdog: active .calling_llm stream auto-extends up to 3 times; stale stream consults decision_fn" {
+    signals.setInterrupted(false);
+    defer signals.setInterrupted(false);
+
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var coord = act_queue.ActCoordinator.init(alloc);
+    defer coord.deinit();
+
+    var dog = Watchdog.init(alloc, io, coord, .{
+        .act_timeout_secs = 1,
+        .verbose_stderr = false,
+    });
+    defer dog.deinit();
+
+    test_decision_calls = 0;
+    dog.decision_fn = &testStaleDecisionFn;
+
+    coord.resetTurn();
+    coord.updateStatus(1, .calling_llm, "llm call");
+    coord.recordStreamProgress(.think, 128, "reasoning chunk");
+
+    const state = coord.getMonitorState();
+    // Extensions 1, 2, and 3 auto-extend without invoking decision_fn or timing out.
+    dog.consultAndApplyTimeoutDecision(state, 120, 120);
+    try std.testing.expect(!coord.isTimedOut());
+    try std.testing.expectEqual(@as(usize, 1), dog.extension_count);
+    try std.testing.expectEqual(@as(u32, 180), dog.current_act_timeout_s);
+    try std.testing.expectEqual(@as(usize, 0), test_decision_calls);
+
+    dog.consultAndApplyTimeoutDecision(state, 180, 180);
+    dog.consultAndApplyTimeoutDecision(state, 240, 240);
+    try std.testing.expect(!coord.isTimedOut());
+    try std.testing.expectEqual(@as(usize, 3), dog.extension_count);
+    try std.testing.expectEqual(@as(usize, 0), test_decision_calls);
+
+    // 4th hit exceeds the 3-extension streaming grace and consults decision_fn with streaming metadata.
+    dog.consultAndApplyTimeoutDecision(state, 300, 300);
+    try std.testing.expectEqual(@as(usize, 1), test_decision_calls);
+    try std.testing.expect(test_last_decision_ctx.streaming_active);
+    try std.testing.expectEqual(@as(u64, 128), test_last_decision_ctx.stream_think_bytes);
+    try std.testing.expect(coord.isTimedOut());
+
+    // Stale stream (>10s old) bypasses grace immediately and reports streaming_active=false.
+    signals.setInterrupted(false);
+    coord.updateStatus(2, .calling_llm, "llm call 2");
+    coord.recordStreamProgress(.tool, 64, "{\"cmd\":\"ls\"}");
+    coord.last_stream_chunk_ms.store(utils.milliTimestamp() - 15_000, .release);
+    dog.extension_count = 0;
+    test_decision_calls = 0;
+    dog.consultAndApplyTimeoutDecision(coord.getMonitorState(), 120, 120);
+    try std.testing.expectEqual(@as(usize, 1), test_decision_calls);
+    try std.testing.expect(!test_last_decision_ctx.streaming_active);
+    try std.testing.expectEqual(@as(u64, 64), test_last_decision_ctx.stream_tool_bytes);
+    try std.testing.expect(coord.isTimedOut());
 }

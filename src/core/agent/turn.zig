@@ -1059,6 +1059,9 @@ pub fn executeTurnWorker(
         }
         main.beginAct(act_id);
         const transition = try runActRetryLoop(self, act_id, current_tool_defs, text_cb, think_cb, &rate_limit_retries, max_retries);
+        if (self.session_path) |spath| {
+            self.history.backupToFile(self.io, spath) catch {};
+        }
         switch (transition) {
             .next_act => continue,
             .retry_same_act => continue,

@@ -453,6 +453,8 @@ pub const AgentLoop = struct {
     /// Detached end-of-turn memory-extraction worker ("async" mode).
     /// Joined in deinit so shutdown never races an in-flight extraction.
     extraction_thread: ?std.Thread = null,
+    /// Optional session JSON path for per-act atomic checkpoints (ISSUE-02).
+    session_path: ?[]const u8 = null,
 
     /// Consolidated plan state. See plan_integration.zig.
     plan: plan_integration.PlanState,

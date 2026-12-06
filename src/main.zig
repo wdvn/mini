@@ -400,7 +400,11 @@ fn readPromptFile(alloc: Allocator, io: std.Io, prompt_file: []const u8) ![]u8 {
     return result;
 }
 
-fn executeSinglePrompt(alloc: Allocator, io: std.Io, agent: *agent_mod.AgentLoop, prompt: []const u8) !void {
+fn executeSinglePrompt(alloc: Allocator, io: std.Io, agent: *agent_mod.AgentLoop, prompt: []const u8) !u8 {
+    // PSEUDOCODE:
+    // 1. Expand artifact references and parse prompt images.
+    // 2. Execute turn and return process exit code (130 cancelled, 1 non-completed, 0 ok)
+    //    so main's defer cleanup chain always runs.
     const expanded = try artifacts_mod.expandArtifactReferences(alloc, io, prompt);
     defer alloc.free(expanded);
 
@@ -410,7 +414,7 @@ fn executeSinglePrompt(alloc: Allocator, io: std.Io, agent: *agent_mod.AgentLoop
             .max_bytes = agent.config.image_input_max_bytes,
         }) catch |err| {
             stderrPrint("Failed to process image attachment: {s}\n", .{@errorName(err)});
-            exitAfterProcessCleanup(1);
+            return 1;
         }
     else
         media_lib.PromptParseResult{ .clean_text = try alloc.dupe(u8, expanded), .images = try alloc.alloc(protocol_mod.ImageBlock, 0) };
@@ -427,8 +431,8 @@ fn executeSinglePrompt(alloc: Allocator, io: std.Io, agent: *agent_mod.AgentLoop
 
     var turn_result = try agent.processInputWithImages(media_res.clean_text, media_res.images, ui_repl.printText, ui_repl.printThinkText);
     defer turn_result.deinit(alloc);
-    if (signals_mod.isInterrupted() or turn_result.outcome == .cancelled) exitAfterProcessCleanup(130);
-    if (turn_result.outcome != .completed) exitAfterProcessCleanup(1);
+    if (signals_mod.isInterrupted() or turn_result.outcome == .cancelled) return 130;
+    if (turn_result.outcome != .completed) return 1;
 
     const end_ms = utils.milliTimestamp();
     const duration = if (end_ms >= start_ms) @as(u64, @intCast(end_ms - start_ms)) else 0;
@@ -440,6 +444,7 @@ fn executeSinglePrompt(alloc: Allocator, io: std.Io, agent: *agent_mod.AgentLoop
         .duration_ms = duration,
         .acts_count = if (agent.last_turn_acts > 0) agent.last_turn_acts else 1,
     });
+    return 0;
 }
 
 fn dispatchExecution(
@@ -448,8 +453,11 @@ fn dispatchExecution(
     agent: *agent_mod.AgentLoop,
     cfg: *const config_mod.Config,
     args: *const Args,
-) !void {
-    if (args.acp) return acp_mod.runServer(alloc, io, agent, cfg);
+) !u8 {
+    if (args.acp) {
+        try acp_mod.runServer(alloc, io, agent, cfg);
+        return 0;
+    }
     if (args.prompt) |prompt| return executeSinglePrompt(alloc, io, agent, prompt);
     if (args.single) |prompt_file| {
         const prompt = try readPromptFile(alloc, io, prompt_file);
@@ -457,13 +465,15 @@ fn dispatchExecution(
         return executeSinglePrompt(alloc, io, agent, prompt);
     }
     try ui_repl.runRepl(alloc, io, agent, VERSION);
+    return 0;
 }
 
-pub fn main(init: std.process.Init) !void {
+fn runApp(init: std.process.Init) !u8 {
     // PSEUDOCODE:
     // 1. Convert the native argument vector once.
     // 2. Run hidden managed-process guardians before application initialization.
-    // 3. Initialize normal signal handling and application resources otherwise.
+    // 3. Initialize signal handling, agent, and session, then return exit code
+    //    so every defer runs before std.process.exit.
     var gpa = std.heap.DebugAllocator(.{ .stack_trace_frames = 16 }){};
     defer _ = gpa.deinit();
     const alloc = gpa.allocator();
@@ -482,7 +492,7 @@ pub fn main(init: std.process.Init) !void {
     defer process_manager.deinitGlobal();
     defer capabilities_mod.deinitGlobalCache();
     const args = try parseArgs(args_raw[1..]);
-    if (handleHelpOrVersion(&args)) return;
+    if (handleHelpOrVersion(&args)) return 0;
 
     var agent_folder_opt = setupAgentFolder(alloc, init.io, init.environ_map);
     defer if (agent_folder_opt) |*f| f.deinit();
@@ -496,12 +506,12 @@ pub fn main(init: std.process.Init) !void {
 
     var agent = agent_mod.AgentLoop.init(alloc, init.io, &cfg) catch |e| {
         stderrPrint("Error initializing agent: {s}\n", .{@errorName(e)});
-        exitAfterProcessCleanup(1);
+        return 1;
     };
     defer agent.deinit();
     if (args.backend) |b| agent.switchBackend(b, null);
 
-    if (try handleCronInstallation(alloc, init.io, &args, args_raw[0])) return;
+    if (try handleCronInstallation(alloc, init.io, &args, args_raw[0])) return 0;
 
     // Queue-based terminal rendering (TTY only): a single background writer
     // thread drains every producer's writes (renderer, spinner, watchdog
@@ -514,6 +524,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     const session_path = try setupSession(alloc, init.io, init.environ_map, &agent, &args, &cfg);
+    agent.session_path = session_path;
     defer if (session_path) |p| alloc.free(p);
     defer if (session_path) |spath| agent.history.backupToFile(init.io, spath) catch |e| {
         stderrPrint("[main] Warning: Unable to save session file: {s}\n", .{@errorName(e)});
@@ -521,14 +532,19 @@ pub fn main(init: std.process.Init) !void {
 
     // RFC-030: durable task resume (--resume <task_id> / --continue).
     if (args.resume_task != null or args.continue_task) {
-        if (!try setupTaskResume(alloc, init.io, &agent, &args)) return; // nothing to resume → exit
+        if (!try setupTaskResume(alloc, init.io, &agent, &args)) return 0; // nothing to resume → exit
 
         // Show restored history in the REPL so the user sees the full context.
         ui_repl.renderRestoredHistory(init.io, &agent);
         ui_terminal.writeStdout("\n");
     }
 
-    try dispatchExecution(alloc, init.io, &agent, &cfg, &args);
+    return try dispatchExecution(alloc, init.io, &agent, &cfg, &args);
+}
+
+pub fn main(init: std.process.Init) !void {
+    const code = try runApp(init);
+    if (code != 0) std.process.exit(code);
 }
 
 // ---------------------------------------------------------------------------
@@ -766,6 +782,7 @@ test {
     _ = @import("core/agent/folder.zig");
     _ = @import("core/history.zig");
     _ = @import("core/history/types.zig");
+    _ = @import("core/history/backup.zig");
     _ = @import("core/history/append.zig");
     _ = @import("core/history/compact.zig");
     _ = @import("core/history/clearing.zig");

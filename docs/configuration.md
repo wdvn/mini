@@ -164,7 +164,6 @@ Every key in `config.json` maps 1:1 to an environment variable. The **JSON Key**
 | `MINI_TOOL_BLOCKLIST` | `tool_blocklist` | String | — | Comma-separated list of blocked tool names. |
 | `MINI_DEFERRED_TOOLS` | `deferred_tool_loading` | Boolean | `1` | Set `0` to disable deferred tool loading via the `tool_search` meta-tool. |
 | `MINI_BUDGET_MAX_TOKENS` | `budget_max_tokens` | Integer | `10000000` | Cumulative token budget cap for an entire task. |
-| `MINI_MAX_ACTS_PER_TURN` | `max_acts_per_turn` | Integer | `100` | Maximum number of acts allowed in a single turn. |
 
 ### 2.3. Reasoning & Thinking Controls
 

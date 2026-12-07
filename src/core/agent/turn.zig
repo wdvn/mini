@@ -982,18 +982,6 @@ fn terminalTaskEvent(outcome: proto.TurnOutcome) journal_mod.ActEventType {
     };
 }
 
-fn actBudgetExceeded(max_acts_per_turn: usize, next_act_id: usize) bool {
-    return max_acts_per_turn > 0 and next_act_id > max_acts_per_turn;
-}
-
-test "actBudgetExceeded enforces positive cap and allows 0 (unlimited) (#59)" {
-    try std.testing.expect(!actBudgetExceeded(0, 1));
-    try std.testing.expect(!actBudgetExceeded(0, 10_000));
-    try std.testing.expect(!actBudgetExceeded(50, 1));
-    try std.testing.expect(!actBudgetExceeded(50, 50));
-    try std.testing.expect(actBudgetExceeded(50, 51));
-}
-
 test "terminal outcomes map to one truthful task event" {
     try std.testing.expectEqual(journal_mod.ActEventType.task_completed, terminalTaskEvent(.completed));
     try std.testing.expectEqual(journal_mod.ActEventType.task_stalled, terminalTaskEvent(.stalled));
@@ -1053,22 +1041,6 @@ pub fn executeTurnWorker(
     var final_transition: proto.ActTransition = undefined;
 
     while (true) : (act_id += 1) {
-        // Hard per-turn act budget (#59): prevents unbounded loops even when
-        // individual acts are fast and below act_timeout_secs.
-        if (actBudgetExceeded(self.config.max_acts_per_turn, act_id)) {
-            self.last_turn_acts = act_id - 1;
-            if (!utils.isSubagent()) {
-                main.stderrPrint(
-                    "\n\x1b[31m[agent] ⛔ Turn act budget exhausted ({d} acts). Stopping turn.\x1b[0m\n",
-                    .{self.config.max_acts_per_turn},
-                );
-            }
-            if (self.journal) |*j| {
-                j.recordEvent(self.io, act_id - 1, .act_cancelled, "Turn act budget exhausted") catch {};
-            }
-            final_transition = .{ .stall = .act_budget_exhausted };
-            break;
-        }
         self.last_turn_acts = act_id;
         self.tool_seq_this_act = 0;
         // Per-act, not per-turn: a retry of the same act re-runs its tools and

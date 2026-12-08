@@ -2061,7 +2061,10 @@ fn recordSkillLoaded(self: *AgentLoop, tool_name: []const u8, input_json: ?[]con
         // 2. Dispatch MemAct JSON compaction if enabled; fall back to plain compaction if no summary
         // 3. Otherwise dispatch legacy summary compaction
         if (self.history.messages().len <= 2) {
+            // #84: compact() can still shrink (4 msgs -> 2); pin it so
+            // TaskManager.persisted_len stays in sync with history.
             self.history.compact();
+            if (self.task_mgr) |tm| tm.snapshotAfterCompaction(self.io, &self.history);
             return;
         }
 
@@ -2308,6 +2311,26 @@ fn recordSkillLoaded(self: *AgentLoop, tool_name: []const u8, input_json: ?[]con
             "[agent] Layer 3 compaction: dropped {d} messages, kept {d} turns verbatim, summary {d} tokens.\n",
             .{ plan.dropped, plan.kept_turns, summary_tokens },
         );
+
+        // #84: pin the compacted context into history.jsonl.
+        //
+        // compactAtBoundary() rewrote history in place, but nothing told the
+        // durable layer. TaskManager.persisted_len therefore stayed at the
+        // PRE-compaction length, i.e. strictly greater than msgs.len.
+        //
+        // The consequences are not a truncated log, they are a forked one:
+        //   1. appendActDelta() sees persisted_len > msgs.len and, on the old
+        //      code, silently skipped the write at every act boundary;
+        //   2. once the live context regrew past the stale persisted_len,
+        //      appendDelta() resumed and spliced the newest tail onto the
+        //      PRE-compaction log;
+        //   3. the resulting replay has the same length as memory but
+        //      describes a different conversation. Length-based checks all
+        //      pass and the divergence never self-heals.
+        //
+        // writeSnapshot() rewrites the whole log as one snapshot line and
+        // resynchronizes persisted_len, so the log is authoritative again.
+        if (self.task_mgr) |tm| tm.snapshotAfterCompaction(self.io, &self.history);
     }
 
     /// Record a failed compaction attempt; returns true if the breaker tripped.

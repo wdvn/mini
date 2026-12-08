@@ -267,6 +267,22 @@ fn ensureTaskManager(self: *AgentLoop) void {
     // RFC-030 §4.6: GC expired terminal task dirs (default 14 days).
     if (self.task_mgr != null) {
         task_retention_mod.applyRetention(self.alloc, self.io, base_dir, 14) catch {};
+        // #86: tasks.jsonl is append-only — every status change adds a line,
+        // and `TaskStore.compact()` folds it to the latest record per task_id.
+        // That fold existed but had NO production caller, so the file only
+        // ever grew. Retention above removes task *directories*; it never
+        // touched this file.
+        //
+        // Measured on this agent workspace: 22,898 lines / 7.02 MB / 594
+        // tasks (avg 38.5 records per task, max 1,185). Parsing all of it
+        // costs ~255 ms on every turn start, and `countLines` alone 13 ms.
+        // The growth is unbounded, so the cost per turn creeps upward for the
+        // life of a project.
+        //
+        // The gate (512 KiB) keeps the amortisation sane: below it the file
+        // is small enough that the surplus is harmless, and each rewrite only
+        // happens once the append-only growth has paid for it many times over.
+        _ = self.task_mgr.?.store.compactIfAbove(self.io, 512 * 1024) catch false;
     }
 }
 

@@ -177,6 +177,54 @@ pub const TaskStore = struct {
         try cwd.rename(tmp_path, cwd, self.file_path, io);
     }
 
+    /// Compacts only when the file has grown past `max_bytes`, and only when
+    /// folding would actually reclaim space.
+    ///
+    /// `compact()` rewrites the whole file, so calling it unconditionally on
+    /// every turn start would pay a full read + parse + rewrite per turn. This
+    /// gate keeps that cost amortised: the append-only file grows by one line
+    /// per status change, so it only crosses the threshold after many turns.
+    ///
+    /// Returns true when a rewrite happened. (#86)
+    pub fn compactIfAbove(self: *TaskStore, io: std.Io, max_bytes: u64) !bool {
+        const cwd = std.Io.Dir.cwd();
+        const f = cwd.openFile(io, self.file_path, .{}) catch return false;
+        const size = f.length(io) catch 0;
+        f.close(io);
+        if (size <= max_bytes) return false;
+
+        // Count lines and distinct task ids cheaply: folding is only worth it
+        // when some task id appears more than once.
+        const content = try self.readFileAlloc(io);
+        defer self.alloc.free(content);
+
+        var lines: usize = 0;
+        var seen = std.StringHashMapUnmanaged(void).empty;
+        defer {
+            var kit = seen.keyIterator();
+            while (kit.next()) |k| self.alloc.free(k.*);
+            seen.deinit(self.alloc);
+        }
+        var it = std.mem.splitScalar(u8, content, '\n');
+        while (it.next()) |line| {
+            const trimmed = std.mem.trim(u8, line, " \t\r");
+            if (trimmed.len == 0) continue;
+            const parsed = std.json.parseFromSlice(TaskRecord, self.alloc, trimmed, .{
+                .ignore_unknown_fields = true,
+            }) catch continue;
+            defer parsed.deinit();
+            lines += 1;
+            const key = try self.alloc.dupe(u8, parsed.value.task_id);
+            const gop = try seen.getOrPut(self.alloc, key);
+            if (gop.found_existing) self.alloc.free(key);
+        }
+        // No duplication (or nothing parseable) -> a rewrite would not shrink.
+        if (lines == 0 or seen.count() == lines) return false;
+
+        try self.compact(io);
+        return true;
+    }
+
     /// Reads `tasks.jsonl` once and returns the latest record per `task_id`.
     ///
     /// Callers that need many lookups (e.g. retention GC over every task

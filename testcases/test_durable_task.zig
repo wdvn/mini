@@ -630,3 +630,103 @@ test "#84: pinned snapshot keeps replay == memory after compaction" {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// #87 — a failed/torn write must not burn a sequence number.
+// ---------------------------------------------------------------------------
+
+test "#87: seq is committed only after the write, so a torn tail does not burn a number" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const dir = "/tmp/test_mini_87_seq";
+    const cwd = std.Io.Dir.cwd();
+    cwd.deleteTree(io, dir) catch {};
+    defer cwd.deleteTree(io, dir) catch {};
+
+    const tid = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
+    var log = try HistoryLog.init(alloc, io, dir, tid);
+    defer log.deinit();
+    try std.testing.expectEqual(@as(u64, 0), log.seq);
+
+    const m = [_]mini.protocol_mod.Message{ try textMessage(alloc, "one") };
+    defer freeMessages(alloc, &m);
+    try log.appendDelta(io, &m);
+    try std.testing.expectEqual(@as(u64, 1), log.seq);
+    const path = try alloc.dupe(u8, log.file_path);
+    defer alloc.free(path);
+
+    // Simulate a crash mid-write: a partial JSON line lands on disk and the
+    // process dies before `self.seq` is committed. On the pre-#87 code the
+    // counter had already advanced, so this line cost a sequence number.
+    {
+        const f = try cwd.openFile(io, path, .{ .mode = .read_write });
+        defer f.close(io);
+        const off = try f.length(io);
+        try f.writePositionalAll(io, "\n{\"type\": \"delta\", \"seq\": 2, \"mess", off);
+    }
+
+    // Reopening must count only the *intact* lines, i.e. exactly 1.
+    var reopened = try HistoryLog.init(alloc, io, dir, tid);
+    defer reopened.deinit();
+    try std.testing.expectEqual(@as(u64, 1), reopened.seq);
+
+    // And the next successful append takes number 2 — no gap.
+    try reopened.appendDelta(io, &m);
+    try std.testing.expectEqual(@as(u64, 2), reopened.seq);
+
+    const content = blk: {
+        const f = try cwd.openFile(io, path, .{});
+        defer f.close(io);
+        const n = try f.length(io);
+        const b = try alloc.alloc(u8, @intCast(n));
+        defer alloc.free(b);
+        const got = try mini.utils.readAll(io, f, b);
+        break :blk try alloc.dupe(u8, b[0..got]);
+    };
+    defer alloc.free(content);
+
+    // The torn line was truncated away, and seq numbers are contiguous 1,2.
+    try std.testing.expect(std.mem.indexOf(u8, content, "\"seq\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, content, "\"seq\":2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, content, "\"mess\n") == null);
+
+    var restored = try HistoryLog.restoreHistory(alloc, io, dir, tid);
+    defer HistoryLog.freeRestored(alloc, restored);
+    try std.testing.expectEqual(@as(usize, 2), restored.len());
+}
+
+test "#87: torn tail is truncated before seq is counted (no inflated counter)" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const dir = "/tmp/test_mini_87_inflate";
+    const cwd = std.Io.Dir.cwd();
+    cwd.deleteTree(io, dir) catch {};
+    defer cwd.deleteTree(io, dir) catch {};
+
+    const tid = "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2";
+    var log = try HistoryLog.init(alloc, io, dir, tid);
+    defer log.deinit();
+
+    const m = [_]mini.protocol_mod.Message{ try textMessage(alloc, "x") };
+    defer freeMessages(alloc, &m);
+    try log.appendDelta(io, &m);
+    try log.appendDelta(io, &m);
+    try std.testing.expectEqual(@as(u64, 2), log.seq);
+
+    // Garbage tail that is NOT a newline-terminated complete line.
+    {
+        const f = try cwd.openFile(io, log.file_path, .{ .mode = .read_write });
+        defer f.close(io);
+        const off = try f.length(io);
+        try f.writePositionalAll(io, "{\"type\":\"delta\",\"seq\":3,\"messages\":[", off);
+    }
+
+    var reopened = try HistoryLog.init(alloc, io, dir, tid);
+    defer reopened.deinit();
+    // Old code counted 3 lines (2 good + 1 torn) while the file only had 2.
+    try std.testing.expectEqual(@as(u64, 2), reopened.seq);
+
+    var restored = try HistoryLog.restoreHistory(alloc, io, dir, tid);
+    defer HistoryLog.freeRestored(alloc, restored);
+    try std.testing.expectEqual(@as(usize, 2), restored.len());
+}

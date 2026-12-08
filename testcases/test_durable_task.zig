@@ -730,3 +730,107 @@ test "#87: torn tail is truncated before seq is counted (no inflated counter)" {
     defer HistoryLog.freeRestored(alloc, restored);
     try std.testing.expectEqual(@as(usize, 2), restored.len());
 }
+
+// ---------------------------------------------------------------------------
+// #86 — TaskStore.compact() had no production caller, so the append-only
+// tasks.jsonl grew without bound. compactIfAbove() gates it on file size and on
+// whether folding would actually reclaim anything.
+// ---------------------------------------------------------------------------
+
+fn appendRecordTimes(store: *TaskStore, io: std.Io, id: []const u8, n: usize) !void {
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        var rec = task_types.TaskRecord.default(id);
+        rec.status = .running;
+        rec.updated_at += @intCast(i); // make records distinguishable
+        try store.append(io, &rec);
+    }
+}
+
+fn fileSize(io: std.Io, path: []const u8) !u64 {
+    const cwd = std.Io.Dir.cwd();
+    const f = try cwd.openFile(io, path, .{});
+    defer f.close(io);
+    return try f.length(io);
+}
+
+test "#86: compactIfAbove folds a bloated tasks.jsonl" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const dir = "/tmp/test_mini_86_compact";
+    const cwd = std.Io.Dir.cwd();
+    cwd.deleteTree(io, dir) catch {};
+    defer cwd.deleteTree(io, dir) catch {};
+
+    var store = try TaskStore.init(alloc, io, dir);
+    defer store.deinit();
+
+    // 40 records for the same task id -> 40 lines, 1 distinct task.
+    try appendRecordTimes(&store, io, "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3", 40);
+    const path = try alloc.dupe(u8, store.file_path);
+    defer alloc.free(path);
+
+    const before = try fileSize(io, path);
+    try std.testing.expect(before > 0);
+
+    // Threshold 0 forces the gate open.
+    const did = try store.compactIfAbove(io, 0);
+    try std.testing.expect(did);
+
+    const after = try fileSize(io, path);
+    try std.testing.expect(after < before);
+
+    // The fold must preserve the latest record.
+    var store2 = try TaskStore.init(alloc, io, dir);
+    defer store2.deinit();
+    var loaded = (try store2.readLatest(alloc, io, "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3")).?;
+    defer loaded.deinit(alloc);
+    try std.testing.expect(loaded.status == .running);
+}
+
+test "#86: compactIfAbove is a no-op below the threshold" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const dir = "/tmp/test_mini_86_gate";
+    const cwd = std.Io.Dir.cwd();
+    cwd.deleteTree(io, dir) catch {};
+    defer cwd.deleteTree(io, dir) catch {};
+
+    var store = try TaskStore.init(alloc, io, dir);
+    defer store.deinit();
+    try appendRecordTimes(&store, io, "d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4", 3);
+
+    const path = try alloc.dupe(u8, store.file_path);
+    defer alloc.free(path);
+    const before = try fileSize(io, path);
+
+    // Huge threshold -> no rewrite, file byte-identical.
+    const did = try store.compactIfAbove(io, 1024 * 1024);
+    try std.testing.expect(!did);
+    try std.testing.expectEqual(before, try fileSize(io, path));
+}
+
+test "#86: compactIfAbove skips the rewrite when folding would not shrink" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const dir = "/tmp/test_mini_86_unique";
+    const cwd = std.Io.Dir.cwd();
+    cwd.deleteTree(io, dir) catch {};
+    defer cwd.deleteTree(io, dir) catch {};
+
+    var store = try TaskStore.init(alloc, io, dir);
+    defer store.deinit();
+
+    // Three DISTINCT task ids -> folding cannot reclaim a single line.
+    try appendRecordTimes(&store, io, "e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1", 1);
+    try appendRecordTimes(&store, io, "e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2", 1);
+    try appendRecordTimes(&store, io, "e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3", 1);
+
+    const path = try alloc.dupe(u8, store.file_path);
+    defer alloc.free(path);
+    const before = try fileSize(io, path);
+
+    const did = try store.compactIfAbove(io, 0);
+    try std.testing.expect(!did); // no duplication -> no pointless rewrite
+    try std.testing.expectEqual(before, try fileSize(io, path));
+}

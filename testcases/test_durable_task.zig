@@ -367,6 +367,128 @@ fn freeMessages(alloc: std.mem.Allocator, msgs: []const mini.protocol_mod.Messag
 }
 
 // ---------------------------------------------------------------------------
+// #85 — appendActDelta must resynchronize when the history shrinks without a
+// pinned snapshot (instead of silently skipping until it regrows).
+// ---------------------------------------------------------------------------
+
+test "#85: appendActDelta re-pins a snapshot when history shrank (persisted_len > msgs.len)" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const dir = "/tmp/test_mini_85_shrink_repin";
+    const cwd = std.Io.Dir.cwd();
+    cwd.deleteTree(io, dir) catch {};
+    defer cwd.deleteTree(io, dir) catch {};
+
+    var mgr = try mini.task_manager_mod.TaskManager.init(alloc, io, dir);
+    defer mgr.deinit();
+    mgr.ensureTask(io, "grow then shrink");
+    try std.testing.expect(mgr.record != null);
+
+    var h = mini.history_mod.History.init(alloc);
+    defer h.deinit();
+
+    // 1. Grow: 8 messages persisted normally -> persisted_len = 8.
+    var i: usize = 0;
+    while (i < 4) : (i += 1) {
+        try h.addUser("q");
+        try h.addAssistantText("a");
+    }
+    mgr.appendActDelta(io, &h);
+    try std.testing.expectEqual(@as(usize, 8), mgr.persisted_len);
+
+    // 2. Shrink WITHOUT a snapshot, exactly like applyCompaction() does today:
+    //    history.compact() keeps the latter half (4 msgs) but persisted_len
+    //    stays at 8 -> persisted_len > msgs.len.
+    h.compact();
+    try std.testing.expectEqual(@as(usize, 4), h.messages().len);
+    try std.testing.expect(mgr.persisted_len > h.messages().len);
+
+    // 3. The next act boundary must repair, not skip.
+    mgr.appendActDelta(io, &h);
+    try std.testing.expectEqual(@as(usize, 4), mgr.persisted_len);
+}
+
+test "#85: after the shrink repair, replay equals in-memory history (no fork)" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const dir = "/tmp/test_mini_85_no_fork";
+    const cwd = std.Io.Dir.cwd();
+    cwd.deleteTree(io, dir) catch {};
+    defer cwd.deleteTree(io, dir) catch {};
+
+    var task_id: []u8 = undefined;
+    defer alloc.free(task_id);
+
+    {
+        var mgr = try mini.task_manager_mod.TaskManager.init(alloc, io, dir);
+        defer mgr.deinit();
+        mgr.ensureTask(io, "no fork");
+        task_id = try alloc.dupe(u8, mgr.task_id);
+
+        var h = mini.history_mod.History.init(alloc);
+        defer h.deinit();
+
+        var i: usize = 0;
+        while (i < 6) : (i += 1) {
+            try h.addUser("old-q");
+            try h.addAssistantText("old-a");
+        }
+        mgr.appendActDelta(io, &h); // persisted_len = 12
+
+        // Shrink without pinning (the bug), then let appendActDelta repair.
+        h.compact();                 // keeps 6
+        mgr.appendActDelta(io, &h);  // -> snapshot pinned at 6
+
+        // Now regrow past the OLD persisted_len, which is exactly the window
+        // where the unfixed code would splice the newest tail onto the stale
+        // pre-compaction log and fork.
+        i = 0;
+        while (i < 8) : (i += 1) {
+            try h.addUser("new-q");
+            try h.addAssistantText("new-a");
+        }
+        mgr.appendActDelta(io, &h);
+        mgr.finish(io, .interrupted);
+
+        // Replay must match memory, content included.
+        var restored = try HistoryLog.restoreHistory(alloc, io, dir, task_id);
+        defer HistoryLog.freeRestored(alloc, restored);
+        try std.testing.expectEqual(h.messages().len, restored.len());
+        var k: usize = 0;
+        while (k < h.messages().len) : (k += 1) {
+            try std.testing.expectEqualStrings(
+                h.messages()[k].content[0].text,
+                restored.messages()[k].content[0].text,
+            );
+        }
+    }
+}
+
+test "#85: the equal-length case is a no-op (no extra snapshot churn)" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const dir = "/tmp/test_mini_85_noop";
+    const cwd = std.Io.Dir.cwd();
+    cwd.deleteTree(io, dir) catch {};
+    defer cwd.deleteTree(io, dir) catch {};
+
+    var mgr = try mini.task_manager_mod.TaskManager.init(alloc, io, dir);
+    defer mgr.deinit();
+    mgr.ensureTask(io, "noop");
+    var h = mini.history_mod.History.init(alloc);
+    defer h.deinit();
+
+    try h.addUser("q");
+    try h.addAssistantText("a");
+    mgr.appendActDelta(io, &h);
+    const seq_after_first = mgr.log.?.seq;
+
+    // No new messages -> must not write anything.
+    mgr.appendActDelta(io, &h);
+    try std.testing.expectEqual(seq_after_first, mgr.log.?.seq);
+}
+
+// ---------------------------------------------------------------------------
 // #84 — a compaction that shrinks history must pin a snapshot, otherwise the
 // next delta append splices onto the PRE-compaction log and the replay forks
 // (same length, different conversation) instead of truncating.

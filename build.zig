@@ -296,7 +296,7 @@ pub fn build(b: *std.Build) void {
         .{ .file = "test_codeact_as_tool.zig", .link_qjs = true, .build_info = true },
         .{ .file = "test_codeact_security.zig", .link_qjs = true, .build_info = true },
         .{ .file = "test_codeact_vm_isolation.zig", .link_qjs = true, .build_info = true },
-        .{ .file = "test_durable_task.zig", .link_qjs = true, .build_info = true },
+        .{ .file = "test_durable_task.zig", .link_qjs = true, .build_info = true, .step_name = "test-durable", .desc = "Run durable task layer tests only (issues #84-#87)" },
         .{ .file = "test_dynamic_thinking.zig", .link_qjs = true, .build_info = true },
         .{ .file = "test_editor.zig", .link_qjs = true, .build_info = true },
         .{ .file = "test_editor_multiline.zig", .link_qjs = true, .build_info = true },

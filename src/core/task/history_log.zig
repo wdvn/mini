@@ -73,8 +73,12 @@ pub const HistoryLog = struct {
                 return err;
             }
         }
+        // #87: truncate FIRST, then count. Counting before truncation let a
+        // torn tail inflate `seq`, so the next append wrote `seq`+1 while the
+        // file only had `seq` lines — permanently burning a sequence number
+        // and leaving an unobservable gap in the log.
+        try truncateTornTail(io, file_path, alloc);
         log.seq = countLines(alloc, io, file_path);
-        try truncateTornTail(io, file_path);
         return log;
     }
 
@@ -88,31 +92,41 @@ pub const HistoryLog = struct {
         // PSEUDOCODE:
         // 1. Serialize {"type":"delta","seq":n,"messages":[...]}
         // 2. Append one line to history.jsonl
-        self.seq += 1;
+        // #87: compute the next sequence number, write the bytes, and only
+        // then commit it. Doing `self.seq += 1` up front burned a sequence
+        // number on every failed/torn write: the counter advanced while the
+        // file did not, so the log silently lost a line number forever (and
+        // because applyLogContent treats seq gaps as "keep applying deltas",
+        // the loss is invisible on replay — it only shows up as an
+        // unexplained gap when the corpus is audited).
+        const next_seq = self.seq + 1;
         var buf = std.ArrayList(u8).empty;
         defer buf.deinit(self.alloc);
         var aw = std.Io.Writer.Allocating.fromArrayList(self.alloc, &buf);
         try std.json.Stringify.value(msgs, .{}, &aw.writer);
         buf = aw.toArrayList();
 
-        const line = try std.fmt.allocPrint(self.alloc, "{{\"type\":\"delta\",\"seq\":{d},\"messages\":{s}}}\n", .{ self.seq, buf.items });
+        const line = try std.fmt.allocPrint(self.alloc, "{{\"type\":\"delta\",\"seq\":{d},\"messages\":{s}}}\n", .{ next_seq, buf.items });
         defer self.alloc.free(line);
         try appendBytes(io, self.file_path, line);
+        self.seq = next_seq;
     }
 
     /// Writes a snapshot line pinning the full current history.
     /// Writes a snapshot line pinning the given messages (full baseline).
     pub fn writeSnapshot(self: *HistoryLog, io: std.Io, msgs: []const proto.Message) !void {
-        self.seq += 1;
+        // #87: advance `seq` only after the bytes are on disk (see appendDelta).
+        const next_seq = self.seq + 1;
         var msg_buf = std.ArrayList(u8).empty;
         defer msg_buf.deinit(self.alloc);
         var aw = std.Io.Writer.Allocating.fromArrayList(self.alloc, &msg_buf);
         try std.json.Stringify.value(msgs, .{}, &aw.writer);
         msg_buf = aw.toArrayList();
 
-        const line = try std.fmt.allocPrint(self.alloc, "{{\"type\":\"snapshot\",\"seq\":{d},\"messages\":{s}}}\n", .{ self.seq, msg_buf.items });
+        const line = try std.fmt.allocPrint(self.alloc, "{{\"type\":\"snapshot\",\"seq\":{d},\"messages\":{s}}}\n", .{ next_seq, msg_buf.items });
         defer self.alloc.free(line);
         try appendBytes(io, self.file_path, line);
+        self.seq = next_seq;
     }
 
     /// Restores the full history (last snapshot + deltas) into `history`.
@@ -166,13 +180,23 @@ fn applyLogContent(alloc: Allocator, content: []const u8, history: *History) !vo
     // 1. Parse each line as JSON
     // 2. snapshot line → clear history, load snapshot messages
     // 3. delta line → append messages
+    var skipped: usize = 0;
     var it = std.mem.splitScalar(u8, content, '\n');
     while (it.next()) |line| {
         const trimmed = std.mem.trim(u8, line, " \t\r");
         if (trimmed.len == 0) continue;
         const parsed = std.json.parseFromSlice(HistoryLinePayload, alloc, trimmed, .{
             .ignore_unknown_fields = true,
-        }) catch continue; // torn/garbled interior lines are skipped
+        }) catch {
+            // Torn/garbled interior lines are skipped so a single bad write
+            // cannot poison the whole task, but the skip must not be silent:
+            // #87 — before this counter existed, a lost line looked exactly
+            // like a task that simply had one fewer act, so the corpus audit
+            // saw "18,047 parsed vs 18,051 last_seq" and nothing in the code
+            // explained it.
+            skipped += 1;
+            continue;
+        };
         defer parsed.deinit();
         switch (parsed.value.lineType()) {
             .snapshot => {
@@ -187,6 +211,9 @@ fn applyLogContent(alloc: Allocator, content: []const u8, history: *History) !vo
                 }
             },
         }
+    }
+    if (skipped > 0) {
+        std.log.warn("[history-log] skipped {d} unparseable line(s) while replaying", .{skipped});
     }
 }
 
@@ -233,11 +260,10 @@ fn countLines(alloc: Allocator, io: std.Io, file_path: []const u8) u64 {
 
 /// Truncates a torn last line: if the file's final non-empty line fails to
 /// parse as JSON, the file is cut back to the end of the previous good line.
-fn truncateTornTail(io: std.Io, file_path: []const u8) !void {
+fn truncateTornTail(io: std.Io, file_path: []const u8, alloc: Allocator) !void {
     // PSEUDOCODE:
     // 1. Read content; find last good JSON line end offset
     // 2. If trailing bytes exist after it, truncate file at that offset
-    const alloc = std.heap.page_allocator;
     const content = readFileAlloc(alloc, io, file_path) catch return;
     defer alloc.free(content);
     if (content.len == 0) return;

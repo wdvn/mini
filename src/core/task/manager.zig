@@ -118,14 +118,32 @@ pub const TaskManager = struct {
 
     /// Appends history messages not yet persisted (act-boundary flush).
     /// Also refreshes the TaskRecord (timestamps/seq).
+    ///
+    /// Three-way commit (#85):
+    /// - `persisted_len == msgs.len`: nothing new to write.
+    /// - `persisted_len > msgs.len`: history shrank underneath us (a compaction
+    ///   path that did not pin a snapshot, e.g. `applyCompaction`). Re-pin a
+    ///   full snapshot instead of silently skipping. Skipping here is what used
+    ///   to leave the log desynced from memory: once `msgs.len` regrew past
+    ///   `persisted_len`, `appendDelta` would resume and splice the newest tail
+    ///   onto the *pre-compaction* log, producing a replay that has the right
+    ///   length but describes a different conversation. See #84 for the
+    ///   compaction side of the same defect.
+    /// - `persisted_len < msgs.len`: normal delta append.
+    ///
+    /// Note the `==` / `>` split is load-bearing: collapsing it back into a
+    /// single `>=` re-hides the shrink, because the early return leaves
+    /// `persisted_len` untouched rather than resynchronizing it.
     pub fn appendActDelta(self: *TaskManager, io: std.Io, history: *const History) void {
-        // PSEUDOCODE:
-        // 1. No-op when no task/log
-        // 2. Slice new messages [persisted_len..]; skip when none
-        // 3. appendDelta + update record line
         const log = &(self.log orelse return);
         const msgs = history.messages();
-        if (self.persisted_len >= msgs.len) return;
+        if (self.persisted_len == msgs.len) return;
+        if (self.persisted_len > msgs.len) {
+            // History shrank without a pinned snapshot: repair by snapshotting
+            // the live history, which also resynchronizes persisted_len.
+            self.snapshotAfterCompaction(io, history);
+            return;
+        }
         log.appendDelta(io, msgs[self.persisted_len..]) catch return;
         self.persisted_len = msgs.len;
         self.touchRecord(io, null);

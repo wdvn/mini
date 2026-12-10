@@ -39,34 +39,22 @@ const process_manager = @import("../runtime/process_manager.zig");
 
 var g_active_pid: std.atomic.Value(std.process.Child.Id) = std.atomic.Value(std.process.Child.Id).init(0);
 
-// PSEUDOCODE:
-// 1. Read g_active_pid atomically with acquire ordering
-// 2. If pid > 0, send SIGTERM to process group (-pid)
-// 3. Fallback to single pid if group kill fails
+// The watchdog/SIGINT thread calls these while the agent thread is blocked in
+// a pipe read. Both go through `process_manager.signalProcessGroup`, whose
+// `isSafeSignalTarget` guard refuses anything that would signal mini itself
+// (`kill(-pid)` hitting mini's own group, or the `kill(pid)` fallback hitting
+// mini's own pid) — proven in docs/verification/WatchdogSelfKill.lean.
+
+/// SIGTERM the active shell's process group (watchdog timeout / Ctrl+C).
 pub fn interruptCurrent() void {
     const pid = g_active_pid.load(.acquire);
-    if (pid > 0) {
-        if (comptime builtin.os.tag != .windows) {
-            _ = std.posix.kill(-pid, std.posix.SIG.TERM) catch {
-                _ = std.posix.kill(pid, std.posix.SIG.TERM) catch {};
-            };
-        }
-    }
+    if (pid > 0) _ = process_manager.signalProcessGroup(@intCast(pid), .TERM);
 }
 
-// PSEUDOCODE:
-// 1. Read g_active_pid atomically with acquire ordering
-// 2. If pid > 0, send SIGKILL to process group (-pid)
-// 3. Fallback to single pid if group kill fails
+/// SIGKILL the active shell's process group (watchdog escalation).
 pub fn forceKillCurrent() void {
     const pid = g_active_pid.load(.acquire);
-    if (pid > 0) {
-        if (comptime builtin.os.tag != .windows) {
-            _ = std.posix.kill(-pid, std.posix.SIG.KILL) catch {
-                _ = std.posix.kill(pid, std.posix.SIG.KILL) catch {};
-            };
-        }
-    }
+    if (pid > 0) _ = process_manager.signalProcessGroup(@intCast(pid), .KILL);
 }
 
 /// Safety rules. Each one inspects command position, so a destructive string

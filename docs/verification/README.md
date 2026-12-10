@@ -74,3 +74,83 @@ for "the task is done" only exists once a structured plan exists. Closing gap 6
 fully needs a second, plan-independent completion signal (e.g. a required
 `task_done` verification act, or treating "no plan emitted" as its own explicit
 outcome instead of silently defaulting to `completed`).
+
+---
+
+# Lean verification: watchdog self-kill guard
+
+Formal model of every path by which mini's watchdog / shutdown code sends a
+signal, written to answer one question:
+
+> **Can a watchdog kill hit mini itself, and which signalling discipline
+> provably cannot?**
+
+Reported symptom: `pkill -f "zig build"` (or a stale tracked pid) kills the
+agent's own shell — the watchdog kills the process it is supposed to protect.
+
+```bash
+lean docs/verification/WatchdogSelfKill.lean
+```
+
+Same expectations as above: only `#print axioms` lines, no `sorry`/`admit`.
+
+## What was modelled
+
+| Code | Model |
+|---|---|
+| `process_manager.signalProcessGroup` (old: only `pid > 0`) | `oldGroupKill` |
+| its `kill(pid)` fallback (ESRCH path, MCP children) | `oldGroupKillFallback` |
+| `bash.interruptCurrent` / `forceKillCurrent` | same old shape over `g_active_pid` |
+| `registry.interruptActiveMcp` / `forceKillActiveMcp`, `mcp.McpServer.shutdown` | same old shape over `child_pid` (children had **no** own group — inherited mini's) |
+| `runGuardian` handler `kill(0, 9)` | `guardianKill0` |
+| shell-level `pkill -f PATTERN` | `patternKill` |
+| **fix** `process_manager.isSafeSignalTarget` + `signalProcessGroup` / `signalProcessPid` | `Guard`, `guardedGroupTarget`, `guardedPidFallback` |
+
+Three recipient shapes are kept separate (`hitsPid`, `hitsGroup`,
+`hitsCallerGroup`) so each hazard is named instead of hidden in an `if`-chain:
+`kill(t>0)` → exactly `t`; `kill(-g)` → group `g`; `kill(0)` → caller's group.
+
+## Self-hit witnesses on the pre-fix code
+
+| # | Hazard | Theorem |
+|---|---|---|
+| 1 | Stale/recycled tracked pid equal to `getpid()`: the `kill(pid)` fallback is direct suicide (this is `pkill -f` in syscall form). | `old_pid_hits_self_when_pid_is_selfPid` |
+| 2 | Tracked pid equal to `getpgrp()`: `kill(-pid)` kills mini's whole group even though `pid ≠ selfPid`. | `old_group_hits_self_when_pid_is_selfPgid` |
+| 3 | `pkill -f PATTERN` matches the caller's own command line by construction. | `pattern_kill_can_hit_self` |
+| 4 | Guardian `kill(0)` hits its own group — safe for the parent **only** because `setpgid(0,0)` ran first. | `hitsCallerGroup_always`, `guardian_kill0_parent_safe` |
+
+## Replacement candidates (safe ∧ complete)
+
+| Variant | Safe | Complete | Verdict |
+|---|---|---|---|
+| `guardedGroupTarget` + `guardedPidFallback` (`pid>0 ∧ pid≠getpid() ∧ pid≠getpgrp()`, then `kill(-pid)` → `kill(pid)`) | ✅ `guarded_group_safe`, `guarded_pid_safe` | ✅ `guarded_group_complete`, `guarded_fires_on_genuine` | **chosen** |
+| `pidOnlyTarget` | ✅ `pid_only_safe` | ❌ leaks grandchildren — `pid_only_incomplete` | only for children without their own group (MCP today) |
+| `strictLeaderTarget` (re-check `getpgid(pid)=pid`) | ✅ `strict_leader_safe` | ❌ dead leader ⇒ orphaned group survives — `strict_leader_incomplete` | rejected |
+| `memberListTarget` (pidfd/cgroup sweep) | ✅ iff self not enumerated — `member_list_safe` | ✅ iff enumerator covers group — `member_list_complete` | future work |
+| `cooperativeTarget` (never signal) | ✅ `cooperative_safe` | ❌ by design | not acceptable for a watchdog |
+
+Both guard clauses are **necessary**: clause `pid ≠ getpid()` covers witness 1,
+clause `pid ≠ getpgrp()` covers witness 2. Removing either re-opens a self-kill
+(`guarded_refuses_self` pins the refusal on both self values).
+
+`guarded_safe_and_complete` packages the chosen variant: it fires on every
+genuine managed group (live leader with `pgidOf pid = pid`, i.e. what
+`spawnManaged`'s `pgid = 0` arranges), reaches every member, and hits mini
+neither via `kill(-pid)` nor via the fallback. A finite exhaustive check over
+all pid triples in `1..6` (`finite_old_admits_self_hit`, `finite_guard_exact`)
+confirms the guard accepts *iff* neither hit shape occurs.
+
+## Side conditions the fix must keep (proved, not assumed)
+
+1. **MCP children keep inheriting mini's group** (spawn stays unchanged on
+   purpose): `kill(-child_pid)` was always an ESRCH no-op there, so the plain
+   pid signal is the only effective one — hence `signalProcessPid` for that
+   path. Giving them `pgid = 0` later (to sweep their descendants) is safe to
+   do only together with making them survive mini's death some other way
+   (today they die because the terminal's SIGINT reaches them through mini's
+   group); that is a follow-up, not a silent behaviour change here.
+2. **Guardian handler only after `setpgid(0,0)` succeeds** — that is what makes
+   `kill(own_pgid)` safe for the parent (`guardian_kill0_parent_safe`); the
+   handler now checks `getpgrp() == getpid()` and skips the signal otherwise.
+3. **Never derive kill targets from command-line patterns** — `patternKill`
+   cannot be made safe.

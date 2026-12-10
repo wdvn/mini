@@ -591,17 +591,13 @@ pub const McpServer = struct {
                 if (ch.id) |cid| {
                     const pid: std.posix.pid_t = cid;
                     if (pid > 0 and !reapChildNoHang(ch, io)) {
-                        _ = std.posix.kill(-pid, std.posix.SIG.TERM) catch {
-                            _ = std.posix.kill(pid, std.posix.SIG.TERM) catch {};
-                        };
+                        _ = process_manager.signalProcessPid(@intCast(pid), .TERM);
                         const deadline = utils.milliTimestamp() + 500;
                         while (!reapChildNoHang(ch, io) and utils.milliTimestamp() < deadline) {
                             std.Io.sleep(io, std.Io.Duration.fromMilliseconds(10), .awake) catch {};
                         }
                         if (ch.id != null) {
-                            _ = std.posix.kill(-pid, std.posix.SIG.KILL) catch {
-                                _ = std.posix.kill(pid, std.posix.SIG.KILL) catch {};
-                            };
+                            _ = process_manager.signalProcessPid(@intCast(pid), .KILL);
                         }
                     }
                 }

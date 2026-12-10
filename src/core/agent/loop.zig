@@ -2497,7 +2497,7 @@ test "watchdog force kill terminates managed foreground process groups" {
     }
     const terminated_by_watchdog = completed.load(.acquire);
     if (!terminated_by_watchdog and managed_pid > 0) {
-        _ = std.posix.kill(-managed_pid, std.posix.SIG.KILL) catch {};
+        _ = process_manager.signalProcessGroup(managed_pid, .KILL);
     }
     waiter.join();
     child_reaped = true;

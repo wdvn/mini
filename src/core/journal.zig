@@ -55,6 +55,10 @@ pub const ActEventType = enum {
     plan_phase_changed,
     /// Step verification check outcome (passed/failed/timed_out/error).
     plan_step_verified,
+    /// A final answer was rejected because the structured plan still had
+    /// committed-but-unfinished steps (or the reinjection budget ran out).
+    /// Carries `plan_id`, `steps=done/total` and the machine-readable reason.
+    plan_final_answer_blocked,
     /// Two-stage review gate verdict (Critical/Important/Minor) on a
     /// subagent-executed plan step.
     plan_review_outcome,

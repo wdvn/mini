@@ -103,7 +103,11 @@ pub const PlanStore = struct {
             .created_at = plan.created_at,
             .updated_at = utils.milliTimestamp(),
             .content_hash = content_hash,
-            .is_complete = plan.isComplete() or plan.phase == .complete,
+            // Completion is a conjunction, never an inference: a half-finished
+            // plan whose steps happen to look complete must still report
+            // incomplete when the phase says so, and a `complete` phase is only
+            // ever written by `settleOnTurnEnd` after `isFullyDone()`.
+            .is_complete = plan.phase == .complete and plan.isFullyDone(),
             .steps_completed = plan.completedCount(),
             .phase = @tagName(plan.phase),
         };
@@ -163,10 +167,12 @@ pub const PlanStore = struct {
             if (metas[idx].request_hash != request_hash) continue;
 
             const meta = metas[idx];
-            if (meta.is_complete or
-                std.mem.eql(u8, meta.phase, "complete") or
-                std.mem.eql(u8, meta.phase, "rejected"))
-            {
+            // Terminal phases are not resurrected: `complete` (genuinely done),
+            // `rejected` (user said no), `failed` (a step died unrecoverably)
+            // and `cancelled` (user stopped). `incomplete` / `stalled` snapshots
+            // keep their progress and ARE resumable — that is the whole point of
+            // recording them honestly instead of faking `complete`.
+            if (meta.is_complete or plan_mod.isTerminalPhase(plan_mod.parsePlanPhase(meta.phase))) {
                 return null;
             }
 
@@ -178,7 +184,16 @@ pub const PlanStore = struct {
             const json_bytes = try self.cas.retrieve(self.io, meta.content_hash);
             defer self.alloc.free(json_bytes);
 
-            return try Plan.fromJson(self.alloc, json_bytes);
+            var plan = try Plan.fromJson(self.alloc, json_bytes);
+            // A resumed plan whose work is still pending goes back to
+            // `executing`, otherwise the step-advance path (which only fires for
+            // approved/executing) would refuse to make progress on a plan the
+            // harness itself marked `incomplete` when the previous turn stopped.
+            switch (plan.phase) {
+                .incomplete, .stalled => plan.phase = .executing,
+                else => {},
+            }
+            return plan;
         }
 
         return null;

@@ -66,6 +66,7 @@ pub const plan_step_enforcement_directive = plan.plan_step_enforcement_directive
 pub const plan_step_required_tool_fmt = plan.plan_step_required_tool_fmt;
 pub const post_compact_plan_header = plan.post_compact_plan_header;
 pub const plan_watchdog_directive_fmt = plan.plan_watchdog_directive_fmt;
+pub const plan_final_answer_blocked_fmt = plan.plan_final_answer_blocked_fmt;
 pub const plan_drift_header = plan.plan_drift_header;
 pub const plan_dispatch_review_step_fmt = plan.plan_dispatch_review_step_fmt;
 pub const plan_dispatch_review_batch_intro = plan.plan_dispatch_review_batch_intro;

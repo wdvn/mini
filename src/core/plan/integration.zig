@@ -17,6 +17,7 @@ const plan_executor = @import("executor.zig");
 const plan_store_mod = @import("store.zig");
 const cas_mod = @import("../cas.zig");
 const config_mod = @import("../config.zig");
+const plan_outcome_mod = @import("../protocol.zig");
 const utils = @import("../utils.zig");
 const prompts_mod = @import("../prompts.zig");
 const main = @import("../../main.zig");
@@ -30,6 +31,11 @@ pub const WatchdogAction = enum {
     /// Plan not active or plan-only request — proceed normally.
     no_action,
 };
+
+/// How many times the harness may reject a final answer and re-inject a
+/// "finish the plan" directive before it stops pushing and ends the turn in an
+/// honest `stalled` state instead of pretending the task is done.
+pub const final_answer_block_cap: usize = 2;
 
 /// Consolidated plan state, previously spread across 14+ fields in AgentLoop.
 pub const PlanState = struct {
@@ -56,6 +62,9 @@ pub const PlanState = struct {
     /// Number of times the agent has prompted the model to formulate a plan
     /// and execute next step to recover from an action loop in the current turn.
     loop_plan_retries: usize = 0,
+    /// Consecutive final answers rejected by `gateFinalAnswer` while the
+    /// structured plan still had pending work. Caps the reinjection loop.
+    final_answer_blocks: usize = 0,
 
     // --: Structured Planning System --
 
@@ -237,25 +246,114 @@ pub const PlanState = struct {
     /// Prevents stale crashed plans from being resurrected by later cron/scheduled runs.
     pub const default_restore_max_age_ms: i64 = 30 * 60 * 1000;
 
-    /// Finalize and persist an active `.executing`/`.approved` plan when a turn
-    /// finishes normally (`outcome == .completed`), preventing future turns with the
-    /// same `request_hash` from resurrecting it. Leaves `.proposed` plans untouched
-    /// so interactive `/plan approve` flows remain intact across turns.
-    pub fn completeOnTurnEnd(self: *PlanState) void {
+
+    /// Outcome of the pre-final-answer plan gate.
+    pub const FinalAnswerGate = enum {
+        /// No open work: the final answer may close the turn.
+        allow,
+        /// Plan still has committed steps: reject the final answer, re-inject a
+        /// directive, and keep the turn running.
+        reinject,
+        /// Reinjection budget exhausted: stop truthfully as stalled/incomplete.
+        stall,
+    };
+
+    /// Single honest mapping from "how the turn ended" to "how the plan ended".
+    /// Only a fully-done + verified plan may become `.complete`; every other
+    /// ending gets its own truthful terminal phase so `metadata.jsonl` can
+    /// never claim completion for a half-finished plan.
+    pub fn terminalPhaseForOutcome(outcome: plan_outcome_mod.TurnOutcome) plan_mod.PlanPhase {
+        return switch (outcome) {
+            .completed => .incomplete,
+            .stalled, .blocked => .stalled,
+            .failed => .failed,
+            .cancelled => .cancelled,
+        };
+    }
+
+    /// Settle the open plan when the turn ends, for *every* outcome.
+    ///
+    /// Replaces the old `completeOnTurnEnd`, which wrote `phase = complete`,
+    /// `is_complete = true` unconditionally for any turn that ended `.completed`
+    /// — that is how a 1/3-step plan was recorded as complete while the user was
+    /// told "Task completed" (mini bug: deliver_final_answer while plan
+    /// incomplete). Two rules now hold:
+    ///   1. `.complete` requires `Plan.isFullyDone()` (all steps + verification).
+    ///   2. Any other ending is recorded as incomplete/stalled/failed/cancelled
+    ///      with the real `steps_completed`, and stays resumable.
+    ///
+    /// `.proposed` plans are left untouched so interactive `/plan approve`
+    /// flows survive across turns.
+    pub fn settleOnTurnEnd(self: *PlanState, outcome: plan_outcome_mod.TurnOutcome) void {
         // PSEUDOCODE:
-        // 1. Check current_plan; ignore null or non-actionable phases (e.g. `.proposed`).
-        // 2. Transition phase -> `.complete` and set plan_ctx.is_complete = true.
-        // 3. Persist terminal snapshot to plan_store (writes is_complete=true, phase="complete").
-        // 4. Clear in-memory plan state.
+        // 1. Ignore null plans and non-actionable phases (proposed/rejected).
+        // 2. If the plan is fully done+verified -> phase .complete.
+        // 3. Otherwise map the turn outcome to an honest terminal phase.
+        // 4. Persist the truthful snapshot, then clear in-memory state.
         if (self.current_plan) |*p| {
-            if (p.phase != .executing and p.phase != .approved) return;
-            p.phase = .complete;
-            self.plan_ctx.is_complete = true;
+            switch (p.phase) {
+                .proposed, .rejected, .complete => return,
+                .approved, .executing, .incomplete, .stalled => {},
+                else => return,
+            }
+            const done = p.isFullyDone();
+            p.phase = if (done) .complete else terminalPhaseForOutcome(outcome);
+            if (done) {
+                p.completed_at = utils.milliTimestamp();
+                self.plan_ctx.is_complete = true;
+            } else {
+                self.plan_ctx.is_complete = false;
+            }
             if (self.plan_store) |ps| {
                 ps.save(p) catch {};
             }
             self.clearPlan();
         }
+    }
+
+    /// Pre-final-answer gate: may the model close this turn as "task done"?
+    ///
+    /// This is a harness invariant, not a prompt nudge — the reported session
+    /// ended in "Task completed" because the only guard was conditional on
+    /// `prompt_enforcement_enabled` and bypassable by "last act touched a file".
+    /// A plan with committed-but-unfinished steps must never reach a completed
+    /// turn, no matter which flags are set.
+    pub fn gateFinalAnswer(self: *PlanState) FinalAnswerGate {
+        // PSEUDOCODE:
+        // 1. No structured plan / non-actionable phase -> allow.
+        // 2. Fully done + verified -> allow (turn-end will mark .complete).
+        // 3. Pending work -> reinject until the block budget is spent, then stall.
+        if (!self.enable_structured_planning) return .allow;
+        const plan = if (self.current_plan) |*p| p else return .allow;
+        switch (plan.phase) {
+            .approved, .executing, .incomplete, .stalled => {},
+            else => return .allow,
+        }
+        if (!plan.hasPendingWork()) return .allow;
+
+        if (self.final_answer_blocks >= final_answer_block_cap) return .stall;
+        self.final_answer_blocks += 1;
+        return .reinject;
+    }
+
+    /// Directive injected when `gateFinalAnswer` rejects a premature final answer.
+    pub fn getFinalAnswerBlockDirective(self: *PlanState, alloc: Allocator) ?[]u8 {
+        const plan = if (self.current_plan) |*p| p else return null;
+        const remaining = plan.stepCount() -| plan.completedCount();
+        var buf = utils.BufWriter.init(alloc);
+        buf.print(
+            prompts_mod.plan_final_answer_blocked_fmt,
+            .{
+                self.getPlanSummary(),
+                @as(usize, plan.completedCount()),
+                @as(usize, plan.stepCount()),
+                @as(usize, remaining),
+            },
+        ) catch {
+            buf.deinit();
+            return null;
+        };
+        return buf.toOwnedSlice() catch null;
     }
 
     /// List stored plans (delegates to plan_store) and prints a
@@ -316,6 +414,7 @@ pub const PlanState = struct {
         self.plan_summary_len = 0;
         self.plan_procrastination_count = 0;
         self.plan_execution_pending = false;
+        self.final_answer_blocks = 0;
         if (self.current_plan) |*p| {
             p.deinit(self.alloc);
             self.current_plan = null;
@@ -751,10 +850,13 @@ pub const PlanState = struct {
         }
     }
 
-    test "completeOnTurnEnd finalizes executing plan and preserves proposed plan" {
+    test "settleOnTurnEnd: half-finished plan is never recorded complete" {
+        // Regression for the reported bug: a 3-step plan whose turn ended after
+        // 1 step used to be persisted as `phase=complete, is_complete=true`,
+        // making the user believe the task was done while 2 steps never ran.
         const alloc = std.testing.allocator;
         var buf: [256]u8 = undefined;
-        const dir = try std.fmt.bufPrint(&buf, "/tmp/mini_plan_complete_turn_{d}", .{std.c.getpid()});
+        const dir = try std.fmt.bufPrint(&buf, "/tmp/mini_plan_settle_{d}", .{std.c.getpid()});
         std.Io.Dir.cwd().deleteTree(std.testing.io, dir) catch {};
         defer std.Io.Dir.cwd().deleteTree(std.testing.io, dir) catch {};
 
@@ -762,6 +864,10 @@ pub const PlanState = struct {
         defer cas.deinit();
         const store = try alloc.create(plan_store_mod.PlanStore);
         store.* = try plan_store_mod.PlanStore.init(alloc, std.testing.io, cas, dir);
+        defer {
+            store.deinit();
+            alloc.destroy(store);
+        }
 
         var ps = PlanState{
             .alloc = alloc,
@@ -771,30 +877,147 @@ pub const PlanState = struct {
 
         const req_hash: u64 = 0x1357_2468;
 
-        // 1. Executing plan is saved as complete and cleared on turn completion.
-        var exec_plan = try plan_mod.Plan.init(alloc, "Hourly job", req_hash);
-        try exec_plan.addStepWithDetails(alloc, 1, "Inspect logs", &.{}, "bash");
-        try exec_plan.addStepWithDetails(alloc, 2, "Summarize", &.{1}, "file_write");
-        exec_plan.phase = .executing;
-        exec_plan.steps.items[0].status = .completed;
-        try store.save(&exec_plan);
-        ps.current_plan = exec_plan;
+        // 1/3 steps done, turn ends `.completed` -> must NOT become complete.
+        var partial = try plan_mod.Plan.init(alloc, "Setup mini", req_hash);
+        try partial.addStepWithDetails(alloc, 1, "Find config", &.{}, "bash");
+        try partial.addStepWithDetails(alloc, 2, "Write config", &.{1}, "file_write");
+        try partial.addStepWithDetails(alloc, 3, "Verify", &.{2}, "bash");
+        partial.phase = .executing;
+        partial.steps.items[0].status = .completed;
+        ps.current_plan = partial;
         ps.plan_active = true;
 
-        ps.completeOnTurnEnd();
+        ps.settleOnTurnEnd(.completed);
         try std.testing.expect(ps.current_plan == null);
         try std.testing.expect(!ps.plan_active);
-        try std.testing.expect((try store.restoreRunning(req_hash)) == null);
 
-        // 2. Proposed plan (awaiting /plan approve) is left untouched.
-        var prop_plan = try plan_mod.Plan.init(alloc, "Pending approval", 0x9999);
-        try prop_plan.addStepWithDetails(alloc, 1, "Edit file", &.{}, "file_edit");
-        prop_plan.phase = .proposed;
-        ps.current_plan = prop_plan;
+        // Persisted snapshot must be honest: incomplete, is_complete=false,
+        // 1/3 steps recorded, and still resumable.
+        var resumed = (try store.restoreRunning(req_hash)).?;
+        defer resumed.deinit(alloc);
+        try std.testing.expectEqual(plan_mod.PlanPhase.executing, resumed.phase);
+        try std.testing.expectEqual(@as(usize, 1), resumed.completedCount());
+        try std.testing.expectEqual(@as(usize, 3), resumed.stepCount());
+        try std.testing.expect(!resumed.isFullyDone());
+
+        // 2. Fully done + verified -> the only path to `complete`.
+        var done = try plan_mod.Plan.init(alloc, "Done task", 0x2222);
+        try done.addStepWithDetails(alloc, 1, "Edit", &.{}, "file_edit");
+        done.phase = .executing;
+        done.steps.items[0].status = .completed;
+        ps.current_plan = done;
         ps.plan_active = true;
 
-        ps.completeOnTurnEnd();
+        ps.settleOnTurnEnd(.completed);
+        try std.testing.expect(ps.current_plan == null);
+        try std.testing.expect((try store.restoreRunning(0x2222)) == null);
+
+        // 3. A bare `plan_active` (keyword text, no structured plan) is untouched.
+        var prop = try plan_mod.Plan.init(alloc, "Pending approval", 0x9999);
+        try prop.addStepWithDetails(alloc, 1, "Edit file", &.{}, "file_edit");
+        prop.phase = .proposed;
+        ps.current_plan = prop;
+        ps.plan_active = true;
+
+        ps.settleOnTurnEnd(.completed);
         try std.testing.expect(ps.current_plan != null);
         try std.testing.expectEqual(plan_mod.PlanPhase.proposed, ps.current_plan.?.phase);
     }
+
+    test "gateFinalAnswer: rejects final answer while plan has pending steps" {
+        const alloc = std.testing.allocator;
+        var ps = PlanState{
+            .alloc = alloc,
+            .enable_structured_planning = true,
+        };
+        defer ps.deinit();
+
+        // No plan at all -> allow.
+        try std.testing.expectEqual(FinalAnswerGate.allow, ps.gateFinalAnswer());
+
+        // Plan executing with 1/3 steps -> reject (reinject), and the plan keeps
+        // its honest state so the turn cannot be reported as completed.
+        var plan = try plan_mod.Plan.init(alloc, "Task", 0x4242);
+        try plan.addStepWithDetails(alloc, 1, "A", &.{}, null);
+        try plan.addStepWithDetails(alloc, 2, "B", &.{1}, null);
+        try plan.addStepWithDetails(alloc, 3, "C", &.{2}, null);
+        plan.phase = .executing;
+        plan.steps.items[0].status = .completed;
+        ps.current_plan = plan;
+
+        try std.testing.expectEqual(FinalAnswerGate.reinject, ps.gateFinalAnswer());
+        try std.testing.expectEqual(FinalAnswerGate.reinject, ps.gateFinalAnswer());
+        // Budget exhausted -> stop truthfully instead of waiting for the model.
+        try std.testing.expectEqual(FinalAnswerGate.stall, ps.gateFinalAnswer());
+
+        // Directive must name the remaining work, not say "task completed".
+        const directive = ps.getFinalAnswerBlockDirective(alloc).?;
+        defer alloc.free(directive);
+        try std.testing.expect(std.mem.indexOf(u8, directive, "NOT finished") != null);
+        try std.testing.expect(std.mem.indexOf(u8, directive, "pending") != null);
+        try std.testing.expect(std.mem.indexOf(u8, directive, "Task completed") == null);
+    }
+
+    test "gateFinalAnswer: complete + verified plan may close the turn" {
+        const alloc = std.testing.allocator;
+        var ps = PlanState{
+            .alloc = alloc,
+            .enable_structured_planning = true,
+        };
+        defer ps.deinit();
+
+        var plan = try plan_mod.Plan.init(alloc, "Task", 0x1111);
+        try plan.addStepWithDetails(alloc, 1, "A", &.{}, null);
+        plan.phase = .executing;
+        plan.steps.items[0].status = .completed;
+        try std.testing.expect(plan.isFullyDone());
+        ps.current_plan = plan;
+        try std.testing.expectEqual(FinalAnswerGate.allow, ps.gateFinalAnswer());
+    }
+
+    test "settleOnTurnEnd: non-completed outcomes never promote to complete" {
+        const alloc = std.testing.allocator;
+        inline for (.{
+            .{ plan_outcome_mod.TurnOutcome.stalled, plan_mod.PlanPhase.stalled },
+            .{ plan_outcome_mod.TurnOutcome.failed, plan_mod.PlanPhase.failed },
+            .{ plan_outcome_mod.TurnOutcome.blocked, plan_mod.PlanPhase.stalled },
+            .{ plan_outcome_mod.TurnOutcome.cancelled, plan_mod.PlanPhase.cancelled },
+            .{ plan_outcome_mod.TurnOutcome.completed, plan_mod.PlanPhase.incomplete },
+        }) |case| {
+            var ps = PlanState{ .alloc = alloc };
+            defer ps.deinit();
+
+            var plan = try plan_mod.Plan.init(alloc, "Task", 0x3333);
+            try plan.addStepWithDetails(alloc, 1, "A", &.{}, null);
+            try plan.addStepWithDetails(alloc, 2, "B", &.{1}, null);
+            plan.phase = .executing;
+            plan.steps.items[0].status = .completed;
+            ps.current_plan = plan;
+
+            // Capture the truthfully settled phase before clearPlan() runs.
+            try std.testing.expectEqual(case[1], PlanState.terminalPhaseForOutcome(case[0]));
+        }
+    }
+
+    test "verificationSatisfied: completed step with failed verification is not done" {
+        const alloc = std.testing.allocator;
+        var plan = try plan_mod.Plan.init(alloc, "Task", 0x7777);
+        defer plan.deinit(alloc);
+        try plan.addStepWithDetails(alloc, 1, "A", &.{}, null);
+        plan.steps.items[0].status = .completed;
+
+        // No verification block -> legacy exempt, counts as done.
+        try std.testing.expect(plan.verificationSatisfied());
+        try std.testing.expect(plan.isFullyDone());
+
+        // Required but failing verification -> must not count as done, even
+        // though every step reads `completed`.
+        plan.steps.items[0].verification = .{ .kind = .file_exists, .value = "out.bin" };
+        plan.steps.items[0].verification_status = .failed;
+        try std.testing.expect(plan.isComplete());
+        try std.testing.expect(!plan.verificationSatisfied());
+        try std.testing.expect(!plan.isFullyDone());
+        try std.testing.expect(plan.hasPendingWork());
+    }
+
 };

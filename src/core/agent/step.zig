@@ -21,6 +21,7 @@ const agent_parsing = @import("parsing.zig");
 const loop_mod = @import("loop.zig");
 const AgentLoop = loop_mod.AgentLoop;
 const prompts_mod = @import("../prompts.zig");
+const plan_integration_mod = @import("../plan/integration.zig");
 const history_mod = @import("../history.zig");
 const agent_loop_monitor = @import("loop_monitor.zig");
 const capabilities = @import("../../backends/capabilities.zig");
@@ -986,6 +987,61 @@ fn handleEndTurnStop(
     response: *const proto.Response,
 ) !StepResult {
     loop.logActDebug(act_id, input_msgs_count, tool_defs, response, null, .{ .exec_type = "none" });
+
+    // Plan completion gate — a harness invariant, deliberately *outside* the
+    // `prompt_enforcement_enabled` switch. The issue report's session closed
+    // `task_completed` with 1/3 steps done because the only guard was the
+    // flag-gated watchdog below, which also yields to any "recent mutation".
+    // A plan with committed-but-unfinished steps may never close a turn as a
+    // completed task: reject the final answer, re-inject a directive, and keep
+    // going (or stop truthfully as stalled once the block budget is spent).
+    switch (loop.plan.gateFinalAnswer()) {
+        .reinject => {
+            loop.last_agent_decision = .request_continuation;
+            loop.last_step_outcome = .continuation_requested;
+            if (loop.journal) |*j| {
+                var desc_buf: [160]u8 = undefined;
+                const desc = if (loop.plan.current_plan) |*p|
+                    std.fmt.bufPrint(&desc_buf, "plan_id={d} steps={d}/{d} reason=plan_incomplete", .{
+                        p.id, p.completedCount(), p.stepCount(),
+                    }) catch "reason=plan_incomplete"
+                else
+                    "reason=plan_incomplete";
+                j.recordEvent(loop.io, act_id, .plan_final_answer_blocked, desc) catch {};
+            }
+            if (main.ui_repl.current_renderer) |r| {
+                r.ensureNewline();
+                r.write(" \x1b[33m[plan gate: final answer rejected — plan still has unfinished steps]\x1b[0m\n");
+            } else if (!utils.isSubagent()) {
+                main.stderrPrint(
+                    "\n\x1b[33m[plan gate] ⚠️ Final answer rejected: plan has unfinished steps. Commanding execution of the remaining steps...\x1b[0m\n",
+                    .{},
+                );
+            }
+            if (loop.plan.getFinalAnswerBlockDirective(loop.alloc)) |directive| {
+                defer loop.alloc.free(directive);
+                try loop.history.addUser(directive);
+            }
+            return finalAnswerWatchdogTransition(.continue_loop);
+        },
+        .stall => {
+            loop.last_agent_decision = .fail_stalled;
+            loop.last_step_outcome = .protocol_failure;
+            loop.last_turn_outcome = .stalled;
+            if (loop.journal) |*j| {
+                j.recordEvent(loop.io, act_id, .plan_final_answer_blocked, "reason=action_loop_stalled") catch {};
+            }
+            if (!utils.isSubagent()) {
+                main.stderrPrint(
+                    "\n\x1b[31m[plan gate] ⛔ Plan still incomplete after {d} reinjections — stopping as STALLED, not completed.\x1b[0m\n",
+                    .{plan_integration_mod.final_answer_block_cap},
+                );
+            }
+            return finalAnswerWatchdogTransition(.exit_loop);
+        },
+        .allow => {},
+    }
+
     const watchdog_action = if (loop.config.prompt_enforcement_enabled)
         loop.plan.handleEndTurnWatchdog(loop.current_user_request, loop.hasRecentVerifiedMutation())
     else

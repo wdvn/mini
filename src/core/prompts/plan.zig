@@ -129,6 +129,16 @@ pub const post_compact_plan_header = "[Post-Compact Plan Context]\n";
 pub const plan_watchdog_directive_fmt =
     "[Plan Watchdog Directive]: You formulated an active implementation plan ('{s}') but ended your turn with descriptive text only without executing any tools. You MUST now proceed directly to executing Step 1 using tools (e.g. file_edit, bash, etc.). Do not return monologue or explanation without tool actions.";
 
+/// Injected when the harness rejects a final answer because the structured
+/// plan still has committed-but-unfinished steps. Format args:
+/// {d} = steps completed, {d} = total steps, {d} = remaining, {s} = plan summary.
+pub const plan_final_answer_blocked_fmt =
+    "[Plan Gate — Final Answer Rejected]: Your response tried to close the task, but the active plan ('{s}') is NOT finished: {d}/{d} steps done, {d} still pending.\n" ++
+    "A plan that is not done cannot be reported as completed. Do exactly this:\n" ++
+    "1. CONTINUE — execute the next pending step with a real tool call (file_edit/file_write/bash/etc.). Do not re-query schemas or re-read what you already have.\n" ++
+    "2. If the remaining step genuinely cannot be executed — say precisely which step, the root cause, what you already finished, and how to resume.\n" ++
+    "Do not repeat an identical tool call: its output is already in this conversation and cannot produce new information.";
+
 /// Header for plan drift report.
 pub const plan_drift_header = "[Plan Drift Detected]\n";
 

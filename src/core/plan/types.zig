@@ -47,6 +47,12 @@ pub fn parseStepStatus(str: []const u8) StepStatus {
 
 /// Plan lifecycle phase. `proposed` is the default for a freshly parsed plan;
 /// execution guidance is gated on `approved` (advisory).
+///
+/// Only `complete` may be presented to the user as "task done", and it is
+/// reachable from exactly one condition: every step finished *and* every
+/// required verification passed. Every other way a turn can end has its own
+/// terminal phase so a half-finished plan is never reported as complete
+/// (mini issue: "deliver_final_answer accepted while plan incomplete").
 pub const PlanPhase = enum {
     /// Parsed but not yet user-approved (default).
     proposed,
@@ -54,10 +60,21 @@ pub const PlanPhase = enum {
     approved,
     /// An approved step is currently in flight.
     executing,
-    /// All steps complete.
+    /// All steps complete and every required verification passed.
     complete,
     /// User rejected the plan.
     rejected,
+    /// Turn ended with work left (provider error, watchdog stop, action loop
+    /// cap, hard kill). Progress is preserved and the plan stays resumable.
+    incomplete,
+    /// Repeated reinjection failed to produce forward progress. Resumable but
+    /// flagged as stalled so the user sees *why* it stopped.
+    stalled,
+    /// A step failed unrecoverably; the rest of the plan cannot continue as
+    /// written without a fix or replan.
+    failed,
+    /// The user stopped the turn. Progress is preserved.
+    cancelled,
 };
 
 /// Parse PlanPhase from a string tag.
@@ -66,7 +83,21 @@ pub fn parsePlanPhase(str: []const u8) PlanPhase {
     if (std.mem.eql(u8, str, "executing")) return .executing;
     if (std.mem.eql(u8, str, "complete")) return .complete;
     if (std.mem.eql(u8, str, "rejected")) return .rejected;
+    if (std.mem.eql(u8, str, "incomplete")) return .incomplete;
+    if (std.mem.eql(u8, str, "stalled")) return .stalled;
+    if (std.mem.eql(u8, str, "failed")) return .failed;
+    if (std.mem.eql(u8, str, "cancelled")) return .cancelled;
     return .proposed;
+}
+
+/// True for phases that must never be resurrected by a later turn restore.
+/// `incomplete` / `stalled` are deliberately NOT terminal: their progress is
+/// still worth resuming.
+pub fn isTerminalPhase(phase: PlanPhase) bool {
+    return switch (phase) {
+        .complete, .rejected, .failed, .cancelled => true,
+        .proposed, .approved, .executing, .incomplete, .stalled => false,
+    };
 }
 
 /// Parse VerificationStatus from a string tag.
@@ -419,6 +450,36 @@ pub const Plan = struct {
             i += 1;
         }
         return true;
+    }
+
+    /// True when every step that declares a verification requirement has
+    /// actually passed it. A step without a `verification` block is exempt
+    /// (legacy tool_hint completion).
+    pub fn verificationSatisfied(self: *const Plan) bool {
+        var i: usize = 0;
+        while (i < self.steps.items.len) {
+            const step = self.steps.items[i];
+            if (step.verification != null and step.status == .completed and
+                step.verification_status != .passed)
+            {
+                return false;
+            }
+            i += 1;
+        }
+        return true;
+    }
+
+    /// The single honest definition of "this plan is done": all steps finished
+    /// (completed or skipped) AND every required verification passed. Anything
+    /// that writes `phase = .complete` must go through this.
+    pub fn isFullyDone(self: *const Plan) bool {
+        return self.isComplete() and self.verificationSatisfied();
+    }
+
+    /// True while the plan still has work that was committed to but not done.
+    pub fn hasPendingWork(self: *const Plan) bool {
+        if (self.steps.items.len == 0) return false;
+        return !self.isFullyDone();
     }
 
     /// Get count of completed steps.

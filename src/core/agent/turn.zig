@@ -1110,11 +1110,16 @@ pub fn executeTurnWorker(
         j.recordEvent(self.io, act_id, event, description) catch {};
     }
 
-    // Persist terminal completion for any active executing/approved plan so
-    // future turns or scheduled runs with the same prompt do not resurrect it.
-    if (outcome == .completed) {
-        self.plan.completeOnTurnEnd();
-    }
+    // Settle the open plan for *every* outcome, not just `.completed`.
+    //
+    // The previous code called `completeOnTurnEnd()` only when the turn ended
+    // `.completed`, and that function wrote `phase = complete` +
+    // `is_complete = true` unconditionally — which is exactly how a 1/3-step
+    // plan was persisted as complete while the user was told "Task completed".
+    // `settleOnTurnEnd` writes `.complete` only for a fully-done + verified
+    // plan; everything else lands in incomplete/stalled/failed/cancelled with
+    // honest `steps_completed`, and stays resumable.
+    self.plan.settleOnTurnEnd(outcome);
 
     self.coordinator.finishAct(act_id, outcome == .completed);
     self.coordinator.notifyTurnComplete();

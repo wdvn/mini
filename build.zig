@@ -250,11 +250,24 @@ pub fn build(b: *std.Build) void {
 
     // 1. Unit tests (src/main.zig)
     const pm_filter = b.option(bool, "pm-only", "filter to process_manager killJob test");
+    const unit_filter = b.option(
+        []const u8,
+        "unit-filter",
+        "Only run unit tests whose name contains this substring (e.g. -Dunit-filter=settleOnTurnEnd)",
+    );
     const unit_tests = b.addTest(.{
         .root_module = test_mod,
-        .filters = if (pm_filter orelse false) &.{"killJob terminates background descendants"} else &.{},
+        .filters = if (pm_filter orelse false)
+            &.{"killJob terminates background descendants"}
+        else if (unit_filter) |f|
+            &.{f}
+        else
+            &.{},
     });
     const run_tests = b.addRunArtifact(unit_tests);
+    // `test-unit` aggregates every suite, so debugging one filter would still
+    // build all of them. This narrow step runs only the `src/` unit binary.
+    const unit_only_step = b.step("test-unit-only", "Run only src/ unit tests (use -Dunit-filter=... to narrow)");
 
     // 2. Integration / Security testcases (testcases/test_codeact_security.zig)
     const testcase_tests = b.addTest(.{ .root_module = testcase_mod });
@@ -309,13 +322,13 @@ pub fn build(b: *std.Build) void {
         .{ .file = "test_openai_dual_protocol.zig", .link_qjs = true, .build_info = true },
         .{ .file = "test_parse.zig", .link_qjs = true, .build_info = true },
         .{ .file = "test_parse2.zig", .link_qjs = true, .build_info = true },
-        .{ .file = "test_plan_executor.zig", .link_qjs = true, .build_info = true },
-        .{ .file = "test_plan_integration.zig", .link_qjs = true, .build_info = true },
-        .{ .file = "test_plan_monitor.zig", .link_qjs = true, .build_info = true },
-        .{ .file = "test_plan_parser.zig", .link_qjs = true, .build_info = true },
-        .{ .file = "test_plan_prompt_format.zig", .link_qjs = true, .build_info = true },
-        .{ .file = "test_plan_rfc024_bench.zig", .link_qjs = true, .build_info = true },
-        .{ .file = "test_plan_store.zig", .link_qjs = true, .build_info = true },
+        .{ .file = "test_plan_executor.zig", .link_qjs = true, .build_info = true, .plan_step = true },
+        .{ .file = "test_plan_integration.zig", .link_qjs = true, .build_info = true, .plan_step = true },
+        .{ .file = "test_plan_monitor.zig", .link_qjs = true, .build_info = true, .plan_step = true },
+        .{ .file = "test_plan_parser.zig", .link_qjs = true, .build_info = true, .plan_step = true },
+        .{ .file = "test_plan_prompt_format.zig", .link_qjs = true, .build_info = true, .plan_step = true },
+        .{ .file = "test_plan_rfc024_bench.zig", .link_qjs = true, .build_info = true, .plan_step = true },
+        .{ .file = "test_plan_store.zig", .link_qjs = true, .build_info = true, .plan_step = true },
         .{ .file = "test_procedural_graph.zig", .link_qjs = true, .build_info = true },
         .{ .file = "test_process_parent_death.zig", .link_qjs = true, .build_info = true },
         .{ .file = "test_prompts_mod.zig", .link_qjs = true, .build_info = true },
@@ -345,6 +358,7 @@ pub fn build(b: *std.Build) void {
     }
 
     const test_metrics_step = b.step("test-metrics", "Run metrics store shadow-write tests only");
+    const test_plan_step = b.step("test-plan", "Run structured plan suites only (executor/integration/monitor/parser/store/prompt)");
 
     for (suites) |suite| {
         const artifact_step = buildSuite(b, .{
@@ -364,6 +378,7 @@ pub fn build(b: *std.Build) void {
             s.dependOn(artifact_step);
         }
         if (suite.metrics_step) test_metrics_step.dependOn(artifact_step);
+        if (suite.plan_step) test_plan_step.dependOn(artifact_step);
         if (!suite.skip_unit) unit_deps.append(b.allocator, artifact_step) catch @panic("OOM");
     }
 
@@ -403,6 +418,7 @@ pub fn build(b: *std.Build) void {
 
     // test-unit step: run unit tests and testcases only
     const test_unit_step = b.step("test-unit", "Run unit tests & testcases only (without E2E mock)");
+    unit_only_step.dependOn(&run_tests.step);
     for (unit_deps.items) |dep| test_unit_step.dependOn(dep);
 
     // 3. E2E tests with mock LLM server
@@ -457,6 +473,7 @@ const Suite = struct {
     build_info: bool = false,
     link_qjs: bool = false,
     metrics_step: bool = false,
+    plan_step: bool = false,
     inherit: bool = false,
     skip_unit: bool = false,
 };

@@ -419,14 +419,6 @@ pub const AgentLoop = struct {
     tool_cache: std.ArrayListUnmanaged(ToolCacheEntry) = .empty,
     /// 3D Procedural Map trajectory tracking for orbit detection and Checkpoint & Recap.
     turn_tool_trajectory: std.ArrayListUnmanaged([]u8) = .empty,
-    /// Consecutive identical tool call counter.
-    consecutive_dup_tool_count: usize = 0,
-    /// Consecutive read-only exploratory tool call counter.
-    consecutive_readonly_count: usize = 0,
-    /// Last detected loop reason.
-    last_loop_reason: LoopReason = .none,
-    /// Flag set when action loop circuit breaker trips to break out of agent loop.
-    action_loop_tripped: bool = false,
     /// Stop reason from the most recent LLM response (for journal debugging).
     last_stop_reason: ?[]const u8 = null,
     /// Track whether the most recent LLM response had no meaningful content (empty/whitespace only).
@@ -509,22 +501,6 @@ pub const AgentLoop = struct {
         name: []u8,
         args_hash: u64,
         result: []u8,
-    };
-
-    pub const LoopReason = enum {
-        none,
-        identical_repeat,
-        window_repeat,
-        macro_cycle_2,
-        macro_cycle_3,
-        readonly_budget,
-        orbit_cycle,
-    };
-
-    pub const LoopCheckResult = enum {
-        allow,
-        warn,
-        trip,
     };
 
     pub const Error = error{
@@ -697,7 +673,7 @@ fn initWatchdog(alloc: Allocator, io: std.Io, coordinator: *act_queue.ActCoordin
             .act_timeout_secs = config.act_timeout_secs,
             .recap_interval_acts = config.watchdog_recap_interval,
             .poll_interval_ms = config.watchdog_interval_ms,
-            .verbose_stderr = config.action_loop_display,
+            .verbose_stderr = true,
             .prompt_enforcement_enabled = config.prompt_enforcement_enabled,
         });
         watchdog.interrupt_fn = &watchdogInterruptHandler;
@@ -880,9 +856,6 @@ fn initWatchdog(alloc: Allocator, io: std.Io, coordinator: *act_queue.ActCoordin
     pub const isReadOnlyTool = agent_loop_monitor.isReadOnlyTool;
     pub const isMutatingTool = agent_loop_monitor.isMutatingTool;
     pub const isExploratoryToolCall = agent_loop_monitor.isExploratoryToolCall;
-    pub const MacroCycle = agent_loop_monitor.MacroCycle;
-    pub const detectMacroCycle = agent_loop_monitor.detectMacroCycle;
-    pub const checkActionLoop = agent_loop_monitor.checkActionLoop;
     pub const clearTurnToolRecords = agent_loop_monitor.clearTurnToolRecords;
     pub const deinitTurnToolRecords = agent_loop_monitor.deinitTurnToolRecords;
     pub const clearToolCache = agent_loop_monitor.clearToolCache;
@@ -2544,382 +2517,9 @@ test "agent - convertXmlToolTagsToJs" {
     try std.testing.expect(std.mem.indexOf(u8, js.?, "mini.glob") != null);
 }
 
-test "agent - checkActionLoop consecutive identical tool calls" {
-    const alloc = std.testing.allocator;
-    var cfg: config_mod.Config = undefined;
-    cfg.action_loop_consecutive_cap = 3;
-    cfg.action_loop_window_cap = 4;
-    cfg.action_loop_readonly_warn_cap = 5;
-    cfg.action_loop_readonly_trip_cap = 10;
-    cfg.action_loop_macro_cycle_cap = 2;
-    cfg.action_loop_orbit_cap = 2;
-
-    var agent: AgentLoop = undefined;
-    agent.alloc = alloc;
-    agent.config = &cfg;
-    agent.turn_tool_records = .empty;
-    agent.tool_cache = .empty;
-    agent.turn_tool_trajectory = .empty;
-    agent.consecutive_dup_tool_count = 0;
-    agent.consecutive_readonly_count = 0;
-    agent.last_loop_reason = .none;
-    agent.action_loop_tripped = false;
-    defer agent.deinitTurnToolRecords();
-
-    // Call 1: first time -> allow
-    const res1 = try agent.checkActionLoop("bash", "{\"command\":\"ls -la\"}");
-    try std.testing.expectEqual(AgentLoop.LoopCheckResult.allow, res1);
-    try std.testing.expectEqual(@as(usize, 1), agent.consecutive_dup_tool_count);
-    try std.testing.expect(!agent.action_loop_tripped);
-
-    // Call 2: second consecutive identical call -> warn
-    const res2 = try agent.checkActionLoop("bash", "{\"command\":\"ls -la\"}");
-    try std.testing.expectEqual(AgentLoop.LoopCheckResult.warn, res2);
-    try std.testing.expectEqual(@as(usize, 2), agent.consecutive_dup_tool_count);
-    try std.testing.expect(!agent.action_loop_tripped);
-
-    // Call 3: third consecutive identical call -> trip circuit breaker!
-    const res3 = try agent.checkActionLoop("bash", "{\"command\":\"ls -la\"}");
-    try std.testing.expectEqual(AgentLoop.LoopCheckResult.trip, res3);
-    try std.testing.expectEqual(@as(usize, 3), agent.consecutive_dup_tool_count);
-    try std.testing.expect(agent.action_loop_tripped);
-}
-
-test "agent - checkActionLoop different commands reset consecutive count" {
-    const alloc = std.testing.allocator;
-    var cfg: config_mod.Config = undefined;
-    cfg.action_loop_consecutive_cap = 3;
-    cfg.action_loop_window_cap = 4;
-    cfg.action_loop_readonly_warn_cap = 5;
-    cfg.action_loop_readonly_trip_cap = 10;
-    cfg.action_loop_macro_cycle_cap = 2;
-    cfg.action_loop_orbit_cap = 2;
-
-    var agent: AgentLoop = undefined;
-    agent.alloc = alloc;
-    agent.config = &cfg;
-    agent.turn_tool_records = .empty;
-    agent.tool_cache = .empty;
-    agent.turn_tool_trajectory = .empty;
-    agent.consecutive_dup_tool_count = 0;
-    agent.consecutive_readonly_count = 0;
-    agent.last_loop_reason = .none;
-    agent.action_loop_tripped = false;
-    defer agent.deinitTurnToolRecords();
-
-    // Call 1
-    _ = try agent.checkActionLoop("file_read", "{\"path\":\"a.txt\"}");
-    try std.testing.expectEqual(@as(usize, 1), agent.consecutive_dup_tool_count);
-
-    // Call 2: different command
-    const res = try agent.checkActionLoop("file_read", "{\"path\":\"b.txt\"}");
-    try std.testing.expectEqual(AgentLoop.LoopCheckResult.allow, res);
-    try std.testing.expectEqual(@as(usize, 1), agent.consecutive_dup_tool_count);
-    try std.testing.expect(!agent.action_loop_tripped);
-}
-
-test "agent - checkActionLoop windowed repetition detection" {
-    const alloc = std.testing.allocator;
-    var cfg: config_mod.Config = undefined;
-    cfg.action_loop_consecutive_cap = 3;
-    cfg.action_loop_window_cap = 4;
-    cfg.action_loop_readonly_warn_cap = 5;
-    cfg.action_loop_readonly_trip_cap = 10;
-    cfg.action_loop_macro_cycle_cap = 2;
-    cfg.action_loop_orbit_cap = 2;
-
-    var agent: AgentLoop = undefined;
-    agent.alloc = alloc;
-    agent.config = &cfg;
-    agent.turn_tool_records = .empty;
-    agent.tool_cache = .empty;
-    agent.turn_tool_trajectory = .empty;
-    agent.consecutive_dup_tool_count = 0;
-    agent.consecutive_readonly_count = 0;
-    agent.last_loop_reason = .none;
-    agent.action_loop_tripped = false;
-    defer agent.deinitTurnToolRecords();
-
-    // Alternating calls with same tool name ("bash"): A, B, A, B, A, B, A
-    _ = try agent.checkActionLoop("bash", "{\"command\":\"cat SKILL.md\"}");
-    _ = try agent.checkActionLoop("bash", "{\"command\":\"ls\"}");
-    _ = try agent.checkActionLoop("bash", "{\"command\":\"cat SKILL.md\"}");
-    _ = try agent.checkActionLoop("bash", "{\"command\":\"ls\"}");
-
-    // A3 -> 3rd occurrence in sliding window -> warn!
-    const res_a3 = try agent.checkActionLoop("bash", "{\"command\":\"cat SKILL.md\"}");
-    try std.testing.expectEqual(AgentLoop.LoopCheckResult.warn, res_a3);
-
-    // B3 -> 3rd occurrence in sliding window -> warn!
-    const res_b3 = try agent.checkActionLoop("bash", "{\"command\":\"ls\"}");
-    try std.testing.expectEqual(AgentLoop.LoopCheckResult.warn, res_b3);
-
-    // A4 -> 4th occurrence in sliding window -> trip!
-    const res_a4 = try agent.checkActionLoop("bash", "{\"command\":\"cat SKILL.md\"}");
-    try std.testing.expectEqual(AgentLoop.LoopCheckResult.trip, res_a4);
-    try std.testing.expect(agent.action_loop_tripped);
-}
-
-test "agent - checkActionLoop 2-cycle alternating tool names detection" {
-    const alloc = std.testing.allocator;
-    var cfg: config_mod.Config = undefined;
-    cfg.action_loop_consecutive_cap = 5;
-    cfg.action_loop_window_cap = 8;
-    cfg.action_loop_readonly_warn_cap = 10;
-    cfg.action_loop_readonly_trip_cap = 20;
-    cfg.action_loop_macro_cycle_cap = 2;
-    cfg.action_loop_orbit_cap = 4;
-
-    var agent: AgentLoop = undefined;
-    agent.alloc = alloc;
-    agent.config = &cfg;
-    agent.turn_tool_records = .empty;
-    agent.tool_cache = .empty;
-    agent.turn_tool_trajectory = .empty;
-    agent.consecutive_dup_tool_count = 0;
-    agent.consecutive_readonly_count = 0;
-    agent.last_loop_reason = .none;
-    agent.action_loop_tripped = false;
-    defer agent.deinitTurnToolRecords();
-
-    // Sequence: grep(q1) -> bash(c1) -> grep(q2) -> bash(c2)
-    // Note: parameters are DIFFERENT so argument hashes never repeat!
-    _ = try agent.checkActionLoop("grep", "{\"query\":\"fn foo\"}");
-    _ = try agent.checkActionLoop("bash", "{\"command\":\"zig build test\"}");
-    _ = try agent.checkActionLoop("grep", "{\"query\":\"fn bar\"}");
-
-    // 4th step: 2 full cycles of [grep, bash] -> warn!
-    const res4 = try agent.checkActionLoop("bash", "{\"command\":\"zig build run\"}");
-    try std.testing.expectEqual(AgentLoop.LoopCheckResult.warn, res4);
-    try std.testing.expectEqual(AgentLoop.LoopReason.macro_cycle_2, agent.last_loop_reason);
-    try std.testing.expect(!agent.action_loop_tripped);
-
-    // Cycle 3: grep(q3) -> bash(c3)
-    _ = try agent.checkActionLoop("grep", "{\"query\":\"fn baz\"}");
-    const res6 = try agent.checkActionLoop("bash", "{\"command\":\"zig build test\"}");
-    // 3 full cycles of alternating tools -> trip!
-    try std.testing.expectEqual(AgentLoop.LoopCheckResult.trip, res6);
-    try std.testing.expectEqual(AgentLoop.LoopReason.macro_cycle_2, agent.last_loop_reason);
-    try std.testing.expect(agent.action_loop_tripped);
-}
-
-test "agent - checkActionLoop 3-cycle macro sequence detection" {
-    const alloc = std.testing.allocator;
-    var cfg: config_mod.Config = undefined;
-    cfg.action_loop_consecutive_cap = 5;
-    cfg.action_loop_window_cap = 8;
-    cfg.action_loop_readonly_warn_cap = 10;
-    cfg.action_loop_readonly_trip_cap = 20;
-    cfg.action_loop_macro_cycle_cap = 2;
-    cfg.action_loop_orbit_cap = 4;
-
-    var agent: AgentLoop = undefined;
-    agent.alloc = alloc;
-    agent.config = &cfg;
-    agent.turn_tool_records = .empty;
-    agent.tool_cache = .empty;
-    agent.turn_tool_trajectory = .empty;
-    agent.consecutive_dup_tool_count = 0;
-    agent.consecutive_readonly_count = 0;
-    agent.last_loop_reason = .none;
-    agent.action_loop_tripped = false;
-    defer agent.deinitTurnToolRecords();
-
-    // Real-world scenario from session 63448:
-    // Cycle 1: bash -> grep -> file_read
-    _ = try agent.checkActionLoop("bash", "{\"command\":\"zig build test\"}");
-    _ = try agent.checkActionLoop("grep", "{\"query\":\"TurnRenderer\"}");
-    _ = try agent.checkActionLoop("file_read", "{\"path\":\"src/ui/chat_stream.zig\"}");
-
-    // Cycle 2: bash -> grep -> file_read (distinct query & path arguments)
-    _ = try agent.checkActionLoop("bash", "{\"command\":\"zig build test-unit\"}");
-    _ = try agent.checkActionLoop("grep", "{\"query\":\"deduplication\"}");
-
-    // 6th step: completes 2 full cycles of [bash, grep, file_read] -> warn!
-    const res6 = try agent.checkActionLoop("file_read", "{\"path\":\"testcases/test_backend.zig\"}");
-    try std.testing.expectEqual(AgentLoop.LoopCheckResult.warn, res6);
-    try std.testing.expectEqual(AgentLoop.LoopReason.macro_cycle_3, agent.last_loop_reason);
-    try std.testing.expect(!agent.action_loop_tripped);
-
-    // Cycle 3: bash -> grep -> file_read
-    _ = try agent.checkActionLoop("bash", "{\"command\":\"./test_run\"}");
-    _ = try agent.checkActionLoop("grep", "{\"query\":\"assert\"}");
-    const res9 = try agent.checkActionLoop("file_read", "{\"path\":\"src/main.zig\"}");
-    // 3 full cycles -> trip circuit breaker!
-    try std.testing.expectEqual(AgentLoop.LoopCheckResult.trip, res9);
-    try std.testing.expectEqual(AgentLoop.LoopReason.macro_cycle_3, agent.last_loop_reason);
-    try std.testing.expect(agent.action_loop_tripped);
-}
-
-test "agent - checkActionLoop read-only exploratory budget and mutation reset" {
-    const alloc = std.testing.allocator;
-    var cfg: config_mod.Config = undefined;
-    cfg.action_loop_consecutive_cap = 5;
-    cfg.action_loop_window_cap = 8;
-    cfg.action_loop_readonly_warn_cap = 3;
-    cfg.action_loop_readonly_trip_cap = 5;
-    cfg.action_loop_macro_cycle_cap = 4;
-    cfg.action_loop_orbit_cap = 4;
-
-    var agent: AgentLoop = undefined;
-    agent.alloc = alloc;
-    agent.config = &cfg;
-    agent.turn_tool_records = .empty;
-    agent.tool_cache = .empty;
-    agent.turn_tool_trajectory = .empty;
-    agent.consecutive_dup_tool_count = 0;
-    agent.consecutive_readonly_count = 0;
-    agent.last_loop_reason = .none;
-    agent.action_loop_tripped = false;
-    defer agent.deinitTurnToolRecords();
-
-    // Read 1: allow
-    _ = try agent.checkActionLoop("file_read", "{\"path\":\"a.txt\"}");
-    try std.testing.expectEqual(@as(usize, 1), agent.consecutive_readonly_count);
-
-    // Read 2: allow
-    _ = try agent.checkActionLoop("grep", "{\"query\":\"foo\"}");
-    try std.testing.expectEqual(@as(usize, 2), agent.consecutive_readonly_count);
-
-    // Read 3: hits readonly_warn_cap (3) -> warn!
-    const res3 = try agent.checkActionLoop("glob", "{\"pattern\":\"*.zig\"}");
-    try std.testing.expectEqual(AgentLoop.LoopCheckResult.warn, res3);
-    try std.testing.expectEqual(AgentLoop.LoopReason.readonly_budget, agent.last_loop_reason);
-    try std.testing.expectEqual(@as(usize, 3), agent.consecutive_readonly_count);
-    try std.testing.expect(!agent.action_loop_tripped);
-
-    // Mutating action: file_edit -> resets consecutive_readonly_count to 0!
-    const res_edit = try agent.checkActionLoop("file_edit", "{\"path\":\"a.txt\"}");
-    try std.testing.expectEqual(AgentLoop.LoopCheckResult.allow, res_edit);
-    try std.testing.expectEqual(@as(usize, 0), agent.consecutive_readonly_count);
-
-    // Read-only counter increments again
-    _ = try agent.checkActionLoop("file_read", "{\"path\":\"b.txt\"}");
-    _ = try agent.checkActionLoop("grep", "{\"query\":\"bar\"}");
-    _ = try agent.checkActionLoop("glob", "{\"pattern\":\"*.zig\"}");
-    // 4th read-only tool in a row -> hits readonly_warn_cap (3), below readonly_trip_cap (5) -> warn only
-    const res_warn = try agent.checkActionLoop("list_dir", "{\"path\":\"src\"}");
-    try std.testing.expectEqual(AgentLoop.LoopCheckResult.warn, res_warn);
-    try std.testing.expectEqual(AgentLoop.LoopReason.readonly_budget, agent.last_loop_reason);
-    try std.testing.expect(!agent.action_loop_tripped);
-
-    // 5th read-only tool in a row -> hits readonly_trip_cap (5) -> trips circuit breaker (#59)!
-    const res_trip = try agent.checkActionLoop("session_diagnostics", "{}");
-    try std.testing.expectEqual(AgentLoop.LoopCheckResult.trip, res_trip);
-    try std.testing.expectEqual(AgentLoop.LoopReason.readonly_budget, agent.last_loop_reason);
-    try std.testing.expect(agent.action_loop_tripped);
-
-    // Non-readonly action (e.g. bash test command) resets consecutive_readonly_count to 0!
-    agent.action_loop_tripped = false;
-    const res_bash = try agent.checkActionLoop("bash", "{\"command\":\"zig build test\"}");
-    try std.testing.expectEqual(AgentLoop.LoopCheckResult.allow, res_bash);
-    try std.testing.expectEqual(@as(usize, 0), agent.consecutive_readonly_count);
-}
-
-test "agent - checkActionLoop 3D procedural map orbit detection and checkpoint trip" {
-    const alloc = std.testing.allocator;
-    var cfg: config_mod.Config = undefined;
-    cfg.action_loop_consecutive_cap = 10;
-    cfg.action_loop_window_cap = 10;
-    cfg.action_loop_readonly_warn_cap = 10;
-    cfg.action_loop_readonly_trip_cap = 20;
-    cfg.action_loop_macro_cycle_cap = 5;
-    cfg.action_loop_orbit_cap = 2;
-
-    var agent: AgentLoop = undefined;
-    agent.alloc = alloc;
-    agent.config = &cfg;
-    agent.turn_tool_records = .empty;
-    agent.tool_cache = .empty;
-    agent.turn_tool_trajectory = .empty;
-    agent.consecutive_dup_tool_count = 0;
-    agent.consecutive_readonly_count = 0;
-    agent.last_loop_reason = .none;
-    agent.action_loop_tripped = false;
-    defer agent.deinitTurnToolRecords();
-
-    // Orbit 1: bash -> grep -> file_read
-    _ = try agent.checkActionLoop("bash", "{\"command\":\"zig build test\"}");
-    _ = try agent.checkActionLoop("grep", "{\"query\":\"foo\"}");
-    _ = try agent.checkActionLoop("file_read", "{\"path\":\"a.zig\"}");
-
-    // Orbit 1 closes: bash (matches bash 3 steps ago) -> orbit detected (rev 1) -> warn!
-    const res_orbit1 = try agent.checkActionLoop("bash", "{\"command\":\"zig build test-unit\"}");
-    try std.testing.expectEqual(AgentLoop.LoopCheckResult.warn, res_orbit1);
-    try std.testing.expectEqual(AgentLoop.LoopReason.orbit_cycle, agent.last_loop_reason);
-    try std.testing.expect(!agent.action_loop_tripped);
-
-    // Orbit 2 continues: grep -> file_read
-    _ = try agent.checkActionLoop("grep", "{\"query\":\"bar\"}");
-    _ = try agent.checkActionLoop("file_read", "{\"path\":\"b.zig\"}");
-
-    // Orbit 2 closes: bash -> revolutions = 2 reaches action_loop_orbit_cap (2) -> trip!
-    const res_orbit2 = try agent.checkActionLoop("bash", "{\"command\":\"zig build test\"}");
-    try std.testing.expectEqual(AgentLoop.LoopCheckResult.trip, res_orbit2);
-    try std.testing.expectEqual(AgentLoop.LoopReason.orbit_cycle, agent.last_loop_reason);
-    try std.testing.expect(agent.action_loop_tripped);
-}
-
-test "agent - action loop recovery via plan and execute" {
-    const alloc = std.testing.allocator;
-    var cfg: config_mod.Config = undefined;
-    cfg.action_loop_consecutive_cap = 2;
-    cfg.action_loop_window_cap = 10;
-    cfg.action_loop_readonly_warn_cap = 10;
-    cfg.action_loop_readonly_trip_cap = 20;
-    cfg.action_loop_macro_cycle_cap = 5;
-    cfg.action_loop_orbit_cap = 5;
-
-    var agent: AgentLoop = undefined;
-    agent.alloc = alloc;
-    agent.config = &cfg;
-    agent.turn_tool_records = .empty;
-    agent.tool_cache = .empty;
-    agent.turn_tool_trajectory = .empty;
-    agent.consecutive_dup_tool_count = 0;
-    agent.consecutive_readonly_count = 0;
-    agent.last_loop_reason = .none;
-    agent.action_loop_tripped = false;
-    agent.plan = .{ .alloc = alloc };
-    defer agent.deinitTurnToolRecords();
-
-    // Call 1: first time
-    _ = try agent.checkActionLoop("bash", "{\"command\":\"ls\"}");
-    try std.testing.expectEqual(@as(usize, 0), agent.plan.loop_plan_retries);
-
-    // Call 2: reaches cap -> trip
-    const res = try agent.checkActionLoop("bash", "{\"command\":\"ls\"}");
-    try std.testing.expectEqual(AgentLoop.LoopCheckResult.trip, res);
-    try std.testing.expect(agent.action_loop_tripped);
-
-    // Simulate recovery logic in executeTools:
-    // First trip: request plan & execution instead of halting
-    if (agent.plan.loop_plan_retries < 2) {
-        agent.plan.loop_plan_retries += 1;
-        agent.plan.plan_execution_pending = true;
-        agent.action_loop_tripped = false; // Turn continues!
-        agent.consecutive_dup_tool_count = 0;
-    }
-    try std.testing.expectEqual(@as(usize, 1), agent.plan.loop_plan_retries);
-    try std.testing.expect(agent.plan.plan_execution_pending);
-    try std.testing.expect(!agent.action_loop_tripped);
-
-    // Model executes mutation tool (file_edit) -> recovery succeeds!
-    agent.plan.loop_plan_retries = 0;
-    agent.plan.plan_execution_pending = false;
-    try std.testing.expectEqual(@as(usize, 0), agent.plan.loop_plan_retries);
-    try std.testing.expect(!agent.plan.plan_execution_pending);
-}
-
 test "agent - plan watchdog enforcement and procrastination intercept" {
     const alloc = std.testing.allocator;
     var cfg: config_mod.Config = undefined;
-    cfg.action_loop_consecutive_cap = 5;
-    cfg.action_loop_window_cap = 8;
-    cfg.action_loop_readonly_warn_cap = 5;
-    cfg.action_loop_readonly_trip_cap = 10;
-    cfg.action_loop_macro_cycle_cap = 4;
-    cfg.action_loop_orbit_cap = 4;
 
     var agent: AgentLoop = undefined;
     agent.alloc = alloc;
@@ -2927,10 +2527,6 @@ test "agent - plan watchdog enforcement and procrastination intercept" {
     agent.turn_tool_records = .empty;
     agent.tool_cache = .empty;
     agent.turn_tool_trajectory = .empty;
-    agent.consecutive_dup_tool_count = 0;
-    agent.consecutive_readonly_count = 0;
-    agent.last_loop_reason = .none;
-    agent.action_loop_tripped = false;
     agent.plan = .{ .alloc = alloc, .enable_structured_planning = false };
     agent.current_user_request = null;
     defer agent.deinitTurnToolRecords();

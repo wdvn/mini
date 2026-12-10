@@ -21,17 +21,7 @@ pub const skills_guidance_header = system.skills_guidance_header;
 
 // loop.zig re-exports
 pub const advisory_note_strong = loop.advisory_note_strong;
-pub const advisory_note_soft = loop.advisory_note_soft;
-pub const loop_checkpoint_readonly_budget_fmt = loop.loop_checkpoint_readonly_budget_fmt;
-pub const loop_checkpoint_dup_tool_fmt = loop.loop_checkpoint_dup_tool_fmt;
-pub const loop_halt_fmt = loop.loop_halt_fmt;
-pub const loop_warning_orbit = loop.loop_warning_orbit;
-pub const loop_warning_readonly_fmt = loop.loop_warning_readonly_fmt;
-pub const loop_warning_dup_tool_fmt = loop.loop_warning_dup_tool_fmt;
-pub const codeact_checkpoint = loop.codeact_checkpoint;
 pub const empty_response_advisory = loop.empty_response_advisory;
-pub const loop_checkpoint_header = loop.loop_checkpoint_header;
-pub const loop_checkpoint_orbit_waypoint_fmt = loop.loop_checkpoint_orbit_waypoint_fmt;
 
 // watchdog.zig re-exports
 pub const watchdog_recap_fmt = watchdog.watchdog_recap_fmt;
@@ -86,11 +76,9 @@ pub const post_compact_skills_prefix = memory.post_compact_skills_prefix;
 
 // recovery.zig re-exports
 pub const codeact_system_error_fmt = recovery.codeact_system_error_fmt;
-pub const codeact_system_intervention = recovery.codeact_system_intervention;
 pub const codeact_js_error_header = recovery.codeact_js_error_header;
 pub const codeact_js_consecutive_errors_notice = recovery.codeact_js_consecutive_errors_notice;
 pub const codeact_js_retry_prompt = recovery.codeact_js_retry_prompt;
-pub const codeact_cached_result_fmt = recovery.codeact_cached_result_fmt;
 pub const thinking_tail_hint_fmt = recovery.thinking_tail_hint_fmt;
 pub const recovery_advisory_thinking_only = recovery.recovery_advisory_thinking_only;
 pub const recovery_advisory_empty_response = recovery.recovery_advisory_empty_response;
@@ -128,7 +116,7 @@ test "prompts: modular subpackages and symbols are accessible" {
 
     // 2. Verify submodule declarations
     try testing.expect(system.default_system_prompt.len > 0);
-    try testing.expect(loop.loop_checkpoint_header.len > 0);
+    try testing.expect(loop.empty_response_advisory.len > 0);
     try testing.expect(watchdog.watchdog_no_tools_traj.len > 0);
     try testing.expect(plan.plan_drift_header.len > 0);
     try testing.expect(memory.pg_orbit_break_directive.len > 0);
@@ -136,7 +124,7 @@ test "prompts: modular subpackages and symbols are accessible" {
 
     // 3. Verify backward-compatible re-exports
     try testing.expectEqualStrings(system.default_system_prompt, default_system_prompt);
-    try testing.expectEqualStrings(loop.loop_checkpoint_header, loop_checkpoint_header);
+    try testing.expectEqualStrings(loop.empty_response_advisory, empty_response_advisory);
     try testing.expectEqualStrings(watchdog.watchdog_no_tools_traj, watchdog_no_tools_traj);
     try testing.expectEqualStrings(plan.plan_drift_header, plan_drift_header);
     try testing.expectEqualStrings(memory.pg_orbit_break_directive, pg_orbit_break_directive);

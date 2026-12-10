@@ -237,57 +237,6 @@ fn segmentIsExploratory(seg: []const u8) bool {
     return stage_idx > 0 or s.len > 0;
 }
 
-pub const MacroCycle = struct {
-    period: usize,
-    repetitions: usize,
-};
-
-/// Detects repeating patterns in tool name sequence:
-/// - 2-cycle: [A, B, A, B] (period = 2)
-/// - 3-cycle: [A, B, C, A, B, C] (period = 3)
-pub fn detectMacroCycle(records: []const AgentLoop.ToolCallRecord, current_name: []const u8) ?MacroCycle {
-    const len = records.len;
-    // Check period 2: [A, B, A, B]
-    if (len >= 3) {
-        const b = current_name;
-        const a = records[len - 1].name;
-        if (!std.mem.eql(u8, a, b)) {
-            if (std.mem.eql(u8, records[len - 2].name, b) and std.mem.eql(u8, records[len - 3].name, a)) {
-                var reps: usize = 2;
-                if (len >= 5 and std.mem.eql(u8, records[len - 4].name, b) and std.mem.eql(u8, records[len - 5].name, a)) {
-                    reps = 3;
-                }
-                return .{ .period = 2, .repetitions = reps };
-            }
-        }
-    }
-
-    // Check period 3: [A, B, C, A, B, C]
-    if (len >= 5) {
-        const c = current_name;
-        const b = records[len - 1].name;
-        const a = records[len - 2].name;
-        if (!std.mem.eql(u8, a, b) and !std.mem.eql(u8, b, c) and !std.mem.eql(u8, a, c)) {
-            if (std.mem.eql(u8, records[len - 3].name, c) and
-                std.mem.eql(u8, records[len - 4].name, b) and
-                std.mem.eql(u8, records[len - 5].name, a))
-            {
-                var reps: usize = 2;
-                if (len >= 8 and
-                    std.mem.eql(u8, records[len - 6].name, c) and
-                    std.mem.eql(u8, records[len - 7].name, b) and
-                    std.mem.eql(u8, records[len - 8].name, a))
-                {
-                    reps = 3;
-                }
-                return .{ .period = 3, .repetitions = reps };
-            }
-        }
-    }
-
-    return null;
-}
-
 /// Gate 2: true when the most recent tool call this turn was a
 /// mutating tool (file write/edit) and the act did not fail — indicating
 /// the last mutation was verified successful, so a text-only turn is a
@@ -303,38 +252,11 @@ pub fn hasRecentVerifiedMutation(self: *AgentLoop) bool {
         std.mem.startsWith(u8, last, "write");
 }
 
-/// Records tool invocation into turn records and trajectory history, returning sliding window occurrences.
-fn recordToolCallHistory(self: *AgentLoop, tool_name: []const u8, input_json: []const u8, args_hash: u64) !usize {
+/// Records tool invocation into turn records and trajectory history.
+fn recordToolCallHistory(self: *AgentLoop, tool_name: []const u8, input_json: []const u8, args_hash: u64) !void {
     // PSEUDOCODE:
-    // 1. Update read-only counter (read-only tools AND read-only bash commands)
-    // 2. Update consecutive duplicate counter
-    // 3. Count occurrences in sliding window (max 10 recent items)
-    // 4. Append to turn records (cap 16) and trajectory (cap 32)
-    if (isExploratoryToolCall(tool_name, input_json)) {
-        self.consecutive_readonly_count += 1;
-    } else {
-        self.consecutive_readonly_count = 0;
-    }
-
-    if (self.turn_tool_records.items.len > 0) {
-        const last = self.turn_tool_records.items[self.turn_tool_records.items.len - 1];
-        if (std.mem.eql(u8, last.name, tool_name) and last.args_hash == args_hash) {
-            self.consecutive_dup_tool_count += 1;
-        } else {
-            self.consecutive_dup_tool_count = 1;
-        }
-    } else {
-        self.consecutive_dup_tool_count = 1;
-    }
-
-    var window_count: usize = 1;
-    const window_size = @min(self.turn_tool_records.items.len, 10);
-    const start_idx = self.turn_tool_records.items.len - window_size;
-    for (self.turn_tool_records.items[start_idx..]) |rec| {
-        if (std.mem.eql(u8, rec.name, tool_name) and rec.args_hash == args_hash) {
-            window_count += 1;
-        }
-    }
+    // 1. Append to turn records (cap 16) and trajectory (cap 32)
+    _ = input_json;
 
     if (self.turn_tool_records.items.len >= 16) {
         const oldest = self.turn_tool_records.orderedRemove(0);
@@ -351,103 +273,6 @@ fn recordToolCallHistory(self: *AgentLoop, tool_name: []const u8, input_json: []
     const dup_traj = try self.alloc.dupe(u8, tool_name);
     errdefer self.alloc.free(dup_traj);
     try self.turn_tool_trajectory.append(self.alloc, dup_traj);
-
-    return window_count;
-}
-
-/// Evaluates circuit-breaker trip thresholds across repetitions, macro-cycles, and orbits.
-fn evaluateLoopTrip(
-    self: *AgentLoop,
-    window_count: usize,
-    macro_cycle: ?MacroCycle,
-    traj_orbit: ?graph_store_mod.PGraphStore.OrbitInfo,
-) bool {
-    // PSEUDOCODE: Check consecutive or window caps -> macro-cycle >= 3 -> orbit >= orbit_cap
-    if (self.consecutive_dup_tool_count >= self.config.action_loop_consecutive_cap or
-        window_count >= self.config.action_loop_window_cap)
-    {
-        self.action_loop_tripped = true;
-        self.last_loop_reason = if (self.consecutive_dup_tool_count >= self.config.action_loop_consecutive_cap)
-            .identical_repeat
-        else
-            .window_repeat;
-        return true;
-    }
-    if (macro_cycle) |mc| {
-        if (mc.repetitions >= 3) {
-            self.action_loop_tripped = true;
-            self.last_loop_reason = if (mc.period == 2) .macro_cycle_2 else .macro_cycle_3;
-            return true;
-        }
-    }
-    if (traj_orbit) |orbit| {
-        if (orbit.revolutions >= self.config.action_loop_orbit_cap) {
-            self.action_loop_tripped = true;
-            self.last_loop_reason = .orbit_cycle;
-            return true;
-        }
-    }
-    if (self.config.action_loop_readonly_trip_cap > 0 and
-        self.consecutive_readonly_count >= self.config.action_loop_readonly_trip_cap)
-    {
-        self.action_loop_tripped = true;
-        self.last_loop_reason = .readonly_budget;
-        return true;
-    }
-    return false;
-}
-
-/// Evaluates warning thresholds across repetitions, macro-cycles, orbits, and read-only budgets.
-fn evaluateLoopWarn(
-    self: *AgentLoop,
-    window_count: usize,
-    macro_cycle: ?MacroCycle,
-    traj_orbit: ?graph_store_mod.PGraphStore.OrbitInfo,
-) bool {
-    // PSEUDOCODE: Check consecutive >= 2 or window >= 3 -> macro-cycle cap -> orbit >= 1 -> readonly warn cap
-    if (self.consecutive_dup_tool_count >= 2 or window_count >= 3) {
-        self.last_loop_reason = if (self.consecutive_dup_tool_count >= 2) .identical_repeat else .window_repeat;
-        return true;
-    }
-    if (macro_cycle) |mc| {
-        if (mc.repetitions >= self.config.action_loop_macro_cycle_cap) {
-            self.last_loop_reason = if (mc.period == 2) .macro_cycle_2 else .macro_cycle_3;
-            return true;
-        }
-    }
-    if (traj_orbit) |orbit| {
-        if (orbit.revolutions >= 1) {
-            self.last_loop_reason = .orbit_cycle;
-            return true;
-        }
-    }
-    if (self.consecutive_readonly_count >= self.config.action_loop_readonly_warn_cap) {
-        self.last_loop_reason = .readonly_budget;
-        return true;
-    }
-    return false;
-}
-
-/// Evaluates whether a tool call constitutes an action loop (consecutive identical, sliding window repeat,
-/// macro-cycle alternating sequence, or read-only exploratory budget exceeded).
-pub fn checkActionLoop(self: *AgentLoop, tool_name: []const u8, input_json: []const u8) !AgentLoop.LoopCheckResult {
-    // PSEUDOCODE:
-    // 1. Hash trimmed arguments and record tool call telemetry
-    // 2. Detect macro-cycles and 3D trajectory orbits
-    // 3. Early-return .trip if circuit breaker trips
-    // 4. Early-return .warn if warning threshold met
-    // 5. Otherwise return .allow
-    const trimmed = std.mem.trim(u8, input_json, " \t\r\n");
-    const args_hash = fuzzyArgsHash(trimmed);
-    const macro_cycle = detectMacroCycle(self.turn_tool_records.items, tool_name);
-    const window_count = try recordToolCallHistory(self, tool_name, input_json, args_hash);
-    const traj_orbit = graph_store_mod.PGraphStore.detectTrajectoryOrbit(self.turn_tool_trajectory.items, tool_name);
-
-    if (evaluateLoopTrip(self, window_count, macro_cycle, traj_orbit)) return .trip;
-    if (evaluateLoopWarn(self, window_count, macro_cycle, traj_orbit)) return .warn;
-
-    self.last_loop_reason = .none;
-    return .allow;
 }
 
 pub fn clearTurnToolRecords(self: *AgentLoop) void {
@@ -460,9 +285,6 @@ pub fn clearTurnToolRecords(self: *AgentLoop) void {
         self.alloc.free(t);
     }
     self.turn_tool_trajectory.clearRetainingCapacity();
-    self.consecutive_dup_tool_count = 0;
-    self.consecutive_readonly_count = 0;
-    self.last_loop_reason = .none;
 }
 
 pub fn deinitTurnToolRecords(self: *AgentLoop) void {
@@ -560,46 +382,4 @@ test "loop_monitor: isExploratoryToolCall detects read-only bash commands with p
     try std.testing.expect(!isExploratoryToolCall("bash", "{\"command\":\"cd /repo && zig build test\"}"));
     try std.testing.expect(!isExploratoryToolCall("bash", "{\"command\":\"cd /repo && sed -n '1,10p' a.gd && zig build\"}"));
     try std.testing.expect(!isExploratoryToolCall("file_edit", "{\"path\":\"a.gd\"}"));
-}
-
-test "loop_monitor: readonly_budget trips on repeated read-only bash commands and resets on file_edit" {
-    const alloc = std.testing.allocator;
-    const config_mod = @import("../config.zig");
-    var cfg: config_mod.Config = undefined;
-    cfg.action_loop_consecutive_cap = 10;
-    cfg.action_loop_window_cap = 10;
-    cfg.action_loop_readonly_warn_cap = 2;
-    cfg.action_loop_readonly_trip_cap = 3;
-    cfg.action_loop_macro_cycle_cap = 5;
-    cfg.action_loop_orbit_cap = 5;
-
-    var agent: AgentLoop = undefined;
-    agent.alloc = alloc;
-    agent.config = &cfg;
-    agent.pg_store = null;
-    agent.turn_tool_records = .empty;
-    agent.tool_cache = .empty;
-    agent.turn_tool_trajectory = .empty;
-    agent.consecutive_dup_tool_count = 0;
-    agent.consecutive_readonly_count = 0;
-    agent.action_loop_tripped = false;
-    agent.last_loop_reason = .none;
-    defer deinitTurnToolRecords(&agent);
-
-    try std.testing.expectEqual(AgentLoop.LoopCheckResult.allow, try checkActionLoop(&agent, "bash", "{\"command\":\"cd /repo && sed -n '1,20p' a.gd\"}"));
-    try std.testing.expectEqual(@as(usize, 1), agent.consecutive_readonly_count);
-
-    try std.testing.expectEqual(AgentLoop.LoopCheckResult.warn, try checkActionLoop(&agent, "bash", "{\"command\":\"cd /repo && grep -n foo b.gd\"}"));
-    try std.testing.expectEqual(@as(usize, 2), agent.consecutive_readonly_count);
-
-    // Mutating call resets counter.
-    try std.testing.expectEqual(AgentLoop.LoopCheckResult.allow, try checkActionLoop(&agent, "file_edit", "{\"path\":\"a.gd\",\"old_string\":\"x\",\"new_string\":\"y\"}"));
-    try std.testing.expectEqual(@as(usize, 0), agent.consecutive_readonly_count);
-
-    // Three consecutive read-only bash calls trip readonly_budget.
-    _ = try checkActionLoop(&agent, "bash", "{\"command\":\"cd /repo && head -n 30 c.gd\"}");
-    _ = try checkActionLoop(&agent, "bash", "{\"command\":\"cd /repo && tail -n 30 d.gd\"}");
-    const trip_res = try checkActionLoop(&agent, "bash", "{\"command\":\"cd /repo && cat e.gd\"}");
-    try std.testing.expectEqual(AgentLoop.LoopCheckResult.trip, trip_res);
-    try std.testing.expectEqual(AgentLoop.LoopReason.readonly_budget, agent.last_loop_reason);
 }

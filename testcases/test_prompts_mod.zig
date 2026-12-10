@@ -24,7 +24,7 @@ test "prompts: modular subpackages and symbols are accessible" {
 
     // 2. Verify submodule declarations
     try testing.expect(prompts_mod.system.default_system_prompt.len > 0);
-    try testing.expect(prompts_mod.loop.loop_checkpoint_header.len > 0);
+    try testing.expect(prompts_mod.loop.empty_response_advisory.len > 0);
     try testing.expect(prompts_mod.watchdog.watchdog_no_tools_traj.len > 0);
     try testing.expect(prompts_mod.plan.plan_drift_header.len > 0);
     try testing.expect(prompts_mod.memory.pg_orbit_break_directive.len > 0);
@@ -32,7 +32,7 @@ test "prompts: modular subpackages and symbols are accessible" {
 
     // 3. Verify backward-compatible re-exports on router
     try testing.expectEqualStrings(prompts_mod.system.default_system_prompt, prompts_mod.default_system_prompt);
-    try testing.expectEqualStrings(prompts_mod.loop.loop_checkpoint_header, prompts_mod.loop_checkpoint_header);
+    try testing.expectEqualStrings(prompts_mod.loop.empty_response_advisory, prompts_mod.empty_response_advisory);
     try testing.expectEqualStrings(prompts_mod.watchdog.watchdog_no_tools_traj, prompts_mod.watchdog_no_tools_traj);
     try testing.expectEqualStrings(prompts_mod.plan.plan_drift_header, prompts_mod.plan_drift_header);
     try testing.expectEqualStrings(prompts_mod.memory.pg_orbit_break_directive, prompts_mod.pg_orbit_break_directive);

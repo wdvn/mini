@@ -150,13 +150,6 @@ pub const LoopAndExecutionSettings = struct {
     max_tokens: u32,
     budget_max_tokens: usize,
     history_enabled: bool,
-    action_loop_consecutive_cap: usize,
-    action_loop_window_cap: usize,
-    action_loop_readonly_warn_cap: usize,
-    action_loop_readonly_trip_cap: usize,
-    action_loop_macro_cycle_cap: usize,
-    action_loop_orbit_cap: usize,
-    action_loop_display: bool,
     // Layer 1 clearing
     clearing_enabled: bool,
     clearing_trigger_tokens: u64,
@@ -188,10 +181,6 @@ pub fn resolveLoopAndExecutionSettings(env_map: *const std.process.Environ.Map) 
         const v = env_map.get("MINI_NO_HISTORY") orelse break :blk true;
         break :blk !std.mem.eql(u8, v, "1");
     };
-    const loop_disp = blk: {
-        const v = env_map.get("MINI_ACTION_LOOP_DISPLAY") orelse "1";
-        break :blk !std.mem.eql(u8, v, "0") and !std.mem.eql(u8, v, "false");
-    };
 
     return .{
         // Default ON (layered context proposal §13 rollout); only an explicit "0"/"false" disables.
@@ -221,13 +210,6 @@ pub fn resolveLoopAndExecutionSettings(env_map: *const std.process.Environ.Map) 
         .max_tokens = if (env_map.get("MINI_MAX_TOKENS")) |s| std.fmt.parseInt(u32, s, 10) catch 24000 else 24000,
         .budget_max_tokens = if (env_map.get("MINI_BUDGET_MAX_TOKENS")) |s| std.fmt.parseInt(usize, s, 10) catch 10_000_000 else 10_000_000,
         .history_enabled = hist_en,
-        .action_loop_consecutive_cap = if (env_map.get("MINI_LOOP_CONSECUTIVE_CAP")) |s| std.fmt.parseInt(usize, s, 10) catch 3 else 3,
-        .action_loop_window_cap = if (env_map.get("MINI_LOOP_WINDOW_CAP")) |s| std.fmt.parseInt(usize, s, 10) catch 4 else 4,
-        .action_loop_readonly_warn_cap = if (env_map.get("MINI_LOOP_READONLY_WARN")) |s| std.fmt.parseInt(usize, s, 10) catch 5 else 5,
-        .action_loop_readonly_trip_cap = if (env_map.get("MINI_LOOP_READONLY_TRIP")) |s| std.fmt.parseInt(usize, s, 10) catch 10 else 10,
-        .action_loop_macro_cycle_cap = if (env_map.get("MINI_LOOP_MACRO_CYCLE_CAP")) |s| std.fmt.parseInt(usize, s, 10) catch 2 else 2,
-        .action_loop_orbit_cap = if (env_map.get("MINI_LOOP_ORBIT_CAP")) |s| std.fmt.parseInt(usize, s, 10) catch 2 else 2,
-        .action_loop_display = loop_disp,
     };
 }
 
@@ -425,13 +407,6 @@ pub fn applyLoopAndSessionToConfig(
     cfg.max_tokens = l.max_tokens;
     cfg.budget_max_tokens = l.budget_max_tokens;
     cfg.history_enabled = l.history_enabled;
-    cfg.action_loop_consecutive_cap = l.action_loop_consecutive_cap;
-    cfg.action_loop_window_cap = l.action_loop_window_cap;
-    cfg.action_loop_readonly_warn_cap = l.action_loop_readonly_warn_cap;
-    cfg.action_loop_readonly_trip_cap = l.action_loop_readonly_trip_cap;
-    cfg.action_loop_macro_cycle_cap = l.action_loop_macro_cycle_cap;
-    cfg.action_loop_orbit_cap = l.action_loop_orbit_cap;
-    cfg.action_loop_display = l.action_loop_display;
     cfg.clearing_enabled = l.clearing_enabled;
     cfg.clearing_trigger_tokens = l.clearing_trigger_tokens;
     cfg.clearing_threshold_ratio = l.clearing_threshold_ratio;

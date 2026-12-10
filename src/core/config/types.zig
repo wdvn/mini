@@ -193,21 +193,6 @@ pub const Config = struct {
     // Budget Limits
     budget_max_tokens: usize,
 
-    // Execution & Action Loop Limits
-    /// Maximum consecutive identical tool calls before circuit breaker trips (default: 3).
-    action_loop_consecutive_cap: usize = 3,
-    /// Maximum occurrences of identical tool call within sliding window before circuit breaker trips (default: 4).
-    action_loop_window_cap: usize = 4,
-    /// Maximum consecutive read-only exploratory actions before warning (default: 5).
-    action_loop_readonly_warn_cap: usize = 5,
-    /// Maximum consecutive read-only exploratory actions before tripping circuit breaker (default: 10).
-    action_loop_readonly_trip_cap: usize = 10,
-    /// Macro-cycle repetition threshold for alternating tools before tripping circuit breaker (default: 2).
-    action_loop_macro_cycle_cap: usize = 2,
-    /// 3D procedural map orbit repetition threshold before tripping action loop circuit breaker (default: 2).
-    action_loop_orbit_cap: usize = 2,
-    /// Whether to display action loop detection messages to stderr/REPL (default: true). Set MINI_ACTION_LOOP_DISPLAY=0 to suppress.
-    action_loop_display: bool = true,
 
     // MCP
     /// Path to mcp.json file. Null = default ~/.mini/mcp.json.
@@ -358,14 +343,6 @@ pub const JsonConfig = struct {
     clearing_exclude_tools: ?[]const u8 = null,
     // Budget Limits
     budget_max_tokens: ?usize = null,
-    // Execution & Action Loop Limits
-    action_loop_consecutive_cap: ?usize = null,
-    action_loop_window_cap: ?usize = null,
-    action_loop_readonly_warn_cap: ?usize = null,
-    action_loop_readonly_trip_cap: ?usize = null,
-    action_loop_macro_cycle_cap: ?usize = null,
-    action_loop_orbit_cap: ?usize = null,
-    action_loop_display: ?bool = null,
     // MCP
     mcp_config: ?[]const u8 = null,
     // History

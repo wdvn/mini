@@ -19,17 +19,7 @@ pub const skills_guidance_header = root.skills_guidance_header;
 
 // loop re-exports
 pub const advisory_note_strong = root.advisory_note_strong;
-pub const advisory_note_soft = root.advisory_note_soft;
-pub const loop_checkpoint_readonly_budget_fmt = root.loop_checkpoint_readonly_budget_fmt;
-pub const loop_checkpoint_dup_tool_fmt = root.loop_checkpoint_dup_tool_fmt;
-pub const loop_halt_fmt = root.loop_halt_fmt;
-pub const loop_warning_orbit = root.loop_warning_orbit;
-pub const loop_warning_readonly_fmt = root.loop_warning_readonly_fmt;
-pub const loop_warning_dup_tool_fmt = root.loop_warning_dup_tool_fmt;
-pub const codeact_checkpoint = root.codeact_checkpoint;
 pub const empty_response_advisory = root.empty_response_advisory;
-pub const loop_checkpoint_header = root.loop_checkpoint_header;
-pub const loop_checkpoint_orbit_waypoint_fmt = root.loop_checkpoint_orbit_waypoint_fmt;
 
 // watchdog re-exports
 pub const watchdog_recap_fmt = root.watchdog_recap_fmt;
@@ -84,11 +74,9 @@ pub const post_compact_skills_prefix = root.post_compact_skills_prefix;
 
 // recovery re-exports
 pub const codeact_system_error_fmt = root.codeact_system_error_fmt;
-pub const codeact_system_intervention = root.codeact_system_intervention;
 pub const codeact_js_error_header = root.codeact_js_error_header;
 pub const codeact_js_consecutive_errors_notice = root.codeact_js_consecutive_errors_notice;
 pub const codeact_js_retry_prompt = root.codeact_js_retry_prompt;
-pub const codeact_cached_result_fmt = root.codeact_cached_result_fmt;
 pub const thinking_tail_hint_fmt = root.thinking_tail_hint_fmt;
 pub const recovery_advisory_thinking_only = root.recovery_advisory_thinking_only;
 pub const recovery_advisory_empty_response = root.recovery_advisory_empty_response;

@@ -13,10 +13,6 @@ pub const codeact_system_error_fmt =
     "[CodeAct System Error]: {s} — the CodeAct VM failed to execute the script.\n" ++
     "✅ Required next action: inspect the error, fix the script (syntax, unsupported API, or bad arguments), and run a corrected version. If the VM cannot run the task, switch to standard tool calling.";
 
-/// CodeAct system intervention message when action loop persists after replanning.
-pub const codeact_system_intervention =
-    "[CodeAct System Intervention]: Action loop persisted after multiple replanning attempts. Halting execution. Synthesize your findings and answer the user now.";
-
 /// Header for CodeAct JavaScript error report.
 pub const codeact_js_error_header = "[CodeAct JavaScript Error]\n";
 
@@ -27,11 +23,6 @@ pub const codeact_js_consecutive_errors_notice =
 /// Prompt instructing the model to retry after JavaScript error.
 pub const codeact_js_retry_prompt =
     "Please analyze the error and retry by outputting corrected JavaScript code inside ```js ... ``` block.\n";
-
-/// Template for duplicate CodeAct script serving cached result.
-/// Format args: {s} = cached output.
-pub const codeact_cached_result_fmt =
-    "[duplicate: identical CodeAct script already executed this turn — cached output below]\n{s}";
 
 // ---------------------------------------------------------------------------
 // Response recovery & continuation prompts

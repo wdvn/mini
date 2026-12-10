@@ -65,114 +65,6 @@ pub fn closeOrphanedToolUses(self: *AgentLoop, response: *const proto.Response) 
     }
 }
 
-pub fn formatLoopCheckpointMessage(
-    self: *AgentLoop,
-    tu: proto.ToolUse,
-    trip_reason_str: []const u8,
-) ![]u8 {
-    return switch (self.last_loop_reason) {
-        .orbit_cycle, .macro_cycle_2, .macro_cycle_3 => blk: {
-            var mbw = utils.BufWriter.init(self.alloc);
-            errdefer mbw.deinit();
-            try mbw.writeAll(prompts_mod.loop_checkpoint_header);
-            try mbw.print(prompts_mod.loop_checkpoint_orbit_waypoint_fmt, .{trip_reason_str});
-            try mbw.writeAll("🗺️ Trajectory Scouted: ");
-            for (self.turn_tool_trajectory.items, 0..) |tn, i| {
-                if (i > 0) try mbw.writeAll(" → ");
-                const desc = desc_blk: {
-                    if (self.pg_store) |pg| {
-                        if (pg.matchNode(tn)) |nid| break :desc_blk pg.graph.nodes.items[nid].desc;
-                    }
-                    break :desc_blk "";
-                };
-                try mbw.print("`{s}`", .{tn});
-                if (desc.len > 0) try mbw.print(" [{s}]", .{desc});
-            }
-            try mbw.writeAll("\n⚠️ Exploration has circled in place without forward progress (ΔZ = 0).\n");
-            try mbw.writeAll("Consider a different approach for the next step if appropriate.\n");
-            break :blk try mbw.toOwnedSlice();
-        },
-        .readonly_budget => try std.fmt.allocPrint(
-            self.alloc,
-            prompts_mod.loop_checkpoint_readonly_budget_fmt,
-            .{self.consecutive_readonly_count},
-        ),
-        else => try std.fmt.allocPrint(
-            self.alloc,
-            prompts_mod.loop_checkpoint_dup_tool_fmt,
-            .{ tu.name, tu.name },
-        ),
-    };
-}
-
-/// Formats action loop trip advisory message and sets checkpoint/halt state.
-pub fn handleActionLoopTripMessage(
-    self: *AgentLoop,
-    act_id: usize,
-    tu: proto.ToolUse,
-    trip_reason_str: []const u8,
-) ![]u8 {
-    // PSEUDOCODE:
-    // 1. If retries < 2: increment retries, set checkpoint, format trajectory recap
-    // 2. Else: print halt message, mark tripped, format halt message
-    if (self.plan.loop_plan_retries < 2) {
-        self.plan.loop_plan_retries += 1;
-        self.plan.plan_execution_pending = true;
-        main.stderrPrint(
-            "\n\x1b[33m[agent] ⚠️ Action loop detected: {s}. Requesting model to formulate plan and execute next step.\x1b[0m\n",
-            .{trip_reason_str},
-        );
-        if (main.ui_repl.current_renderer) |r| {
-            r.ensureNewline();
-            r.write(" \x1b[33m[Action Loop Checkpoint: Requesting Plan & Execution]\x1b[0m\n");
-        }
-        if (self.journal) |*j| {
-            j.recordEvent(self.io, act_id, .checkpoint_created, "Action loop detected - requesting plan & execution") catch {};
-        }
-        self.action_loop_tripped = false;
-        self.consecutive_dup_tool_count = 0;
-        self.clearTurnToolRecords();
-        return formatLoopCheckpointMessage(self, tu, trip_reason_str);
-    } else {
-        main.stderrPrint(
-            "\n\x1b[33m[agent] ⚠️ Action loop persisted after replanning attempts: {s}. Halting turn.\x1b[0m\n",
-            .{trip_reason_str},
-        );
-        if (main.ui_repl.current_renderer) |r| {
-            r.ensureNewline();
-            r.write(" \x1b[33m[Action loop persisted: halting turn]\x1b[0m\n");
-        }
-        self.action_loop_tripped = true;
-        return try std.fmt.allocPrint(
-            self.alloc,
-            prompts_mod.loop_halt_fmt,
-            .{trip_reason_str},
-        );
-    }
-}
-
-/// Constructs warning advisory suffix if loop monitor flagged a repetition warning.
-pub fn getLoopWarningSuffix(self: *AgentLoop, tool_name: []const u8) ?[]u8 {
-    // PSEUDOCODE: Format warning text depending on last_loop_reason
-    return switch (self.last_loop_reason) {
-        .orbit_cycle, .macro_cycle_2, .macro_cycle_3 => std.fmt.allocPrint(
-            self.alloc,
-            prompts_mod.loop_warning_orbit,
-            .{},
-        ) catch null,
-        .readonly_budget => std.fmt.allocPrint(
-            self.alloc,
-            prompts_mod.loop_warning_readonly_fmt,
-            .{self.consecutive_readonly_count},
-        ) catch null,
-        else => std.fmt.allocPrint(
-            self.alloc,
-            prompts_mod.loop_warning_dup_tool_fmt,
-            .{tool_name},
-        ) catch null,
-    };
-}
-
 /// Renders tool execution start to interactive REPL or fallback stderr.
 pub fn renderToolInvocationStart(self: *AgentLoop, act_id: usize, tu: proto.ToolUse) void {
     // PSEUDOCODE: Update coordinator status and display starting indicator
@@ -360,7 +252,6 @@ pub fn postProcessToolResult(
     act_id: usize,
     tu: proto.ToolUse,
     result: []const u8,
-    warn_suffix: ?[]const u8,
     is_err: bool,
     results: *ArrayList(proto.ToolResult),
     allocated_strings: *ArrayList([]u8),
@@ -374,13 +265,8 @@ pub fn postProcessToolResult(
         break :blk t;
     } else null;
     const truncated: []const u8 = truncated_owned orelse result;
-    const final_content = if (warn_suffix) |ws| blk: {
-        const merged = try std.fmt.allocPrint(self.alloc, "{s}{s}", .{ truncated, ws });
-        try allocated_strings.append(self.alloc, merged);
-        break :blk merged;
-    } else truncated;
 
-    try results.append(self.alloc, .{ .tool_use_id = tu.id, .content = final_content, .is_error = is_err });
+    try results.append(self.alloc, .{ .tool_use_id = tu.id, .content = truncated, .is_error = is_err });
     if (!is_err and loop_monitor.isReadOnlyTool(tu.name)) {
         self.storeToolCache(tu.name, loop_monitor.fuzzyArgsHash(tu.input_json), truncated) catch {};
     }
@@ -403,7 +289,6 @@ pub fn executeSingleTool(
     self: *AgentLoop,
     act_id: usize,
     tu: proto.ToolUse,
-    warn_suffix: ?[]const u8,
     results: *ArrayList(proto.ToolResult),
     allocated_strings: *ArrayList([]u8),
     any_tool_err: *bool,
@@ -445,7 +330,7 @@ pub fn executeSingleTool(
     }
     try allocated_strings.append(self.alloc, result);
 
-    try postProcessToolResult(self, act_id, tu, result, warn_suffix, is_err, results, allocated_strings);
+    try postProcessToolResult(self, act_id, tu, result, is_err, results, allocated_strings);
 
     const end_tool_ms = utils.milliTimestamp();
     const dur_ms = if (end_tool_ms >= start_tool_ms) @as(u64, @intCast(end_tool_ms - start_tool_ms)) else 0;
@@ -479,7 +364,7 @@ pub fn recordToolResultsToHistory(self: *AgentLoop, results: []const proto.ToolR
     }
 }
 
-/// Evaluates loop trip and dispatches single tool execution, returning duration and whether loop tripped.
+/// Dispatches single tool execution, returning duration and whether the loop should break.
 pub fn dispatchSingleToolUse(
     self: *AgentLoop,
     act_id: usize,
@@ -488,30 +373,7 @@ pub fn dispatchSingleToolUse(
     allocated_strings: *ArrayList([]u8),
     any_tool_err: *bool,
 ) !struct { dur_ms: u64, should_break: bool } {
-    // PSEUDOCODE:
-    // 1. Always evaluate the action-loop circuit breaker regardless of prompt_enforcement_enabled (#59).
-    // 2. Trip immediately on .trip; gate only the soft prompt warning suffix on prompt_enforcement_enabled.
-    const loop_check = self.checkActionLoop(tu.name, tu.input_json) catch .allow;
-    if (loop_check == .trip) {
-        const trip_reason_str = switch (self.last_loop_reason) {
-            .macro_cycle_2 => "alternating tool loop (A ↔ B) repeated",
-            .macro_cycle_3 => "3-step tool cycle (A → B → C) repeated",
-            .orbit_cycle => "closed orbit in 3D procedural map repeated",
-            .readonly_budget => "read-only exploratory budget exceeded without code mutation",
-            else => "called repeatedly with identical parameters",
-        };
-        const trip_msg = try handleActionLoopTripMessage(self, act_id, tu, trip_reason_str);
-        try allocated_strings.append(self.alloc, trip_msg);
-        try results.append(self.alloc, .{ .tool_use_id = tu.id, .content = trip_msg, .is_error = true });
-        return .{ .dur_ms = 0, .should_break = true };
-    }
-
-    const warn_suffix: ?[]u8 = if (loop_check == .warn and self.config.prompt_enforcement_enabled)
-        getLoopWarningSuffix(self, tu.name)
-    else
-        null;
-    defer if (warn_suffix) |w| self.alloc.free(w);
-
+    // PSEUDOCODE: dispatch a single tool execution and report duration.
     // Legacy-plan cleanup: a plain detected plan commitment is dropped as soon
     // as a non-exploratory tool runs (the commitment is honoured by acting).
     // A *structured* plan must survive this — its lifecycle is owned by
@@ -524,7 +386,7 @@ pub fn dispatchSingleToolUse(
         self.plan.clearPlan();
     }
 
-    const dur = try executeSingleTool(self, act_id, tu, warn_suffix, results, allocated_strings, any_tool_err);
+    const dur = try executeSingleTool(self, act_id, tu, results, allocated_strings, any_tool_err);
     return .{ .dur_ms = dur, .should_break = false };
 }
 

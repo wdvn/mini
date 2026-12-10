@@ -404,44 +404,6 @@ pub fn scanResponseContent(loop: *AgentLoop, response: *const proto.Response, wa
     return has_tool_use_blocks;
 }
 
-/// Executes a CodeAct JavaScript script in QuickJS engine with loop protection and output formatting.
-fn handleCodeActLoopTrip(loop: *AgentLoop, act_id: usize) !StepResult {
-    if (loop.plan.loop_plan_retries < 2) {
-        loop.plan.loop_plan_retries += 1;
-        loop.plan.plan_execution_pending = true;
-        if (loop.config.action_loop_display) {
-            main.stderrPrint(
-                "\n\x1b[33m[agent] ⚠️ Action loop detected: identical CodeAct script repeated without progress. Requesting model to formulate plan and execute next step.\x1b[0m\n",
-                .{},
-            );
-        }
-        if (main.ui_repl.current_renderer) |r| {
-            r.ensureNewline();
-            r.write(" \x1b[33m[Action Loop Detected: Requesting Plan & Execution]\x1b[0m\n");
-        }
-        if (loop.journal) |*j| {
-            j.recordEvent(loop.io, act_id, .checkpoint_created, "CodeAct action loop - requesting plan & execution") catch {};
-        }
-        const trip_msg = prompts_mod.codeact_checkpoint;
-        try loop.history.addUser(trip_msg);
-        loop.action_loop_tripped = false;
-        loop.consecutive_dup_tool_count = 0;
-        loop.last_step_outcome = .actions_executed;
-        return proto.ActTransition{ .next_act = {} };
-    } else {
-        main.stderrPrint(
-            "\n\x1b[33m[agent] ⚠️ Action loop persisted after replanning attempts: identical CodeAct script repeated. Halting loop.\x1b[0m\n",
-            .{},
-        );
-        const trip_msg = prompts_mod.codeact_system_intervention;
-        try loop.history.addUser(trip_msg);
-        loop.action_loop_tripped = true;
-        loop.last_step_outcome = .protocol_failure;
-        loop.last_turn_outcome = .stalled;
-        return proto.ActTransition{ .stall = .action_loop };
-    }
-}
-
 fn handleCodeActEvalError(
     loop: *AgentLoop,
     act_id: usize,
@@ -578,35 +540,6 @@ pub fn executeCodeActBlock(
     response: *const proto.Response,
     js_code: []const u8,
 ) !StepResult {
-    // Circuit breaker always runs regardless of prompt_enforcement_enabled (#59).
-    const js_loop_check = loop.checkActionLoop("codeact", js_code) catch .allow;
-    if (js_loop_check == .trip) {
-        return handleCodeActLoopTrip(loop, act_id);
-    }
-
-    // PSEUDOCODE: On .warn (identical script repeated this turn), serve cached
-    // output instead of re-running the script a second time.
-    if (js_loop_check == .warn) {
-        const cache_hash = agent_loop_monitor.fuzzyArgsHash(js_code);
-        if (loop.lookupToolCache("codeact", cache_hash)) |cached| {
-            if (main.ui_repl.current_renderer) |r| {
-                r.startTool("codeact", "{}");
-                r.finishTool("codeact", cached, false, 0, null, null);
-            } else {
-                main.stderrPrint("\x1b[33m[duplicate codeact: serving cached result]\x1b[0m\n", .{});
-            }
-            const note = try std.fmt.allocPrint(
-                loop.alloc,
-                prompts_mod.codeact_cached_result_fmt,
-                .{cached},
-            );
-            defer loop.alloc.free(note);
-            try loop.history.addUser(note);
-            loop.last_step_outcome = .actions_executed;
-            return proto.ActTransition{ .next_act = {} };
-        }
-    }
-
     notifyCodeActExecution(loop, js_code);
     const start_codeact_ms: u64 = @as(u64, @intCast(utils.milliTimestamp()));
 
@@ -635,8 +568,6 @@ pub fn executeCodeActBlock(
     if (signals.isInterrupted()) return error.Interrupted;
 
     if (!res.is_error) {
-        // Cache output so an identical script replayed this turn can be served
-        // from cache instead of re-executed (see .warn handling above).
         loop.storeToolCache("codeact", agent_loop_monitor.fuzzyArgsHash(js_code), if (res.return_value_json) |ret| ret else res.stdout) catch {};
         return handleCodeActSuccess(loop, res, dur_ms);
     } else {
@@ -1066,10 +997,6 @@ fn handleToolUseStop(
             .duration_ms = exec_summary.total_dur_ms,
         });
         main.stderrPrint("\n", .{});
-        if (loop.action_loop_tripped) {
-            loop.last_turn_outcome = .stalled;
-            return .exit_stalled;
-        }
         return .continue_loop;
     }
     loop.logActDebug(act_id, input_msgs_count, tool_defs, response, null, .{ .exec_type = "none" });
@@ -1106,9 +1033,6 @@ fn handleStreamAbortedStop(
             .is_error = exec_summary.any_tool_err,
             .duration_ms = exec_summary.total_dur_ms,
         });
-        if (loop.action_loop_tripped) {
-            return .exit_loop;
-        }
         return .continue_loop;
     }
     if (response.content.items.len == 0) {
@@ -1327,11 +1251,6 @@ fn executeNativeToolCalling(
         .duration_ms = exec_summary.total_dur_ms,
     });
     main.stderrPrint("\n", .{});
-    if (self.action_loop_tripped) {
-        self.last_step_outcome = .protocol_failure;
-        self.last_turn_outcome = .stalled;
-        return proto.ActTransition{ .stall = .action_loop };
-    }
     self.last_step_outcome = .actions_executed;
     return proto.ActTransition{ .next_act = {} };
 }

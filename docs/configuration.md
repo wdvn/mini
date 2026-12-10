@@ -105,9 +105,7 @@ Projects can define a `.agent/config.json` to lock in repository-specific settin
   "memact_enabled": true,
   "memact_top_k": 8,
   "enable_structured_planning": true,
-  "plan_drift_detection": true,
-  "action_loop_consecutive_cap": 3,
-  "action_loop_readonly_trip_cap": 10
+  "plan_drift_detection": true
 }
 ```
 
@@ -214,19 +212,7 @@ Every key in `config.json` maps 1:1 to an environment variable. The **JSON Key**
 | `MINI_MEMACT_PG_W` | `memact_pg_w` | Integer | `3` | Window size ($W$) of recent trajectory acts evaluated for graph localization. |
 | `MINI_MEMACT_PG_AUTO_POPULATE` | `memact_pg_auto_populate` | Boolean | `1` | Automatically learn and persist frequent tool transitions ($N \ge 3$) across sessions. |
 
-### 2.6. Action Loop Circuit Breaker
-
-| Variable | JSON Key | Type | Default | Description |
-|---|---|---|---|---|
-| `MINI_LOOP_CONSECUTIVE_CAP` | `action_loop_consecutive_cap` | Integer | `3` | Maximum consecutive identical tool calls before circuit breaker trips. |
-| `MINI_LOOP_WINDOW_CAP` | `action_loop_window_cap` | Integer | `4` | Maximum identical tool calls within a sliding window before tripping. |
-| `MINI_LOOP_READONLY_WARN` | `action_loop_readonly_warn_cap` | Integer | `5` | Consecutive exploratory/read-only actions (including read-only `bash` commands) before a warning advisory is logged. |
-| `MINI_LOOP_READONLY_TRIP` | `action_loop_readonly_trip_cap` | Integer | `10` | Consecutive exploratory/read-only actions (including read-only `bash` commands such as `cd ... && cat/sed/grep/git diff`) before tripping the `readonly_budget` breaker. |
-| `MINI_LOOP_MACRO_CYCLE_CAP` | `action_loop_macro_cycle_cap` | Integer | `2` | Repetition threshold for alternating macro-tool cycles. |
-| `MINI_LOOP_ORBIT_CAP` | `action_loop_orbit_cap` | Integer | `2` | Repetition threshold for orbiting (A→B→A→B) tool sequences. |
-| `MINI_ACTION_LOOP_DISPLAY` | `action_loop_display` | Boolean | `1` | Set `0` to suppress action loop warnings from terminal output. |
-
-### 2.7. Structured Planning System
+### 2.6. Structured Planning System
 
 | Variable | JSON Key | Type | Default | Description |
 |---|---|---|---|---|
@@ -241,7 +227,7 @@ Every key in `config.json` maps 1:1 to an environment variable. The **JSON Key**
 | `MINI_PLAN_REVIEW_GATE` | `plan_review_gate` | Boolean | `0` | Set `1` to mandate a two-stage code review after subagent execution. |
 | `MINI_POST_COMPACT_REINJECT` | `post_compact_reinject` | Boolean | `1` | Set `0` to skip re-injecting the active plan after context compaction. |
 
-### 2.8. Durable Tasks, Sessions & Journaling
+### 2.7. Durable Tasks, Sessions & Journaling
 
 | Variable | JSON Key | Type | Default | Description |
 |---|---|---|---|---|
@@ -254,7 +240,7 @@ Every key in `config.json` maps 1:1 to an environment variable. The **JSON Key**
 | `MINI_WATCHDOG_RECAP_INTERVAL` | `watchdog_recap_interval` | Integer | `10` | Number of acts between watchdog recap summaries. |
 | `MINI_WATCHDOG_INTERVAL_MS` | `watchdog_interval_ms` | Integer | `200` | Watchdog poll interval in milliseconds. |
 
-### 2.9. Vision Input (Image Attachments)
+### 2.8. Vision Input (Image Attachments)
 
 > Note: Built-in image/video generation settings (`MINI_IMAGE_GEN_*`, `MINI_VIDEO_GEN_*`, `MINI_MEDIA_OUTPUT_DIR`) were removed; extensible media generation is delegated to external MCP servers (`~/.mini/mcp.json`).
 
@@ -264,7 +250,7 @@ Every key in `config.json` maps 1:1 to an environment variable. The **JSON Key**
 | `MINI_IMAGE_INPUT_MAX_PER_TURN` | `image_input_max_per_turn` | Integer | `5` | Maximum image attachments parsed/attached in a single turn. |
 | `MINI_IMAGE_INPUT_MAX_BYTES` | `image_input_max_bytes` | Integer | `10485760` | Maximum file size for input images (default: 10 MB). |
 
-### 2.10. Observability & Lifecycle Hooks
+### 2.9. Observability & Lifecycle Hooks
 
 | Variable | JSON Key | Type | Default | Description |
 |---|---|---|---|---|
@@ -272,7 +258,7 @@ Every key in `config.json` maps 1:1 to an environment variable. The **JSON Key**
 | `MINI_HOOKS_CONFIG` | `hooks_config_path` | Path | — | Path to a structured `hooks.json` configuration file. |
 | `MINI_MCP_CONFIG` | `mcp_config` | Path | `~/.mini/mcp.json` | Path to Model Context Protocol server configuration file. |
 
-### 2.11. JSON Keys Without an Environment Variable
+### 2.10. JSON Keys Without an Environment Variable
 
 A few `config.json` fields are intentionally JSON-only, because a single environment variable cannot express them (aliases handled by a resolver, or nested provider data):
 

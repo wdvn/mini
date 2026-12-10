@@ -733,20 +733,6 @@ fn printConfig(agent: *agent_mod.AgentLoop) void {
         break :blk "auto";
     };
 
-    var caps_buf: [96]u8 = undefined;
-    const caps_str = std.fmt.bufPrint(
-        &caps_buf,
-        "consec {d}, window {d}, macro {d}, orbit {d}, readonly {d}/{d}",
-        .{
-            agent.config.action_loop_consecutive_cap,
-            agent.config.action_loop_window_cap,
-            agent.config.action_loop_macro_cycle_cap,
-            agent.config.action_loop_orbit_cap,
-            agent.config.action_loop_readonly_warn_cap,
-            agent.config.action_loop_readonly_trip_cap,
-        },
-    ) catch "consec 3, window 4, macro 2, orbit 2, readonly 5/10";
-
     main.stdoutPrint(
         "\n\x1b[1;36mmini-agent Configuration\x1b[0m\n" ++
             "  \x1b[1mBackend:\x1b[0m          {s}\n" ++
@@ -767,7 +753,6 @@ fn printConfig(agent: *agent_mod.AgentLoop) void {
             "  \x1b[1mHooks:\x1b[0m             {s}\n" ++
             "  \x1b[1mSession:\x1b[0m           {s}\n" ++
             "  \x1b[1mHistory:\x1b[0m           {s}\n" ++
-            "  \x1b[1mAction Loop Caps:\x1b[0m  {s}\n" ++
             "  \x1b[1mAct Timeout:\x1b[0m      {d}s\n" ++
             "  \x1b[1mWatchdog:\x1b[0m         track {d}s, recap every {d}, poll {d}ms\n\n",
         .{
@@ -789,7 +774,6 @@ fn printConfig(agent: *agent_mod.AgentLoop) void {
             if (agent.config.hooks_config_path) |p| p else "none",
             session_str,
             if (agent.config.history_enabled) "enabled" else "disabled",
-            caps_str,
             agent.config.act_timeout_secs,
             agent.config.watchdog_tracking_interval_s,
             agent.config.watchdog_recap_interval,
@@ -830,13 +814,6 @@ fn printBasicConfigHelp(io: std.Io) void {
         \\
         \\### Execution Mode
         \\  MINI_EXECUTION_MODE   Agent execution mode: codeact|tools|auto (default: auto)
-        \\  MINI_LOOP_CONSECUTIVE_CAP  Max consecutive identical tool calls (default: 3)
-        \\  MINI_LOOP_WINDOW_CAP    Max identical tool calls in sliding window (default: 4)
-        \\  MINI_LOOP_MACRO_CYCLE_CAP Max alternating macro-cycle before breaker trips (default: 2)
-        \\  MINI_LOOP_ORBIT_CAP     Max 3D orbit repetition before breaker trips (default: 2)
-        \\  MINI_LOOP_READONLY_WARN Warn after N consecutive read-only actions (default: 5)
-        \\  MINI_LOOP_READONLY_TRIP Trip after N consecutive read-only actions (default: 10)
-        \\  MINI_ACTION_LOOP_DISPLAY Show action-loop detection messages ("0" to suppress)
         \\  MINI_ACT_TIMEOUT_SECS   Per-act LLM timeout in seconds (default: 120)
         \\  MINI_WATCHDOG_TRACKING_S Watchdog tracking interval in seconds (default: 10)
         \\  MINI_WATCHDOG_RECAP_INTERVAL Watchdog recap interval in seconds (default: 10)

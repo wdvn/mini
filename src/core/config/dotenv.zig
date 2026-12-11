@@ -221,16 +221,9 @@ pub fn applyThinkingAndMemActJsonConfig(cfg: *const JsonConfig, env_map: *std.pr
     return count;
 }
 
-pub fn applyActionLoopAndMediaJsonConfig(cfg: *const JsonConfig, env_map: *std.process.Environ.Map) usize {
+pub fn applyMediaJsonConfig(cfg: *const JsonConfig, env_map: *std.process.Environ.Map) usize {
     var count: usize = 0;
     if (cfg.budget_max_tokens) |val| count += setEnvInt(usize, env_map, "MINI_BUDGET_MAX_TOKENS", val);
-    if (cfg.action_loop_consecutive_cap) |val| count += setEnvInt(usize, env_map, "MINI_LOOP_CONSECUTIVE_CAP", val);
-    if (cfg.action_loop_window_cap) |val| count += setEnvInt(usize, env_map, "MINI_LOOP_WINDOW_CAP", val);
-    if (cfg.action_loop_readonly_warn_cap) |val| count += setEnvInt(usize, env_map, "MINI_LOOP_READONLY_WARN", val);
-    if (cfg.action_loop_readonly_trip_cap) |val| count += setEnvInt(usize, env_map, "MINI_LOOP_READONLY_TRIP", val);
-    if (cfg.action_loop_macro_cycle_cap) |val| count += setEnvInt(usize, env_map, "MINI_LOOP_MACRO_CYCLE_CAP", val);
-    if (cfg.action_loop_orbit_cap) |val| count += setEnvInt(usize, env_map, "MINI_LOOP_ORBIT_CAP", val);
-    if (cfg.action_loop_display) |val| count += setEnvBool(env_map, "MINI_ACTION_LOOP_DISPLAY", val);
     if (cfg.mcp_config) |val| count += setEnvDefault(env_map, "MINI_MCP_CONFIG", val);
     if (cfg.history_enabled) |val| count += setEnvDefault(env_map, "MINI_NO_HISTORY", if (val) "0" else "1");
     if (cfg.hook_command) |val| count += setEnvDefault(env_map, "MINI_HOOK_COMMAND", val);
@@ -309,7 +302,7 @@ pub fn loadExplicitJsonConfig(alloc: Allocator, env_map: *std.process.Environ.Ma
     const cfg = parsed.value;
     _ = applyGeneralAndModelJsonConfig(&cfg, &staged);
     _ = applyThinkingAndMemActJsonConfig(&cfg, &staged);
-    _ = applyActionLoopAndMediaJsonConfig(&cfg, &staged);
+    _ = applyMediaJsonConfig(&cfg, &staged);
     _ = applyPlanningAndWatchdogJsonConfig(&cfg, &staged);
 
     const keys = staged.keys();
@@ -345,7 +338,7 @@ pub fn tryLoadJsonConfig(alloc: Allocator, env_map: *std.process.Environ.Map, io
     var count: usize = 0;
     count += applyGeneralAndModelJsonConfig(&cfg, env_map);
     count += applyThinkingAndMemActJsonConfig(&cfg, env_map);
-    count += applyActionLoopAndMediaJsonConfig(&cfg, env_map);
+    count += applyMediaJsonConfig(&cfg, env_map);
     count += applyPlanningAndWatchdogJsonConfig(&cfg, env_map);
 
     if (count > 0 and !utils.isSubagent()) {

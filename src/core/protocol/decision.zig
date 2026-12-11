@@ -88,7 +88,6 @@ pub const RecoveryDecision = enum {
 pub const StallReason = enum {
     recovery_budget_exhausted,
     plan_stalled,
-    action_loop,
 };
 
 pub const FailureReason = enum {

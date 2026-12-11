@@ -148,7 +148,11 @@ pub fn parsePlanJson(text: []const u8, alloc: Allocator) !Plan {
     var plan = try Plan.init(alloc, task, std.hash.Fnv1a_64.hash(task));
     errdefer plan.deinit(alloc);
 
-    // Optional plan-level phase (defaults to .proposed).
+    // Optional plan-level phase (defaults to .proposed). A model-emitted
+    // terminal claim (`complete`/`rejected`/`failed`/`cancelled`) is only
+    // honoured when the plan is genuinely fully done — otherwise normalise
+    // to `proposed` so `gateFinalAnswer` still sees the pending work
+    // (issue #100: phony-terminal phase laundering).
     if (obj.get("phase")) |ph_val| {
         if (ph_val == .string) plan.phase = plan_mod.parsePlanPhase(ph_val.string);
     }
@@ -169,6 +173,9 @@ pub fn parsePlanJson(text: []const u8, alloc: Allocator) !Plan {
         return error.EmptyPlan;
     }
 
+    if (plan_mod.isTerminalPhase(plan.phase) and plan.hasPendingWork()) {
+        plan.phase = .proposed;
+    }
     return plan;
 }
 
@@ -614,4 +621,14 @@ test "parsePlanMarkdown - Step N prefix and bracketed metadata" {
     try std.testing.expectEqualStrings("file_edit", plan_opt.?.steps.items[1].tool_hint.?);
     try std.testing.expectEqual(1, plan_opt.?.steps.items[1].dependencies.len);
     try std.testing.expectEqual(@as(u64, 1), plan_opt.?.steps.items[1].dependencies[0]);
+}
+
+test "parsePlanJson #100: phony terminal phase with pending steps normalises to proposed" {
+    const alloc = std.testing.allocator;
+    const input = "{\"task\":\"T\",\"phase\":\"complete\",\"steps\":[{\"id\":1,\"description\":\"A\",\"status\":\"pending\"}]}";
+
+    var plan = (try extractStructuredPlan(input, alloc)).?;
+    defer plan.deinit(alloc);
+    try std.testing.expectEqual(plan_mod.PlanPhase.proposed, plan.phase);
+    try std.testing.expect(plan.hasPendingWork());
 }

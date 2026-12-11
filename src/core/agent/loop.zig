@@ -679,8 +679,24 @@ pub const AgentLoop = struct {
             .current_act_attempt = 1,
             .last_recovery_class = null,
             .session_mode = if (utils.isSubagent()) .subagent else .repl,
-            .plan = plan_integration.PlanState.init(alloc, io, config, cas),
+            .plan = blk: {
+                var ps = plan_integration.PlanState.init(alloc, io, config, cas);
+                // #100 follow-up: ACP/headless/subagent turns have no human to
+                // answer `/plan approve`. SessionMode is resolved by main
+                // after init (see syncNonInteractiveMode), so seed from the
+                // subagent signal here and let main refine it.
+                ps.non_interactive = utils.isSubagent();
+                break :blk ps;
+            },
         };
+    }
+
+    /// Syncs plan non-interactivity from the resolved SessionMode (#100
+    /// follow-up). Call after `session_mode` is assigned (main resolves it
+    /// from CLI args post-init): ACP/single-shot/subagent turns have no
+    /// human to answer `/plan approve`, so they must never park.
+    pub fn syncNonInteractiveMode(self: *AgentLoop) void {
+        self.plan.non_interactive = self.session_mode != .repl;
     }
 
     /// Releases memory.

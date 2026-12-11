@@ -463,6 +463,7 @@ fn dispatchExecution(
     args: *const Args,
 ) !u8 {
     agent.session_mode = resolveSessionMode(utils.isSubagent(), args);
+    agent.syncNonInteractiveMode();
     if (args.acp) {
         try acp_mod.runServer(alloc, io, agent, cfg);
         return 0;

@@ -130,10 +130,11 @@ pub fn trackPlanToolExecution(self: *AgentLoop, act_id: usize, tu: proto.ToolUse
 
     plan_executor.bumpActCounters(&self.plan.plan_ctx);
 
-    // Approval gate (advisory). A plan that is still `proposed`
-    // is not actionable — steps do not advance and the model gets a standing
-    // advisory instead of silent execution.
-    if (self.config.plan_approval_gate and plan.phase == .proposed) {
+    // Approval gate. Interactive REPL: a `proposed` plan is not actionable
+    // until a human approves (standing advisory). Non-interactive
+    // (ACP/`-e`/subagent): nobody can approve mid-turn, so auto-approve
+    // below — otherwise steps never advance and the turn stalls (#100).
+    if (self.config.plan_approval_gate and plan.phase == .proposed and !self.plan.non_interactive) {
         const note = try std.fmt.allocPrint(self.alloc,
             \\[plan] The parsed plan is `proposed` — it is not actionable yet. Run `/plan approve` to start executing, or proceed with explicit user confirmation.
         , .{});
@@ -143,7 +144,7 @@ pub fn trackPlanToolExecution(self: *AgentLoop, act_id: usize, tu: proto.ToolUse
     // Without the approval gate the parsed plan is immediately actionable, so
     // `proposed` must advance here; otherwise the phase stays `proposed` for
     // the whole turn and no `plan_phase_changed` is ever journaled (1.5).
-    if (plan.phase == .approved or (plan.phase == .proposed and !self.config.plan_approval_gate)) {
+    if (plan.phase == .approved or (plan.phase == .proposed and (!self.config.plan_approval_gate or self.plan.non_interactive))) {
         const from = @tagName(plan.phase);
         plan.phase = .executing;
         if (self.journal) |*j| {

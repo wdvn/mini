@@ -10,6 +10,7 @@ const utils = @import("../utils.zig");
 const tools_mod = @import("../../tooling/registry.zig");
 const plan_mod = @import("../plan.zig");
 const plan_executor = @import("../plan/executor.zig");
+const plan_mw = @import("../plan/middleware.zig");
 const plan_dispatch = @import("../plan/dispatch.zig");
 const main = @import("../../main.zig");
 const loop_mod = @import("loop.zig");
@@ -94,24 +95,32 @@ pub fn maybeBatchPlanStep(
         return adv;
     }
 
-    // Unblocked: complete every batched step (idempotent) and advance ctx.
-    for (ids) |sid| {
-        if (plan_executor.findStepIndexById(plan, sid)) |idx| {
-            _ = plan_executor.completeStepByIndex(plan, ctx, idx);
+    // Unblocked steps go through the SAME Proposal -> Verification ->
+    // Commit chain as the tool tracker (retry convergence): candidates
+    // whose declared verification fails are rejected (422) and stay active.
+    {
+        var cands_buf: [64]plan_mw.StepCompletionCandidate = undefined;
+        var verdicts_buf: [64]plan_mw.VerificationVerdict = undefined;
+        var n: usize = 0;
+        for (ids) |sid| {
+            if (n >= cands_buf.len) break;
+            if (plan_executor.findStepIndexById(plan, sid)) |idx| {
+                cands_buf[n] = .{ .step_idx = idx, .step_id = sid, .evidence_tool = "batch_invoke_subagents" };
+                verdicts_buf[n] = plan_mw.verificationCheck(self.io, self.alloc, plan, idx, &plan_executor.defaultVerificationRunner);
+                n += 1;
+            }
+        }
+        _ = plan_mw.commitCandidates(plan, ctx, cands_buf[0..n], verdicts_buf[0..n], self.plan.plan_store);
+        if (self.journal) |*j| {
+            const desc = std.fmt.allocPrint(self.alloc, "batch commit ({d} steps)", .{n}) catch "";
+            defer if (desc.len > 0) self.alloc.free(desc);
+            j.recordEvent(self.io, act_id, .plan_commit_outcome, desc) catch {};
         }
     }
-    // Advance ctx to the next dependency-ready step (or mark complete).
-    if (plan.findReadyStepIndex()) |next_idx| {
-        ctx.current_step_idx = next_idx;
-        plan.steps.items[next_idx].status = .active;
-    } else {
-        ctx.is_complete = true;
-    }
-
-    // Persist the running plan.
-    if (self.plan.plan_store) |ps| {
-        ps.save(plan) catch |e| main.stderrPrint("[agent] Warning: Failed to persist running plan: {s}\n", .{@errorName(e)});
-    }
+    // Advance to the next dependency-ready step via Commit routing.
+    // NoneReady with pending work is never inferred as complete.
+    _ = plan_mw.activateReadyStep(plan, ctx);
+    plan_mw.persist(plan, self.plan.plan_store);
 
     // Build a "3 steps [1,2,3]" descriptor for the note.
     var id_buf = utils.BufWriter.init(self.alloc);
@@ -196,8 +205,38 @@ pub fn maybeDispatchPlanStep(self: *AgentLoop, act_id: usize) !?[]u8 {
         return adv;
     }
 
-    // Unblocked (or review off): complete the step via the normal path.
-    plan_executor.completeStep(plan, ctx);
+    // Unblocked (or review off): SAME Proposal -> Verification -> Commit
+    // chain as every other completion path. A declared verification that
+    // fails rejects the candidate (422): the step stays active and an
+    // advisory is returned instead of a completion note.
+    {
+        const idx = ctx.current_step_idx;
+        const verdict = plan_mw.verificationCheck(self.io, self.alloc, plan, idx, &plan_executor.defaultVerificationRunner);
+        const cand: plan_mw.StepCompletionCandidate = .{
+            .step_idx = idx,
+            .step_id = plan.steps.items[idx].id,
+            .evidence_tool = "invoke_subagent",
+        };
+        const res = plan_mw.commitCandidate(plan, ctx, cand, verdict, self.plan.plan_store);
+        plan_mw.persist(plan, self.plan.plan_store);
+        if (self.journal) |*j| {
+            var vbuf: [64]u8 = undefined;
+            const vtext = plan_mw.verdictJournalText(verdict, &vbuf);
+            const desc = std.fmt.allocPrint(self.alloc, "step {s} verification={s} commit={s}", .{ step.description, vtext, @tagName(res) }) catch "";
+            defer if (desc.len > 0) self.alloc.free(desc);
+            j.recordEvent(self.io, act_id, .plan_verification_result, desc) catch {};
+        }
+        if (res == .rejected_verification) {
+            return try std.fmt.allocPrint(self.alloc,
+                \\[plan] Verification for step "{s}" did not pass (422) after subagent dispatch - the step is NOT complete. Fix and re-run.
+            , .{step.description});
+        }
+        if (res == .invariant_violation) {
+            return try std.fmt.allocPrint(self.alloc,
+                \\[plan] Completion of step "{s}" refused by commit invariant - the step is NOT complete.
+            , .{step.description});
+        }
+    }
     const note = try std.fmt.allocPrint(self.alloc,
         \\[plan] Step "{s}" dispatched to subagent (mode={s}); review verdict critical={d} important={d} minor={d}.
     , .{ step.description, mode, out.verdict.critical, out.verdict.important, out.verdict.minor });

@@ -62,6 +62,12 @@ pub const ActEventType = enum {
     /// Two-stage review gate verdict (Critical/Important/Minor) on a
     /// subagent-executed plan step.
     plan_review_outcome,
+    plan_verification_result,
+    plan_commit_outcome,
+    /// End-turn Looper decision (allow_final / reinject / none_ready / stall /
+    /// park_awaiting_approval). Carries the routed step and done/total counts
+    /// so the end-turn loop is auditable from the journal alone.
+    plan_looper_decision,
     /// A skill was read into the conversation (tracked for post-compaction reinjection).
     skill_loaded,
     /// Plan/skill/task context re-injected after MemAct compaction.

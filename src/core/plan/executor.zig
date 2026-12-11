@@ -13,6 +13,7 @@ const Plan = plan_mod.Plan;
 const PlanStep = plan_mod.PlanStep;
 const StepStatus = plan_mod.StepStatus;
 const utils = @import("../utils.zig");
+const plan_mw = @import("middleware.zig");
 
 // ---------------------------------------------------------------------------
 // Execution Context
@@ -45,7 +46,9 @@ pub const ExecutionContext = struct {
 /// Execute a specific plan step by index after verifying dependencies.
 pub fn executePlanStep(plan: *Plan, ctx: *ExecutionContext, step_idx: usize) !void {
     if (step_idx >= plan.steps.items.len) {
-        ctx.is_complete = true;
+        // No success-fallback: an out-of-range step is never "complete";
+        // derived ctx state is recomputed from the committed plan only.
+        plan_mw.syncDerived(plan, ctx);
         return;
     }
 
@@ -61,15 +64,14 @@ pub fn executePlanStep(plan: *Plan, ctx: *ExecutionContext, step_idx: usize) !vo
         }
     }
 
-    step.status = .active;
-    ctx.current_step_idx = step_idx;
-    ctx.current_step_acts = 0;
+    _ = plan_mw.activateStep(plan, ctx, step_idx);
 }
 
 /// Execute next available pending/active plan step.
 pub fn executeStep(plan: *Plan, ctx: *ExecutionContext) !void {
     const step_idx = plan.findActiveStepIndex() orelse {
-        ctx.is_complete = true;
+        // No success-fallback: no active step != plan complete.
+        plan_mw.syncDerived(plan, ctx);
         return;
     };
     return executePlanStep(plan, ctx, step_idx);
@@ -84,16 +86,9 @@ pub fn executeStep(plan: *Plan, ctx: *ExecutionContext) !void {
 /// completed/skipped (e.g. finished by a parallel batch dispatch) is a no-op,
 /// so a later tool-hint act cannot double-count `steps_completed`.
 pub fn completePlanStep(plan: *Plan, ctx: *ExecutionContext) void {
-    if (ctx.current_step_idx >= plan.steps.items.len) return;
-
-    const step = &plan.steps.items[ctx.current_step_idx];
-    if (step.status == .completed or step.status == .skipped) return;
-    step.status = .completed;
-    step.completed_at = utils.milliTimestamp();
-    step.actual_acts = ctx.current_step_acts;
-
-    ctx.steps_completed += 1;
-    ctx.is_complete = plan.isComplete();
+    // Single-writer funnel: Commit owns the status/phase write (and refuses
+    // a declared-verification step that has not passed).
+    _ = plan_mw.commitStepStatus(plan, ctx, ctx.current_step_idx, .completed, null);
 }
 
 /// Alias for completePlanStep.
@@ -112,37 +107,17 @@ pub fn findStepIndexById(plan: *const Plan, step_id: u64) ?usize {
 /// completes several independent steps in one act. Returns true when a
 /// transition happened.
 pub fn completeStepByIndex(plan: *Plan, ctx: *ExecutionContext, idx: usize) bool {
-    if (idx >= plan.steps.items.len) return false;
-    const step = &plan.steps.items[idx];
-    if (step.status == .completed or step.status == .skipped) return false;
-
-    step.status = .completed;
-    step.completed_at = utils.milliTimestamp();
-    step.actual_acts = ctx.current_step_acts;
-    ctx.steps_completed += 1;
-    ctx.is_complete = plan.isComplete();
-    return true;
+    return plan_mw.commitStepStatus(plan, ctx, idx, .completed, null) == .committed;
 }
 
 /// Mark a step as failed.
 pub fn failStep(plan: *Plan, ctx: *ExecutionContext) void {
-    if (ctx.current_step_idx >= plan.steps.items.len) return;
-
-    const step = &plan.steps.items[ctx.current_step_idx];
-    step.status = .failed;
-
-    ctx.is_complete = false;
+    _ = plan_mw.commitStepStatus(plan, ctx, ctx.current_step_idx, .failed, null);
 }
 
 /// Skip a step (e.g., dependencies not met or alternative path taken).
 pub fn skipStep(plan: *Plan, ctx: *ExecutionContext) void {
-    if (ctx.current_step_idx >= plan.steps.items.len) return;
-
-    const step = &plan.steps.items[ctx.current_step_idx];
-    step.status = .skipped;
-
-    ctx.steps_completed += 1;
-    ctx.is_complete = plan.isComplete();
+    _ = plan_mw.commitStepStatus(plan, ctx, ctx.current_step_idx, .skipped, null);
 }
 
 // ---------------------------------------------------------------------------
@@ -275,7 +250,9 @@ pub fn bumpActCounters(ctx: *ExecutionContext) void {
 /// ready step exists.
 pub fn executeReadyStep(plan: *Plan, ctx: *ExecutionContext) !void {
     const idx = plan.findReadyStepIndex() orelse {
-        ctx.is_complete = true;
+        // No success-fallback: no ready step with pending work stays
+        // pending (routing reports NoneReady upstream); never complete.
+        plan_mw.syncDerived(plan, ctx);
         return;
     };
     return executePlanStep(plan, ctx, idx);

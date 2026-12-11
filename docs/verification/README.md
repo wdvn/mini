@@ -157,44 +157,72 @@ confirms the guard accepts *iff* neither hit shape occurs.
 
 ---
 
-# Lean verification: Plan Middleware & End-Turn Looper logic gaps (post PR #105)
+# Lean verification: Unified Plan Middleware & End-Turn Looper Model
 
-Formal model of mini's Plan Middleware Pipeline and End-Turn Looper
-(`src/core/plan/{middleware,integration,types,store}.zig`,
-`src/core/agent/{execution,step,subagent,turn}.zig`,
-`src/tooling/registry.zig`), written in Lean 4 (no Mathlib, no `sorry`, no
-`Lean.ofReduceBool`) to answer:
+Unified multi-turn formal model of mini's Plan Middleware Pipeline and End-Turn Looper
+(`src/core/plan/{types,parser,middleware,integration,store}.zig`,
+`src/core/agent/{execution,step,subagent,turn}.zig`), written in Lean 4
+(zero Mathlib, zero `sorry`, zero `Lean.ofReduceBool`) to:
 
-> **What logic flaws remain in the single-authority looper, plan store,
-> replanning, and subagent dispatch paths after PR #105?**
+1. **Discover design-level logic flaws automatically** via a bounded BFS model checker
+   over a single coupled multi-turn transition system (no hardcoded per-bug witnesses), and
+2. **Prove universal safety & liveness invariants** by structural induction over ALL
+   unbounded reachable traces (`Reachable`), quantifying over arbitrary untrusted LLM
+   `RawPlan` payloads, arbitrary `reqHash : Nat`, and arbitrary transient `PlanStore`
+   I/O save failures (`saveOk : Bool`).
 
 ```bash
-lean docs/verification/LooperGaps.lean
+lean docs/verification/PlanLooperModel.lean
 ```
 
-Expected output: 3 finite exhaustive scan `#eval` summaries and 27
-`#print axioms` lines depending only on standard core Lean axioms (`propext`,
-`Classical.choice`, `Quot.sound`) — zero warnings, zero `sorryAx`.
+Expected output: BFS discovery summaries across `Policy.pr105`, `Policy.pr106Draft`, and
+`Policy.verified`, followed by 7 `#print axioms` lines depending only on standard core Lean
+axioms (`propext`, `Classical.choice`, `Quot.sound`) — zero errors, zero warnings, zero `sorryAx`.
 
-## Exhaustive finite scans
+## Part I — Automated BFS Counterexample Discovery (No Hardcoded Gaps)
 
-| Scan | State space | Current code violations | Fixed model violations | Theorems |
-|---|---:|---:|---:|---|
-| 1-step `looperDecision` honesty | 30 | **8** | **0** | `gap1_exhaustive_1step_has_violations`, `gap1_exhaustive_1step_fixed_zero` |
-| 2-step DAG `looperDecision` honesty | 450 | **112** | **0** | `gap1_exhaustive_2step_current_violations`, `gap1_exhaustive_2step_fixed_zero` |
-| Store × Live split-brain (`decideEndTurn`) | 576 | **90** | **0** | `split_brain_scan_current_violations`, `split_brain_fixed_universal`, `split_brain_scan_fixed_zero` |
+All three policies execute inside the **exact same unified transition system**
+(`SystemState`, `Action`, `step`) against the **same 5 bug-agnostic architectural invariants**
+up to depth 7 (with multi-turn transitions, untrusted LLM plan payloads, subagent dispatch,
+user reject/cancel, TTL expiry, and `saveOk = false` I/O faults):
 
-## Ten proven logic gaps
+| Policy | Explored states | Violated invariants discovered by BFS | Shortest counterexamples |
+|---|---:|---:|---|
+| `Policy.pr105` (`origin/main` baseline) | 1,824 | **4** | `Inv5_ValidDAG` (len 2), `Inv1_HonestCompletion` (len 3), `Inv3_TurnIsolation` (len 3), `Inv2_StoreLiveCoherence` (len 5) |
+| `Policy.pr106Draft` (first draft fix) | 2,158 | **4** | `Inv1_HonestCompletion` (len 2), `Inv5_ValidDAG` (len 2), `Inv2_StoreLiveCoherence` (len 4), `Inv4_BoundedTermination` (len 6) |
+| `Policy.verified` (hardened design) | 1,938 | **0** | None |
 
-| # | Bug in current Zig code | Source location | Witness / Proof | Fixed proof |
-|---|---|---|---|---|
-| 1 | `routingChoose` counts `pending` only over `.pending`/`.active`, returning `.all_done` → `.allow_final` (`.completed`) on plans with a `.failed` step or an unverified `.completed` step. | `middleware.zig:101-111, 171-192` | `gap1a_failed_step_allows_final`, `gap1b_unverified_completed_allows_final` (8/30 1-step, 112/450 2-step) | `fixed_looper_honest` (universal) |
-| 2 | `settleOnTurnEnd` returns early on `.complete && isFullyDone()` without calling `clearPlan()`, leaking the completed plan into Turn 2 (`resetTurn` skips `clearPlan`, `tryDetectPlanInResponse` rejects new plans, `getToolHint` still filters Turn 2 tools). | `integration.zig:314, 334, 553-645`, `execution.zig:210-218` | `gap2_completed_plan_leaks_to_next_turn` | `fixed_settle_always_clears` (universal) |
-| 3 | Store-vs-memory split-brain: `setStructuredPlan` does not persist, while `decideEndTurn` reads `store.restore(request_hash)` first (no TTL, no `plan_id` check). A previously completed plan for the same prompt shadows a fresh 0/N plan and returns `.allow_final`. | `integration.zig:153-174, 394-425` | `gap3_stale_store_shadows_fresh_plan` | `gap3_closed_fresh_plan_never_shadowed` (universal) |
-| 4 | Replan dead-end (session `journal_24794.jsonl` act 118): `tryDetectPlanInResponse` skips parsing whenever `current_plan != null`, ignoring explicit JSON replans; `setStructuredPlan` also fails to reset `final_answer_blocks` while `plan_drift_score` grows unbounded. | `integration.zig:153-174, 585-600`, `execution.zig:150-157` | `gap4a_session24794_replan_ignored_and_stalls`, `gap4b_setStructuredPlan_retains_spent_budget` | `fixed_replan_converges_to_allow_final` |
-| 5 | `proposalFromTool` returns `null` on optional `tool_hint = null` and checks raw `std.mem.eql` instead of `registry.normalizeToolName` (mismatching `filterDefinitionsForPlan` for `"edit"`/`"sh"`/`"read"` aliases), guaranteeing stall. | `middleware.zig:131-144`, `registry.zig:1117-1157` | `gap5a_null_hint_never_proposes`, `gap5b_alias_hint_never_proposes` | `fixed_proposal_matches_normalized_and_null` (universal) |
-| 6 | `/plan reject` sets `phase = .rejected` without clearing `current_plan`; `trackPlanToolExecution` ignores all tools while `looperDecision` still blocks final answers until `.stall`. | `integration.zig:242-248`, `execution.zig:134`, `middleware.zig:171-192` | `gap6_rejected_plan_deadlocks` | `fixed_rejected_plan_allows_final` |
-| 7 | `maybeDispatchPlanStep` (single-step subagent) never calls `activateReadyStep` after `commitCandidate`; `syncDerived` only clamps `current_step_idx`, so step 0 is re-dispatched forever and step 1 never runs. | `subagent.zig:156-244`, `middleware.zig:255-265` | `gap7_subagent_single_step_redispatches_step0` | `fixed_subagent_advances_and_completes` |
-| 8 | `Plan.fromJson` only accepts `std.json.Value.integer` (`i64`) for `request_hash`; in Zig 0.16.0, `u64 >= 2^63` (50% of FNV-1a hashes) parses as `.number_string` → `0`. `settleOnTurnEnd` then persists `.failed`/`.cancelled` under key `0`, allowing `restoreRunning(H)` to resurrect the old `.executing` plan. | `types.zig:780-783`, `integration.zig:308-319` | `gap8_high_bit_hash_resurrects_failed_plan` (universal for `h >= 2^63`) | `fixed_hash_roundtrip_never_resurrects_failed_plan` (universal) |
-| 9 | On `.park_awaiting_approval`, `handleEndTurnStop` appends the directive to history and returns `.stall`, which `runActRetryLoop` immediately wipes via `history.truncate(act_history_checkpoint)`. | `step.zig:933-940`, `turn.zig:905-908` | `gap9_park_directive_erased_by_retry_truncate` (universal) | — |
-| 10 | Ghost store resurrection & un-cancelling: when `current_plan == null` (e.g. previous plan was `.cancelled`, `.rejected`, or expired >30m TTL so `tryRestoreFromStore` returned `null`), `decideEndTurn` still loads it via `store.restore(request_hash)` and stalls the turn; `settleOnTurnEnd(.stalled)` then overwrites `.cancelled` with `.stalled` (non-terminal), **un-cancelling** it for the next turn. | `integration.zig:308-320, 394-410, 610-635`, `store.zig:124-200` | `gap10a_cancelled_ghost_blocks_and_uncancels_on_noplan_turn`, `gap10b_expired_ttl_ghost_stalls_noplan_turn` (90/576 split-brain scan) | `split_brain_fixed_universal`, `split_brain_scan_fixed_zero` |
+### Additional design flaws discovered by BFS & inductive proof obligations (beyond PR #105 bugs)
+
+1. **Untrusted LLM self-certification (`Inv1_HonestCompletion`)**: `parser.zig` accepted
+   LLM-supplied `"status": "completed"` / `"skipped"` and `"phase": "complete"`, and
+   `Plan.verificationSatisfied` exempted `.skipped` steps even when `verification != null`.
+   Fixed via an explicit admission boundary (`PlanState.admitLlmPlan`) that sanitizes all
+   untrusted LLM status/phase claims to `.proposed` / `.pending` / `.skipped`, plus strict
+   verification checking across both `.completed` and `.skipped` in `types.zig` and `middleware.zig`.
+2. **Unvalidated DAG admission (`Inv5_ValidDAG`)**: `validateDAG` existed only in tests and
+   did not guard against duplicate step IDs. Fixed via `Plan.isValidDAG` (`hasUniqueStepIds` +
+   `validateDAG`) enforced in `admitLlmPlan`.
+3. **Store–Live regression under transient `save()` failure (`Inv2_StoreLiveCoherence`)**:
+   `middleware.persist` swallows I/O errors; when `save()` fails after a step commits, the store
+   retains a stale snapshot with the *same `plan.id`*, causing `decideEndTurn` / `settleOnTurnEnd`
+   to regress live progress. Fixed via monotonic `Plan.revision` bumped on every middleware write
+   (and on `restoreRunning` resume), checking `cp.id == live.id and cp.revision >= live.revision`.
+4. **Unbounded replan / reject-replan reset loop (`Inv4_BoundedTermination`)**: Resetting
+   `final_answer_blocks = 0` on every replan without a per-turn cap (or resetting it on `/plan reject`
+   without tracking `had_plan_in_turn`) broke bounded looper termination. Fixed via
+   `max_replans_per_turn = 3`, `had_plan_in_turn`, and `replan_count` preserved across `/plan reject`.
+
+## Part II — Universal Inductive Proofs (`Policy.verified`, Unbounded Traces)
+
+Proven by structural induction on `Reachable` (`docs/verification/PlanLooperModel.lean`):
+
+| Property | Universal Theorem | Scope |
+|---|---|---|
+| Master state invariant | `reachable_verified_inv` | All 21 coupled safety, coherence, freshness, ordering & budget clauses over all reachable states |
+| Honest completion & untrusted input isolation | `verified_honest_completion` | `.allow_final` and store `isComplete = true` imply every step was harness-committed and passed required verification |
+| Store–Live coherence under save faults | `verified_store_live_coherence` | `llmFinalAnswer` always matches live truth under arbitrary `saveOk = false` I/O faults |
+| Multi-turn isolation & terminal store monotonicity | `verified_turn_isolation` | `inTurn = false → live = none` and terminal store entries are never un-cancelled |
+| Bounded termination (Liveness) | `verified_bounded_termination` | `replanCount ≤ 3`, `blocks ≤ 2`, `totalReinjects ≤ 8` across every turn |
+| Admitted DAG well-formedness | `verified_valid_dag` | Every live and persisted plan has unique step IDs and an acyclic dependency graph |
+| Progress / convergence under save faults | `verified_progress_converges_under_save_fault` | 2-step DAG (alias hint + required verification + null hint) converges through 422 retry and save faults to `.allow_final` |

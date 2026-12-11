@@ -53,6 +53,13 @@ pub const PlanState = struct {
     /// Consecutive final answers rejected by `gateFinalAnswer` while the
     /// structured plan still had pending work. Caps the reinjection loop.
     final_answer_blocks: usize = 0,
+    /// Whether any plan was admitted or restored in the current turn (persists
+    /// across `/plan reject` so subsequent plans still count toward `max_replans_per_turn`).
+    had_plan_in_turn: bool = false,
+    /// Number of replans admitted in the current turn (bounded by `max_replans_per_turn`).
+    replan_count: usize = 0,
+    /// Highest plan ID allocated/seen in this session to guarantee strictly unique IDs.
+    last_plan_id: u64 = 0,
 
     // --: Structured Planning System --
 
@@ -88,6 +95,9 @@ pub const PlanState = struct {
     last_verification_error_len: usize = 0,
     /// Pending phase transition awaiting journal emission by AgentLoop.
     last_phase_transition: ?PhaseTransition = null,
+
+    /// Maximum replans permitted within a single turn (PlanLooperModel.lean: verified_bounded_termination).
+    pub const max_replans_per_turn: usize = 3;
 
     pub const PhaseTransition = struct {
         from: plan_mod.PlanPhase,
@@ -170,18 +180,33 @@ pub const PlanState = struct {
     // -----------------------------------------------------------------------
 
     pub fn setStructuredPlan(self: *PlanState, plan: plan_mod.Plan) void {
+        self.setStructuredPlanInternal(plan, false);
+    }
+
+    fn setStructuredPlanInternal(self: *PlanState, plan: plan_mod.Plan, is_restored: bool) void {
         // PSEUDOCODE:
-        // 1. Free any replaced plan (preserving distinct id if replacing within same ms)
-        // 2. Adopt proposed/approved -> executing, record transition for journal, and stamp turn request_hash
-        // 3. Reset plan_ctx, drift_score, final_answer_blocks, and last verification error
-        // 4. Persist immediately to PlanStore so store never lags behind live plan (Gap 3)
-        // 5. Render plan display
+        // 1. Assign strictly monotonic plan.id for fresh/replanned plans; preserve id and bump
+        //    revision > disk revision for restored plans (PlanLooperModel.lean: Store-Live Coherence).
+        // 2. Free any replaced plan.
+        // 3. Adopt proposed/approved -> executing, record phase transition for journal, stamp request_hash.
+        // 4. Reset per-plan ctx/drift/blocks/verification error, mark had_plan_in_turn = true.
+        // 5. Persist immediately to PlanStore and render plan display.
         const is_replan = self.current_plan != null;
         var new_plan = plan;
         const initial_phase = new_plan.phase;
         if (self.current_plan) |*p| {
-            if (new_plan.id == p.id) new_plan.id = p.id +% 1;
+            self.last_plan_id = @max(self.last_plan_id, p.id);
             p.deinit(self.alloc);
+        }
+        if (is_restored) {
+            new_plan.revision +|= 1;
+            self.last_plan_id = @max(self.last_plan_id, new_plan.id);
+        } else {
+            if (self.last_plan_id > 0 and new_plan.id <= self.last_plan_id) {
+                new_plan.id = self.last_plan_id +% 1;
+            }
+            self.last_plan_id = @max(self.last_plan_id, new_plan.id);
+            new_plan.revision = 1;
         }
         self.current_plan = new_plan;
         // No approval gate: a parsed plan is actionable immediately. Advance
@@ -207,6 +232,7 @@ pub const PlanState = struct {
         self.plan_drift_score = 0.0;
         self.final_answer_blocks = 0;
         self.last_verification_error_len = 0;
+        self.had_plan_in_turn = true;
         self.plan_active = true;
         if (self.current_plan) |*p| {
             plan_mw.persist(p, self.plan_store);
@@ -284,12 +310,16 @@ pub const PlanState = struct {
         // PSEUDOCODE:
         // 1. Refuse if no active plan or already rejected/complete
         // 2. Persist terminal `.rejected` phase to PlanStore and render display
-        // 3. Clear in-memory plan so looper does not stall a user-rejected plan (Gap 6)
+        // 3. Clear active plan so looper does not stall a user-rejected plan, while preserving
+        //    `had_plan_in_turn`, `replan_count`, and `final_answer_blocks` so reject+replan
+        //    in the same turn cannot bypass `max_replans_per_turn` (PlanLooperModel.lean).
         const plan = &(self.current_plan orelse return false);
         if (plan.phase == .rejected or plan.phase == .complete) return false;
         _ = plan_mw.commitPhase(plan, &self.plan_ctx, .rejected, self.plan_store);
         self.renderPlanDisplay();
+        const saved_blocks = self.final_answer_blocks;
         self.clearPlan();
+        self.final_answer_blocks = saved_blocks;
         return true;
     }
 
@@ -359,7 +389,7 @@ pub const PlanState = struct {
         defer if (committed_store) |*cp| cp.deinit(self.alloc);
 
         if (committed_store) |*cp| {
-            if (cp.id == live.id) {
+            if (cp.id == live.id and cp.revision >= live.revision) {
                 _ = plan_mw.enforceCompleteInvariant(cp);
                 plan_mw.syncDerived(cp, &self.plan_ctx);
                 if (cp.phase == .complete and cp.isFullyDone()) {
@@ -444,7 +474,7 @@ pub const PlanState = struct {
             defer if (committed_store) |*cp| cp.deinit(self.alloc);
 
             const truth: *plan_mod.Plan = if (committed_store) |*cp|
-                if (cp.id == live.id) cp else live
+                if (cp.id == live.id and cp.revision >= live.revision) cp else live
             else
                 live;
 
@@ -563,12 +593,16 @@ pub const PlanState = struct {
 
         // If structured planning is enabled, attempt to parse structured plan from summary
         if (self.enable_structured_planning and self.current_plan == null) {
-            if (self.tryExtractPlan(summary, "plan summary")) |plan| {
-                if (plan.stepCount() > 0) {
-                    self.setStructuredPlan(plan);
-                } else {
-                    var mut_p = plan;
+            if (self.tryExtractPlan(summary, "plan summary")) |raw_plan| {
+                const is_subsequent = self.had_plan_in_turn;
+                if (is_subsequent and self.replan_count >= max_replans_per_turn) {
+                    var mut_p = raw_plan;
                     mut_p.deinit(self.alloc);
+                    return;
+                }
+                if (self.admitLlmPlan(raw_plan)) |admitted| {
+                    if (is_subsequent) self.replan_count += 1;
+                    self.setStructuredPlan(admitted);
                 }
             }
         }
@@ -611,6 +645,8 @@ pub const PlanState = struct {
         self.loop_plan_retries = 0;
         self.plan_execution_pending = false;
         self.last_phase_transition = null;
+        self.had_plan_in_turn = false;
+        self.replan_count = 0;
         if (self.current_plan == null) {
             self.clearPlan();
         }
@@ -638,40 +674,88 @@ pub const PlanState = struct {
         };
     }
 
+    /// Admission boundary for untrusted LLM-emitted plans (`PlanLooperModel.lean`):
+    /// 1. Rejects empty plans, duplicate step IDs, and dependency cycles (`!isValidDAG`).
+    /// 2. Sanitizes all untrusted completion/phase claims (`phase = .proposed`,
+    ///    every step `status = .pending`, `verification_status = .skipped`,
+    ///    `completed_at = null`) so the LLM can never self-certify completion
+    ///    without passing through `CommitMiddleware`.
+    fn admitLlmPlan(self: *PlanState, raw_plan: plan_mod.Plan) ?plan_mod.Plan {
+        // PSEUDOCODE:
+        // 1. Validate non-empty acyclic DAG with unique step IDs; free & reject if invalid.
+        // 2. Sanitize plan.phase -> .proposed and every step -> .pending / .skipped.
+        // 3. Return sanitized plan ready for setStructuredPlan.
+        var plan = raw_plan;
+        if (!plan_mod.isValidDAG(plan.steps.items)) {
+            if (!utils.isSubagent()) {
+                main.stderrPrint("[agent] Warning: rejected invalid LLM plan (empty, duplicate step IDs, or dependency cycle)\n", .{});
+            }
+            plan.deinit(self.alloc);
+            return null;
+        }
+        plan.phase = .proposed;
+        plan.completed_at = null;
+        for (plan.steps.items) |*step| {
+            step.status = .pending;
+            step.verification_status = .skipped;
+            step.completed_at = null;
+        }
+        return plan;
+    }
+
     /// Try to detect and activate (or replan) a structured plan from LLM response text.
     /// Called for each text block in the response.
     pub fn tryDetectPlanInResponse(self: *PlanState, text: []const u8) void {
         // PSEUDOCODE:
-        // 1. If no plan is active: extract JSON or Markdown fallback via tryExtractPlan.
-        // 2. If a plan IS active: accept explicit JSON plans (`extractJsonPlan`, no
-        //    Markdown fallback to prevent false positives on summaries) as a replan,
-        //    linking parent_plan_id and resetting drift/blocks via setStructuredPlan (Gap 4).
+        // 1. If structured planning is enabled:
+        //    a. Enforce per-turn replan cap whenever a plan was already admitted in this turn
+        //       (`had_plan_in_turn and replan_count >= max_replans_per_turn`) so replans cannot
+        //       reset `final_answer_blocks` unboundedly (PlanLooperModel.lean: verified_bounded_termination).
+        //    b. Extract plan: full parser when `current_plan == null`, explicit JSON-only (`extractJsonPlan`)
+        //       when replacing an active plan (prevents Markdown summaries triggering false replans).
+        //    c. Pass through `admitLlmPlan` (DAG validation + untrusted status/phase sanitization).
+        //    d. Link `parent_plan_id` if replacing active plan, increment `replan_count` if `had_plan_in_turn`,
+        //       and activate via `setStructuredPlan`.
+        // 2. Else fallback to legacy text plan detection.
         if (self.enable_structured_planning) {
+            const is_subsequent = self.had_plan_in_turn;
             if (self.current_plan == null) {
-                if (self.tryExtractPlan(text, "response text")) |plan| {
-                    if (plan.stepCount() > 0) {
-                        self.setStructuredPlan(plan);
-                        if (!utils.isSubagent()) {
-                            main.stderrPrint("[agent] Structured plan detected: {d} steps\n", .{plan.stepCount()});
-                        }
-                    } else {
-                        var mut_plan = plan;
+                if (self.tryExtractPlan(text, "response text")) |raw_plan| {
+                    if (is_subsequent and self.replan_count >= max_replans_per_turn) {
+                        var mut_plan = raw_plan;
                         mut_plan.deinit(self.alloc);
+                        if (!utils.isSubagent()) {
+                            main.stderrPrint("[agent] Warning: replan budget exhausted ({d}/{d}); ignoring new plan\n", .{ self.replan_count, max_replans_per_turn });
+                        }
+                        return;
+                    }
+                    if (self.admitLlmPlan(raw_plan)) |admitted| {
+                        if (is_subsequent) self.replan_count += 1;
+                        self.setStructuredPlan(admitted);
+                        if (!utils.isSubagent()) {
+                            main.stderrPrint("[agent] Structured plan detected: {d} steps\n", .{self.current_plan.?.stepCount()});
+                        }
                     }
                 }
             } else {
                 const replan_opt = plan_parser.extractJsonPlan(text, self.alloc) catch null;
-                if (replan_opt) |replan| {
-                    if (replan.stepCount() > 0) {
-                        var mut_replan = replan;
+                if (replan_opt) |raw_replan| {
+                    if (is_subsequent and self.replan_count >= max_replans_per_turn) {
+                        var mut_replan = raw_replan;
+                        mut_replan.deinit(self.alloc);
+                        if (!utils.isSubagent()) {
+                            main.stderrPrint("[agent] Warning: replan budget exhausted ({d}/{d}); continuing active plan\n", .{ self.replan_count, max_replans_per_turn });
+                        }
+                        return;
+                    }
+                    if (self.admitLlmPlan(raw_replan)) |admitted| {
+                        var mut_replan = admitted;
                         mut_replan.parent_plan_id = self.current_plan.?.id;
+                        if (is_subsequent) self.replan_count += 1;
                         self.setStructuredPlan(mut_replan);
                         if (!utils.isSubagent()) {
                             main.stderrPrint("[agent] Structured plan replanned: {d} steps\n", .{self.current_plan.?.stepCount()});
                         }
-                    } else {
-                        var mut_replan = replan;
-                        mut_replan.deinit(self.alloc);
                     }
                 }
             }
@@ -698,7 +782,7 @@ pub const PlanState = struct {
             // are not re-activated.
             const restored = self.plan_store.?.restoreRunningWithMaxAge(req_hash, default_restore_max_age_ms) catch null;
             if (restored) |plan| {
-                self.setStructuredPlan(plan);
+                self.setStructuredPlanInternal(plan, true);
                 if (self.current_plan.?.findReadyStepIndex()) |idx| {
                     self.plan_ctx.current_step_idx = idx;
                 }
@@ -1487,6 +1571,152 @@ pub const PlanState = struct {
         try std.testing.expect(ps.reject());
         try std.testing.expect(ps.current_plan == null);
         try std.testing.expect(ps.decideEndTurn() == .allow_final);
+    }
+
+    test "PlanLooperModel Inv1 & Inv5: untrusted LLM completion claims sanitized & cyclic/duplicate DAGs rejected" {
+        const alloc = std.testing.allocator;
+        var ps = PlanState{ .alloc = alloc, .enable_structured_planning = true };
+        defer ps.deinit();
+
+        // 1. Forged completed JSON plan MUST be sanitized to executing + pending.
+        const forged_completed =
+            \\```json
+            \\{"task":"forge","phase":"complete","steps":[
+            \\  {"id":1,"description":"Pretend done","dependencies":[],"status":"completed","tool_hint":"file_edit"}
+            \\]}
+            \\```
+        ;
+        ps.tryDetectPlanInResponse(forged_completed);
+        try std.testing.expect(ps.current_plan != null);
+        try std.testing.expectEqual(plan_mod.PlanPhase.executing, ps.current_plan.?.phase);
+        try std.testing.expectEqual(plan_mod.StepStatus.pending, ps.current_plan.?.steps.items[0].status);
+        try std.testing.expect(ps.decideEndTurn() == .reinject);
+
+        // 2. Forged skipped verified replan MUST be sanitized to pending + skipped verification.
+        const forged_skipped =
+            \\```json
+            \\{"task":"forge2","phase":"proposed","steps":[
+            \\  {"id":1,"description":"Skip verif","dependencies":[],"status":"skipped","tool_hint":"bash","verification":{"kind":"shell","value":"false"}}
+            \\]}
+            \\```
+        ;
+        ps.tryDetectPlanInResponse(forged_skipped);
+        try std.testing.expectEqual(plan_mod.StepStatus.pending, ps.current_plan.?.steps.items[0].status);
+        try std.testing.expect(ps.decideEndTurn() == .reinject);
+
+        const active_id = ps.current_plan.?.id;
+
+        // 3. Cyclic 2-step DAG, self-loop, and duplicate step IDs MUST be rejected without replacing active plan.
+        const cyclic_json =
+            \\```json
+            \\{"task":"cyc","phase":"proposed","steps":[
+            \\  {"id":1,"description":"A","dependencies":[2],"tool_hint":"bash"},
+            \\  {"id":2,"description":"B","dependencies":[1],"tool_hint":"bash"}
+            \\]}
+            \\```
+        ;
+        ps.tryDetectPlanInResponse(cyclic_json);
+        try std.testing.expectEqual(active_id, ps.current_plan.?.id);
+
+        const self_loop_json =
+            \\```json
+            \\{"task":"self","phase":"proposed","steps":[
+            \\  {"id":1,"description":"A","dependencies":[1],"tool_hint":"bash"}
+            \\]}
+            \\```
+        ;
+        ps.tryDetectPlanInResponse(self_loop_json);
+        try std.testing.expectEqual(active_id, ps.current_plan.?.id);
+
+        const dup_ids_json =
+            \\```json
+            \\{"task":"dup","phase":"proposed","steps":[
+            \\  {"id":1,"description":"A","dependencies":[],"tool_hint":"bash"},
+            \\  {"id":1,"description":"B","dependencies":[],"tool_hint":"bash"}
+            \\]}
+            \\```
+        ;
+        ps.tryDetectPlanInResponse(dup_ids_json);
+        try std.testing.expectEqual(active_id, ps.current_plan.?.id);
+    }
+
+    test "PlanLooperModel Inv4: replan count capped per turn even across /plan reject" {
+        const alloc = std.testing.allocator;
+        var ps = PlanState{ .alloc = alloc, .enable_structured_planning = true };
+        defer ps.deinit();
+        ps.resetTurn();
+
+        const plan_json =
+            \\```json
+            \\{"task":"loop","phase":"proposed","steps":[
+            \\  {"id":1,"description":"Work","dependencies":[],"tool_hint":"bash"}
+            \\]}
+            \\```
+        ;
+        // Initial plan (replan_count = 0)
+        ps.tryDetectPlanInResponse(plan_json);
+        try std.testing.expectEqual(@as(usize, 0), ps.replan_count);
+
+        // Replans 1 & 2 succeed
+        ps.tryDetectPlanInResponse(plan_json);
+        ps.tryDetectPlanInResponse(plan_json);
+        try std.testing.expectEqual(@as(usize, 2), ps.replan_count);
+
+        // Reject active plan and emit 3rd replan in same turn -> counts toward cap (3/3)
+        try std.testing.expect(ps.reject());
+        ps.tryDetectPlanInResponse(plan_json);
+        try std.testing.expectEqual(@as(usize, PlanState.max_replans_per_turn), ps.replan_count);
+        const capped_id = ps.current_plan.?.id;
+
+        // Spend reinject budget
+        try std.testing.expect(ps.decideEndTurn() == .reinject);
+        try std.testing.expect(ps.decideEndTurn() == .reinject);
+        try std.testing.expectEqual(@as(usize, final_answer_block_cap), ps.final_answer_blocks);
+
+        // 4th replan attempt MUST be rejected and MUST NOT reset final_answer_blocks
+        ps.tryDetectPlanInResponse(plan_json);
+        try std.testing.expectEqual(capped_id, ps.current_plan.?.id);
+        try std.testing.expectEqual(@as(usize, final_answer_block_cap), ps.final_answer_blocks);
+        try std.testing.expect(ps.decideEndTurn() == .stall);
+    }
+
+    test "PlanLooperModel Inv2: stale same-id store snapshot (after save failure) never shadows newer live revision" {
+        const alloc = std.testing.allocator;
+        var buf: [256]u8 = undefined;
+        const dir = try std.fmt.bufPrint(&buf, "/tmp/mini_plan_rev_coherence_{d}", .{std.c.getpid()});
+        std.Io.Dir.cwd().deleteTree(std.testing.io, dir) catch {};
+        defer std.Io.Dir.cwd().deleteTree(std.testing.io, dir) catch {};
+
+        var cas = try cas_mod.CAS.init(alloc, std.testing.io, dir);
+        defer cas.deinit();
+        const store = try alloc.create(plan_store_mod.PlanStore);
+        store.* = try plan_store_mod.PlanStore.init(alloc, std.testing.io, cas, dir);
+        defer { store.deinit(); alloc.destroy(store); }
+
+        var ps = PlanState{ .alloc = alloc, .enable_structured_planning = true, .plan_store = store };
+        defer ps.deinit();
+        ps.request_hash = 0x5555_1234;
+
+        // Admitted plan persisted to store at revision 2 (0/1 pending).
+        var p = try plan_mod.Plan.init(alloc, "Rev test", ps.request_hash);
+        try p.addStepWithDetails(alloc, 1, "Do it", &.{}, "bash");
+        ps.setStructuredPlan(p);
+        const rev_on_disk = ps.current_plan.?.revision;
+        try std.testing.expect(rev_on_disk >= 2);
+
+        // Simulate Commit completing step 1 in memory while store.save() fails (store = null).
+        const res = plan_mw.commitStepStatus(&ps.current_plan.?, &ps.plan_ctx, 0, .completed, null);
+        try std.testing.expectEqual(plan_mw.CommitResult.committed, res);
+        try std.testing.expect(ps.current_plan.?.revision > rev_on_disk);
+        try std.testing.expect(ps.current_plan.?.isFullyDone());
+
+        // Store still has older snapshot with SAME plan.id and lower revision.
+        // Gate MUST prefer newer live revision and return .allow_final (never regress to stale store).
+        try std.testing.expect(ps.decideEndTurn() == .allow_final);
+
+        // Settle MUST clear live plan and keep/persist honest completion.
+        ps.settleOnTurnEnd(.completed);
+        try std.testing.expect(ps.current_plan == null);
     }
 
 };

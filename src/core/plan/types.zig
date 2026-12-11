@@ -288,6 +288,10 @@ pub const Plan = struct {
     parent_plan_id: ?u64 = null,
     /// Hash of user request for plan matching/restore.
     request_hash: u64,
+    /// Monotonic revision bumped by Commit/Verification middleware on every write.
+    /// Used by Gate/Settle to ensure store snapshots never regress live state under
+    /// transient save failures (PlanLooperModel.lean: verified_store_live_coherence).
+    revision: u64 = 0,
     /// Lifecycle phase; `proposed` for freshly parsed plans.
     phase: PlanPhase = .proposed,
 
@@ -318,6 +322,7 @@ pub const Plan = struct {
         copy.created_at = self.created_at;
         copy.completed_at = self.completed_at;
         copy.parent_plan_id = self.parent_plan_id;
+        copy.revision = self.revision;
         copy.phase = self.phase;
 
         for (self.steps.items) |step| {
@@ -453,13 +458,14 @@ pub const Plan = struct {
     }
 
     /// True when every step that declares a verification requirement has
-    /// actually passed it. A step without a `verification` block is exempt
-    /// (legacy tool_hint completion).
+    /// actually passed it. Neither `.completed` nor `.skipped` may bypass a
+    /// declared verification check (PlanLooperModel.lean: verificationSatisfiedStrict).
     pub fn verificationSatisfied(self: *const Plan) bool {
         var i: usize = 0;
         while (i < self.steps.items.len) {
             const step = self.steps.items[i];
-            if (step.verification != null and step.status == .completed and
+            if (step.verification != null and
+                (step.status == .completed or step.status == .skipped) and
                 step.verification_status != .passed)
             {
                 return false;
@@ -602,6 +608,8 @@ pub const Plan = struct {
             try buf.appendSlice(alloc, ",\"parent_plan_id\":null");
         }
 
+        try buf.appendSlice(alloc, ",\"revision\":");
+        try buf.appendSlice(alloc, try std.fmt.bufPrint(&num_buf, "{d}", .{self.revision}));
         try buf.appendSlice(alloc, ",\"phase\":\"");
         try buf.appendSlice(alloc, @tagName(self.phase));
         try buf.append(alloc, '"');
@@ -657,6 +665,11 @@ pub const Plan = struct {
         if (root_obj.get("parent_plan_id")) |pid_val| {
             if (parseJsonU64(pid_val)) |pid| {
                 if (pid > 0) plan.parent_plan_id = pid;
+            }
+        }
+        if (root_obj.get("revision")) |rev_val| {
+            if (parseJsonU64(rev_val)) |rev| {
+                plan.revision = rev;
             }
         }
         if (root_obj.get("phase")) |ph_val| {
@@ -847,6 +860,26 @@ pub const PlanDrift = struct {
 // 3. For each step, run depth-first search tracking current recursion stack
 // 4. If any back-edge is hit (rec_stack contains node), report cycle (false)
 // 5. Return true if no cycles found
+
+/// Check whether every step in `steps` has a distinct `id`.
+/// Prevents duplicate-ID shadowing in DAG cycle checks and dependency routing.
+pub fn hasUniqueStepIds(steps: []const PlanStep) bool {
+    // PSEUDOCODE: Pairwise check over small step slice (zero heap allocation).
+    for (steps, 0..) |s, i| {
+        for (steps[i + 1 ..]) |other| {
+            if (s.id == other.id) return false;
+        }
+    }
+    return true;
+}
+
+/// Complete admission well-formedness check matching `PlanLooperModel.validPlanDAG`:
+/// non-empty, unique step IDs, and acyclic dependency graph.
+pub fn isValidDAG(steps: []const PlanStep) bool {
+    if (steps.len == 0) return false;
+    if (!hasUniqueStepIds(steps)) return false;
+    return validateDAG(steps);
+}
 
 /// Check if a plan has a valid DAG without cycles.
 pub fn validateDAG(steps: []const PlanStep) bool {

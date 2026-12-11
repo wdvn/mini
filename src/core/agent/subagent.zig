@@ -71,12 +71,12 @@ pub fn maybeBatchPlanStep(
         plan,
         ids,
         &batchSubagentRunner,
-        self.config.plan_review_gate,
+        true,
     );
     defer self.alloc.free(out.subagent_output);
 
     // Journal the review verdict when a review ran.
-    if (self.config.plan_review_gate) {
+    {
         if (self.journal) |*j| {
             const desc = try std.fmt.allocPrint(self.alloc,
                 "batch review ({d} steps): critical={d} important={d} minor={d} blocked={}",
@@ -145,7 +145,7 @@ pub fn maybeBatchPlanStep(
 /// is only completed on a passing verification (or unblocked review).
 /// Returns an advisory string to append to tool results, or null.
 pub fn maybeDispatchPlanStep(self: *AgentLoop, act_id: usize) !?[]u8 {
-    if (!self.config.plan_subagent_dispatch) return null;
+    if (!self.config.enable_structured_planning) return null;
     if (self.plan.current_plan == null) return null;
     const plan = &self.plan.current_plan.?;
     const ctx = &self.plan.plan_ctx;
@@ -172,12 +172,12 @@ pub fn maybeDispatchPlanStep(self: *AgentLoop, act_id: usize) !?[]u8 {
     const out = try plan_dispatch.dispatchStep(
         self.io, self.alloc, plan, step,
         &subagentRunner,
-        self.config.plan_review_gate,
+        true,
     );
     defer self.alloc.free(out.subagent_output);
 
     // Journal the review verdict when a review ran.
-    if (self.config.plan_review_gate) {
+    {
         if (self.journal) |*j| {
             const desc = try std.fmt.allocPrint(self.alloc,
                 "review verdict: critical={d} important={d} minor={d} blocked={}",

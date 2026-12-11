@@ -680,23 +680,17 @@ pub const AgentLoop = struct {
             .last_recovery_class = null,
             .session_mode = if (utils.isSubagent()) .subagent else .repl,
             .plan = blk: {
-                var ps = plan_integration.PlanState.init(alloc, io, config, cas);
-                // #100 follow-up: ACP/headless/subagent turns have no human to
-                // answer `/plan approve`. SessionMode is resolved by main
-                // after init (see syncNonInteractiveMode), so seed from the
-                // subagent signal here and let main refine it.
-                ps.non_interactive = utils.isSubagent();
-                break :blk ps;
+                // No approval-gate config: proposed plans auto-advance to
+                // executing in every mode; nothing parks awaiting approval.
+                break :blk plan_integration.PlanState.init(alloc, io, config, cas);
             },
         };
     }
 
-    /// Syncs plan non-interactivity from the resolved SessionMode (#100
-    /// follow-up). Call after `session_mode` is assigned (main resolves it
-    /// from CLI args post-init): ACP/single-shot/subagent turns have no
-    /// human to answer `/plan approve`, so they must never park.
+    /// Kept as a no-op for call compatibility: there is no approval gate
+    /// anymore, so plan behaviour no longer depends on session mode.
     pub fn syncNonInteractiveMode(self: *AgentLoop) void {
-        self.plan.non_interactive = self.session_mode != .repl;
+        _ = self;
     }
 
     /// Releases memory.
@@ -1943,7 +1937,7 @@ fn recordSkillLoaded(self: *AgentLoop, tool_name: []const u8, input_json: ?[]con
         // ALL behavior must be a no-op — so the reinject is additionally
         // gated on enable_structured_planning (it only re-emits plan/skill
         // context that would not exist in State A anyway).
-        if (self.config.post_compact_reinject and self.config.enable_structured_planning) {
+        if (self.config.enable_structured_planning) {
             self.reinjectPostCompactContext(act_id);
         }
     }

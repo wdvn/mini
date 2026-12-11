@@ -239,15 +239,8 @@ pub fn applyMediaJsonConfig(cfg: *const JsonConfig, env_map: *std.process.Enviro
 pub fn applyPlanningJsonConfig(cfg: *const JsonConfig, env_map: *std.process.Environ.Map) usize {
     var count: usize = 0;
     if (cfg.enable_structured_planning) |val| count += setEnvBool(env_map, "MINI_ENABLE_STRUCTURED_PLANNING", val);
-    if (cfg.plan_drift_detection) |val| count += setEnvBool(env_map, "MINI_PLAN_DRIFT_DETECTION", val);
     if (cfg.plan_max_steps) |val| count += setEnvInt(usize, env_map, "MINI_PLAN_MAX_STEPS", val);
     if (cfg.plans_dir) |val| count += setEnvDefault(env_map, "MINI_PLANS_DIR", val);
-    if (cfg.prompt_enforcement_enabled) |val| count += setEnvBool(env_map, "MINI_PROMPT_ENFORCEMENT_ENABLED", val);
-    if (cfg.plan_verification_gate) |val| count += setEnvBool(env_map, "MINI_PLAN_VERIFICATION_GATE", val);
-    if (cfg.plan_approval_gate) |val| count += setEnvBool(env_map, "MINI_PLAN_APPROVAL_GATE", val);
-    if (cfg.post_compact_reinject) |val| count += setEnvBool(env_map, "MINI_POST_COMPACT_REINJECT", val);
-    if (cfg.plan_subagent_dispatch) |val| count += setEnvBool(env_map, "MINI_PLAN_SUBAGENT_DISPATCH", val);
-    if (cfg.plan_review_gate) |val| count += setEnvBool(env_map, "MINI_PLAN_REVIEW_GATE", val);
     if (cfg.tool_timeout_default_ms) |val| count += setEnvInt(u32, env_map, "MINI_TOOL_TIMEOUT_DEFAULT_MS", val);
     return count;
 }

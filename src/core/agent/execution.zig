@@ -130,21 +130,12 @@ pub fn trackPlanToolExecution(self: *AgentLoop, act_id: usize, tu: proto.ToolUse
 
     plan_executor.bumpActCounters(&self.plan.plan_ctx);
 
-    // Approval gate. Interactive REPL: a `proposed` plan is not actionable
-    // until a human approves (standing advisory). Non-interactive
-    // (ACP/`-e`/subagent): nobody can approve mid-turn, so auto-approve
-    // below — otherwise steps never advance and the turn stalls (#100).
-    if (self.config.plan_approval_gate and plan.phase == .proposed and !self.plan.non_interactive) {
-        const note = try std.fmt.allocPrint(self.alloc,
-            \\[plan] The parsed plan is `proposed` — it is not actionable yet. Run `/plan approve` to start executing, or proceed with explicit user confirmation.
-        , .{});
-        return note;
-    }
     if (plan.phase == .rejected) return null;
-    // Without the approval gate the parsed plan is immediately actionable, so
-    // `proposed` must advance here; otherwise the phase stays `proposed` for
-    // the whole turn and no `plan_phase_changed` is ever journaled (1.5).
-    if (plan.phase == .approved or (plan.phase == .proposed and (!self.config.plan_approval_gate or self.plan.non_interactive))) {
+    // No approval-gate config: a parsed (`proposed`) or `approved` plan is
+    // immediately actionable and advances to `executing` on the first tool
+    // call; otherwise the phase stays `proposed` for the whole turn and no
+    // `plan_phase_changed` is ever journaled.
+    if (plan.phase == .approved or plan.phase == .proposed) {
         const from = @tagName(plan.phase);
         plan.phase = .executing;
         if (self.journal) |*j| {
@@ -154,7 +145,7 @@ pub fn trackPlanToolExecution(self: *AgentLoop, act_id: usize, tu: proto.ToolUse
         }
     }
 
-    if (self.config.prompt_enforcement_enabled and self.config.plan_drift_detection) {
+    {
         if (plan_monitor.checkPlanDrift(plan, &self.plan.plan_ctx, tu.name)) |d| {
             self.plan.plan_drift_score += d.drift_score;
             if (self.plan.plan_drift_score > 0.8) {
@@ -169,10 +160,10 @@ pub fn trackPlanToolExecution(self: *AgentLoop, act_id: usize, tu: proto.ToolUse
         const current_step = &plan.steps.items[self.plan.plan_ctx.current_step_idx];
         if (current_step.tool_hint) |hint| {
             if (std.mem.eql(u8, tu.name, hint)) {
-                // Verification gate. When enabled and the step
-                // carries a verification, the hint match is necessary-not-
-                // sufficient: run the check and only complete on .passed.
-                if (self.config.plan_verification_gate and current_step.verification != null) {
+                // Verification: when the step carries a verification, the
+                // hint match is necessary-not-sufficient: run the check and
+                // only complete on .passed. No verification -> hint match completes.
+                if (current_step.verification != null) {
                     const vstatus = plan_executor.verifyStep(
                         self.io, self.alloc, plan, &self.plan.plan_ctx,
                         &plan_executor.defaultVerificationRunner,
@@ -193,7 +184,7 @@ pub fn trackPlanToolExecution(self: *AgentLoop, act_id: usize, tu: proto.ToolUse
                         drift_advisory = adv;
                     }
                 } else {
-                    // Legacy path (no gate or no verification): hint match completes.
+                    // No verification on this step: hint match completes.
                     plan_executor.completeStep(plan, &self.plan.plan_ctx);
                     if (!utils.isSubagent()) main.stderrPrint("[agent] Plan step completed: {s}\n", .{current_step.description});
                 }
@@ -224,9 +215,11 @@ pub fn trackPlanToolExecution(self: *AgentLoop, act_id: usize, tu: proto.ToolUse
         if (plan.findReadyStepIndex()) |next_idx| {
             self.plan.plan_ctx.current_step_idx = next_idx;
             plan.steps.items[next_idx].status = .active;
-        } else {
-            self.plan.plan_ctx.is_complete = true;
         }
+        // No ready step: do NOT fake plan completion. Pending non-ready steps
+        // (blocked deps, failed/blocked steps) stay pending; gateFinalAnswer /
+        // settleOnTurnEnd decide the honest terminal phase. The guard above
+        // (is_complete or plan.isComplete()) already handled true completion.
     }
     return drift_advisory;
 }

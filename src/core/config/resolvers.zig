@@ -286,15 +286,8 @@ pub fn resolveReasoningAndMediaSettings(env_map: *const std.process.Environ.Map,
 
 pub const PlanningSettings = struct {
     enable_structured_planning: bool,
-    plan_drift_detection: bool,
     plan_max_steps: usize,
     plans_dir: ?[]const u8,
-    prompt_enforcement_enabled: bool,
-    plan_verification_gate: bool,
-    plan_approval_gate: bool,
-    post_compact_reinject: bool,
-    plan_subagent_dispatch: bool,
-    plan_review_gate: bool,
     tool_timeout_default_ms: u32,
 };
 
@@ -302,15 +295,8 @@ pub fn resolvePlanningSettings(env_map: *const std.process.Environ.Map) Planning
     const tool_to: u32 = if (env_map.get("MINI_TOOL_TIMEOUT_DEFAULT_MS")) |s| std.fmt.parseInt(u32, s, 10) catch 0 else 0;
     return .{
         .enable_structured_planning = if (env_map.get("MINI_ENABLE_STRUCTURED_PLANNING")) |v| std.mem.eql(u8, v, "1") or std.mem.eql(u8, v, "true") else true,
-        .plan_drift_detection = if (env_map.get("MINI_PLAN_DRIFT_DETECTION")) |v| std.mem.eql(u8, v, "1") or std.mem.eql(u8, v, "true") else true,
         .plan_max_steps = if (env_map.get("MINI_PLAN_MAX_STEPS")) |s| std.fmt.parseInt(usize, s, 10) catch 20 else 20,
         .plans_dir = env_map.get("MINI_PLANS_DIR"),
-        .prompt_enforcement_enabled = if (env_map.get("MINI_PROMPT_ENFORCEMENT_ENABLED")) |v| std.mem.eql(u8, v, "1") or std.mem.eql(u8, v, "true") else false,
-        .plan_verification_gate = if (env_map.get("MINI_PLAN_VERIFICATION_GATE")) |v| std.mem.eql(u8, v, "1") or std.mem.eql(u8, v, "true") else false,
-        .plan_approval_gate = if (env_map.get("MINI_PLAN_APPROVAL_GATE")) |v| std.mem.eql(u8, v, "1") or std.mem.eql(u8, v, "true") else false,
-        .post_compact_reinject = if (env_map.get("MINI_POST_COMPACT_REINJECT")) |v| std.mem.eql(u8, v, "1") or std.mem.eql(u8, v, "true") else true,
-        .plan_subagent_dispatch = if (env_map.get("MINI_PLAN_SUBAGENT_DISPATCH")) |v| std.mem.eql(u8, v, "1") or std.mem.eql(u8, v, "true") else false,
-        .plan_review_gate = if (env_map.get("MINI_PLAN_REVIEW_GATE")) |v| std.mem.eql(u8, v, "1") or std.mem.eql(u8, v, "true") else false,
         .tool_timeout_default_ms = tool_to,
     };
 }
@@ -448,15 +434,8 @@ pub fn applyReasoningMediaPlanningToConfig(
     cfg.image_input_max_bytes = r.image_input_max_bytes;
     cfg.tool_timeout_default_ms = p.tool_timeout_default_ms;
     cfg.enable_structured_planning = p.enable_structured_planning;
-    cfg.plan_drift_detection = p.plan_drift_detection;
     cfg.plan_max_steps = p.plan_max_steps;
     cfg.plans_dir = p.plans_dir;
-    cfg.prompt_enforcement_enabled = p.prompt_enforcement_enabled;
-    cfg.plan_verification_gate = p.plan_verification_gate;
-    cfg.plan_approval_gate = p.plan_approval_gate;
-    cfg.post_compact_reinject = p.post_compact_reinject;
-    cfg.plan_subagent_dispatch = p.plan_subagent_dispatch;
-    cfg.plan_review_gate = p.plan_review_gate;
 }
 
 /// Load configuration from environment variables (after calling loadDotEnv).

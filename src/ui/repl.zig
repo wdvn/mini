@@ -680,14 +680,8 @@ fn printConfig(agent: *agent_mod.AgentLoop) void {
     const planning_str: []const u8 = if (agent.plan.enable_structured_planning)
         std.fmt.bufPrint(
             &plan_buf,
-            "on (gates: vfy={d} appr={d} review={d} subagent={d}, max {d} steps)",
-            .{
-                @intFromBool(agent.config.plan_verification_gate),
-                @intFromBool(agent.config.plan_approval_gate),
-                @intFromBool(agent.config.plan_review_gate),
-                @intFromBool(agent.config.plan_subagent_dispatch),
-                agent.config.plan_max_steps,
-            },
+            "on (max {d} steps)",
+            .{agent.config.plan_max_steps},
         ) catch "on"
     else "off";
 
@@ -846,15 +840,8 @@ fn printAdvancedConfigHelp(io: std.Io) void {
         \\
         \\### Structured Planning
         \\  MINI_ENABLE_STRUCTURED_PLANNING Enable LLM-driven planning ("0" to disable, default: on)
-        \\  MINI_PLAN_DRIFT_DETECTION        Detect plan drift ("0" to disable, default: on)
         \\  MINI_PLAN_MAX_STEPS              Max plan steps per task (default: 20)
         \\  MINI_PLANS_DIR                    Plan persistence directory
-        \\  MINI_PROMPT_ENFORCEMENT_ENABLED  Inject plan/trajectory enforcement prompts ("1" to enable)
-        \\  MINI_PLAN_VERIFICATION_GATE      Require verification before step completion ("1" to enable)
-        \\  MINI_PLAN_APPROVAL_GATE          Require user approval before executing plan ("1" to enable)
-        \\  MINI_PLAN_REVIEW_GATE            Two-stage review after subagent-executed steps ("1" to enable)
-        \\  MINI_PLAN_SUBAGENT_DISPATCH      Dispatch plan steps to subagents ("1" to enable)
-        \\  MINI_POST_COMPACT_REINJECT       Re-inject plan context after MemAct compaction ("0" to disable)
         \\
         \\### MCP, Hooks & Sessions
         \\  MINI_MCP_CONFIG       Path to mcp.json server configuration

@@ -247,7 +247,26 @@ pub fn checkToolDedupeCache(
     return true;
 }
 
-pub fn postProcessToolResult(
+/// Issue #96: a single `tool_use_id` must yield exactly ONE `tool_result`.
+/// The plan advisory used to be pushed as a *second* result for the same id,
+/// which buried the real tool output (781/1375 ids had >1 result in a 24h
+/// window) and broke consumers that pair results to calls by id.
+///
+/// Fold the advisory into the result that was just pushed; never append a new
+/// element. Returns true when the merge was applied.
+fn mergeAdvisoryIntoLastResult(
+    results: *std.ArrayList(proto.ToolResult),
+    tool_use_id: []const u8,
+    merged: []const u8,
+) bool {
+    if (results.items.len == 0) return false;
+    const last = &results.items[results.items.len - 1];
+    if (!std.mem.eql(u8, last.tool_use_id, tool_use_id)) return false;
+    last.content = merged;
+    return true;
+}
+
+fn postProcessToolResult(
     self: *AgentLoop,
     act_id: usize,
     tu: proto.ToolUse,
@@ -278,7 +297,14 @@ pub fn postProcessToolResult(
         if (!loop_monitor.isExploratoryToolCall(tu.name, tu.input_json)) {
             if (try trackPlanToolExecution(self, act_id, tu)) |adv| {
                 try allocated_strings.append(self.alloc, adv);
-                try results.append(self.alloc, .{ .tool_use_id = tu.id, .content = adv, .is_error = false });
+                // Issue #96: one tool_use_id must produce exactly ONE tool_result.
+                // Appending a second result for the same id buries the real tool
+                // output (781/1375 ids got >1 result in a 24h window) and breaks
+                // consumers that pair results to calls by id. Fold the advisory
+                // into the result pushed above instead of emitting a new one.
+                const merged = try std.fmt.allocPrint(self.alloc, "{s}\n\n{s}", .{ truncated, adv });
+                try allocated_strings.append(self.alloc, merged);
+                _ = mergeAdvisoryIntoLastResult(results, tu.id, merged);
             }
         }
     }
@@ -580,6 +606,53 @@ pub fn executeTools(self: *AgentLoop, act_id: usize, response: *const proto.Resp
         .total_dur_ms = total_dur_ms,
         .tool_count = tool_count,
     };
+}
+
+test "execution: issue #96 - advisory folds into existing result instead of adding a second one" {
+    const alloc = std.testing.allocator;
+
+    var results = std.ArrayList(proto.ToolResult).empty;
+    defer results.deinit(alloc);
+
+    // Real tool output for one tool_use_id.
+    try results.append(alloc, .{
+        .tool_use_id = "call_1",
+        .content = "real tool output",
+        .is_error = false,
+    });
+
+    // The plan advisory must be folded into THAT result, never appended.
+    const applied = mergeAdvisoryIntoLastResult(&results, "call_1", "real tool output\n\n[plan] proposed");
+
+    try std.testing.expect(applied);
+    try std.testing.expectEqual(@as(usize, 1), results.items.len);
+    try std.testing.expectEqualStrings("real tool output\n\n[plan] proposed", results.items[0].content);
+    try std.testing.expectEqualStrings("call_1", results.items[0].tool_use_id);
+}
+
+test "execution: issue #96 - merge is refused when the last result belongs to another call" {
+    const alloc = std.testing.allocator;
+
+    var results = std.ArrayList(proto.ToolResult).empty;
+    defer results.deinit(alloc);
+
+    try results.append(alloc, .{
+        .tool_use_id = "call_A",
+        .content = "output A",
+        .is_error = false,
+    });
+
+    // Wrong id: must not touch unrelated results and must not append.
+    const applied = mergeAdvisoryIntoLastResult(&results, "call_B", "should not appear");
+    try std.testing.expect(!applied);
+    try std.testing.expectEqual(@as(usize, 1), results.items.len);
+    try std.testing.expectEqualStrings("output A", results.items[0].content);
+
+    // Empty list: must be a no-op, not a panic.
+    var empty = std.ArrayList(proto.ToolResult).empty;
+    defer empty.deinit(alloc);
+    try std.testing.expect(!mergeAdvisoryIntoLastResult(&empty, "call_B", "x"));
+    try std.testing.expectEqual(@as(usize, 0), empty.items.len);
 }
 
 test "execution: isVerificationBashCall detects build and test commands" {

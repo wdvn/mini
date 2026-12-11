@@ -438,7 +438,7 @@ fn makeShResult(ctx: ?*c.JSContext, ok: bool, exit_code: i32, stdout: []const u8
     return obj;
 }
 
-fn buildShCommandJson(alloc: Allocator, command: []const u8) ![]u8 {
+fn buildShCommandJson(alloc: Allocator, command: []const u8, timeout_ms: ?u64) ![]u8 {
     // PSEUDOCODE:
     // 1. Escape shell command string
     // 2. Format JSON payload {"command":"..."}
@@ -446,7 +446,11 @@ fn buildShCommandJson(alloc: Allocator, command: []const u8) ![]u8 {
     defer json_w.deinit();
     const cmd_escaped = try json_mod.escape(alloc, command);
     defer alloc.free(cmd_escaped);
-    try json_w.print("{{\"command\":\"{s}\"}}", .{cmd_escaped});
+    if (timeout_ms) |ms| {
+        try json_w.print("{{\"command\":\"{s}\",\"timeout_ms\":{d}}}", .{ cmd_escaped, ms });
+    } else {
+        try json_w.print("{{\"command\":\"{s}\"}}", .{cmd_escaped});
+    }
     return json_w.toOwnedSlice();
 }
 
@@ -466,7 +470,13 @@ fn jsMiniSh(ctx: ?*c.JSContext, this_val: c.JSValue, argc: c_int, argv: [*c]c.JS
     const command = jsStringSlice(ctx, argv[0], engine.alloc) orelse return c.JS_ThrowTypeError(ctx, "invalid command");
     defer engine.alloc.free(command);
 
-    const input_json = buildShCommandJson(engine.alloc, command) catch return JS_EXCEPTION;
+    var timeout_ms: ?u64 = null;
+    if (argc > 1 and c.JS_IsObject(argv[1]) != 0) {
+        if (jsOptInt(ctx, argv[1], "timeout_ms")) |v| {
+            if (v > 0) timeout_ms = @intCast(v);
+        }
+    }
+    const input_json = buildShCommandJson(engine.alloc, command, timeout_ms) catch return JS_EXCEPTION;
     defer engine.alloc.free(input_json);
 
     if (guardAndDispatchPre(engine, ctx, "bash", command, "Security Policy Error: mini.sh (bash) is blocked")) |v| return v;
@@ -637,7 +647,7 @@ fn jsMiniJobKill(ctx: ?*c.JSContext, this_val: c.JSValue, argc: c_int, argv: [*c
 
 // ---------------------------------------------------------------------------
 // mini.http(method, url, opts?)
-//   opts: { body?: string, headers?: {k:v}, max_body_size?: int, timeout_s?: int }
+//   opts: { body?: string, headers?: {k:v}, max_body_size?: int, timeout_s?: int, timeout_ms?: int }
 //   Returns: { status: int, body: string, truncated: bool, headers: {k:v} }
 // ---------------------------------------------------------------------------
 /// Read string property from JS object. Returns null if property does not exist.
@@ -693,6 +703,9 @@ fn parseHttpJsOptions(ctx: ?*c.JSContext, opts_val: c.JSValue, alloc: Allocator)
     }
     if (jsOptInt(ctx, opts_val, "timeout_s")) |v| {
         if (v > 0) opts.timeout_s_opt = @intCast(v);
+    }
+    if (jsOptInt(ctx, opts_val, "timeout_ms")) |v| {
+        if (v > 0) opts.timeout_s_opt = @intCast(@max(@as(i64, 1), @divTrunc(v + 999, 1000)));
     }
     return opts;
 }

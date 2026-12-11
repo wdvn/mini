@@ -416,6 +416,27 @@ pub const McpServer = struct {
         return null;
     }
 
+
+/// Inject the model-estimated `timeout_ms` property into an MCP tool schema
+/// (object schemas only; already-declaring or invalid schemas pass through).
+pub fn injectTimeoutSchema(alloc: std.mem.Allocator, schema_json: []const u8) ![]u8 {
+    if (std.mem.indexOf(u8, schema_json, "\"timeout_ms\"") != null) {
+        return alloc.dupe(u8, schema_json);
+    }
+    const close = std.mem.lastIndexOfScalar(u8, schema_json, '}') orelse return alloc.dupe(u8, schema_json);
+    const tail = std.mem.trim(u8, schema_json[close + 1 ..], " \t\n\r");
+    if (tail.len != 0) return alloc.dupe(u8, schema_json);
+    const empty = std.mem.trim(u8, schema_json[1..close], " \t\n\r").len == 0;
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(alloc);
+    try out.appendSlice(alloc, schema_json[0..close]);
+    if (!empty) try out.append(alloc, ',');
+    try out.appendSlice(alloc, "\"timeout_ms\":\"integer milliseconds the MODEL estimates this call needs (always set it; clamped 1000..3600000)\"");
+    try out.append(alloc, '}');
+    defer out.deinit(alloc);
+    return alloc.dupe(u8, out.items);
+}
+
     fn registerDiscoveredTool(self: *McpServer, tool_json: []const u8) !void {
         // PSEUDOCODE: Extract tool name, description, schema, and append to server tools list.
         const name = json.findString(tool_json, "name") orelse return;
@@ -428,7 +449,7 @@ pub const McpServer = struct {
             .tool_name = try self.alloc.dupe(u8, name),
             .prefixed_name = prefixed,
             .description = try self.alloc.dupe(u8, desc),
-            .input_schema_json = try self.alloc.dupe(u8, schema),
+            .input_schema_json = injectTimeoutSchema(self.alloc, schema) catch try self.alloc.dupe(u8, schema),
         });
     }
 

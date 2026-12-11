@@ -83,8 +83,20 @@ fn envMs(name: []const u8) ?u64 {
     return if (c == 0) null else c;
 }
 
-/// Per-call override from the tool input JSON: `timeout_ms` wins, then
-/// `timeout_s` / `timeout_secs` (seconds → ms). 0/negative = no override.
+/// Estimate the model is instructed to supply on EVERY tool call. The schema
+/// injection below advertises `timeout_ms` on every tool; this is the value
+/// the model itself estimates for the work it is about to start.
+pub const ESTIMATE_FIELD = "timeout_ms";
+
+/// JSON fragment injected into every tool's input schema. The model MUST
+/// estimate its own budget for each call (see prompts/system.zig guidance);
+/// the runtime clamps it to [MIN_MS, MAX_MS].
+pub const SCHEMA_FRAGMENT =
+    ",\"timeout_ms\":\"integer milliseconds the MODEL estimates this call needs (always set it; clamped 1000..3600000)\"";
+
+/// Per-call override from the tool input JSON (the model's own estimate):
+/// `timeout_ms` wins, then `timeout_s` / `timeout_secs` (seconds → ms).
+/// 0/negative = no estimate supplied.
 pub fn inputOverrideMs(input_json: []const u8) ?u64 {
     if (input_json.len == 0) return null;
     if (json.findInt(input_json, "timeout_ms", i64)) |v| {
@@ -99,7 +111,12 @@ pub fn inputOverrideMs(input_json: []const u8) ?u64 {
     return null;
 }
 
-/// Resolution order: per-call JSON → `MINI_TOOL_TIMEOUT_<KIND>_MS` →
+/// Whether the model itself supplied an estimate for this call.
+pub fn hasModelEstimate(input_json: []const u8) bool {
+    return inputOverrideMs(input_json) != null;
+}
+
+/// Resolution order: model's own estimate (per-call JSON) → env overrides → kind default.
 /// `MINI_TOOL_TIMEOUT_<TOOL>_MS` → `MINI_TOOL_TIMEOUT_DEFAULT_MS` → kind default.
 pub fn resolveTimeoutMs(tool_name: []const u8, input_json: []const u8) u64 {
     if (inputOverrideMs(input_json)) |v| return v;
@@ -266,4 +283,12 @@ test "cancel token flips" {
     try std.testing.expect(tok.isCancelled());
     tok.reset();
     try std.testing.expect(!tok.isCancelled());
+}
+
+test "model-estimate helpers: schema fragment + hasModelEstimate" {
+    try std.testing.expect(std.mem.indexOf(u8, SCHEMA_FRAGMENT, ESTIMATE_FIELD) != null);
+    try std.testing.expect(hasModelEstimate("{\"command\":\"x\",\"timeout_ms\":45000}"));
+    try std.testing.expect(!hasModelEstimate("{\"command\":\"x\"}"));
+    try std.testing.expect(!hasModelEstimate("{}"));
+    try std.testing.expect(!hasModelEstimate("{\"timeout_ms\":0}"));
 }

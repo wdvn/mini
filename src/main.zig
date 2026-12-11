@@ -511,6 +511,7 @@ fn runApp(init: std.process.Init) !u8 {
 
     var mcp = mcp_mod.McpClientManager.init(alloc);
     defer mcp.deinit();
+    tools_mod.initSchemaInjection(alloc);
     setupMcp(init.io, init.environ_map, &args, &cfg, &mcp);
 
     var agent = agent_mod.AgentLoop.init(alloc, init.io, &cfg) catch |e| {

@@ -65,3 +65,36 @@ test "coordinator lifecycle without watchdog timeout state" {
     try testing.expectEqual(act_queue.ActStatus.idle, done.status);
     try testing.expectEqual(@as(usize, 1), done.completed_acts);
 }
+
+test "every advertised schema carries timeout_ms and model estimate wins" {
+    const alloc = testing.allocator;
+
+    // Built-ins after one-time injection: every schema must advertise it.
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    registry.initSchemaInjection(arena.allocator());
+    const defs = registry.getDefinitions();
+    try testing.expect(defs.len > 0);
+    for (defs) |d| {
+        try testing.expect(std.mem.indexOf(u8, d.input_schema_json, "\"timeout_ms\"") != null);
+    }
+
+    // Injection is idempotent and handles empty-object schemas.
+    const inj = try registry.withModelTimeoutSchema(alloc, "{}");
+    defer alloc.free(inj);
+    try testing.expect(std.mem.indexOf(u8, inj, "\"timeout_ms\"") != null);
+    const again = try registry.withModelTimeoutSchema(alloc, inj);
+    defer alloc.free(again);
+    try testing.expectEqual(inj.len, again.len);
+
+    // The model estimate is the primary resolution path.
+    try testing.expect(tool_timeout.hasModelEstimate("{\"command\":\"x\",\"timeout_ms\":45000}"));
+    try testing.expect(!tool_timeout.hasModelEstimate("{\"command\":\"x\"}"));
+    try testing.expectEqual(@as(u64, 45000), tool_timeout.resolveTimeoutMs("bash", "{\"timeout_ms\":45000}"));
+
+    // Missing estimate still dispatches via kind fallback (internal calls).
+    const res = try registry.executeToolDetailed(alloc, testing.io, "bash", "{\"command\":\"printf ESTIMATE_FALLBACK_OK\"}");
+    defer alloc.free(res.output);
+    try testing.expect(!res.timed_out);
+    try testing.expect(std.mem.indexOf(u8, res.output, "ESTIMATE_FALLBACK_OK") != null);
+}

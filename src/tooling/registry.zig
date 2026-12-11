@@ -285,6 +285,42 @@ pub fn executeToolDetailed(alloc: Allocator, io: std.Io, name: []const u8, input
     return outcome;
 }
 
+
+/// Inject the model-estimated `timeout_ms` property into a tool input schema
+/// so the model supplies its own budget on every call. Returns an owned
+/// schema; if the schema already declares `timeout_ms` (bash/codeact do),
+/// it is returned unchanged (duped). Object schemas only — anything else is
+/// returned duped as-is.
+pub fn withModelTimeoutSchema(alloc: Allocator, schema_json: []const u8) ![]u8 {
+    if (std.mem.indexOf(u8, schema_json, "\"timeout_ms\"") != null) {
+        return alloc.dupe(u8, schema_json);
+    }
+    const close = std.mem.lastIndexOfScalar(u8, schema_json, '}') orelse return alloc.dupe(u8, schema_json);
+    const tail = std.mem.trim(u8, schema_json[close + 1 ..], " \t\n\r");
+    if (tail.len != 0) return alloc.dupe(u8, schema_json);
+    const empty = std.mem.trim(u8, schema_json[1..close], " \t\n\r").len == 0;
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(alloc);
+    try out.appendSlice(alloc, schema_json[0..close]);
+    if (!empty) try out.append(alloc, ',');
+    try out.appendSlice(alloc, "\"timeout_ms\":\"integer milliseconds the MODEL estimates this call needs (always set it; clamped 1000..3600000)\"");
+    try out.append(alloc, '}');
+    defer out.deinit(alloc);
+    return alloc.dupe(u8, out.items);
+}
+
+
+/// One-time injection of `timeout_ms` into every advertised built-in schema.
+/// Called by main once (alloc lives for the process). Later calls are no-ops
+/// because the schema then already contains `timeout_ms`. Safe to call from
+/// tests with a scratch allocator only via `injectForTest` — production
+/// callers must pass the process-lifetime gpa.
+pub fn initSchemaInjection(alloc: Allocator) void {
+    for (&definitions) |*td| {
+        td.input_schema_json = withModelTimeoutSchema(alloc, td.input_schema_json) catch td.input_schema_json;
+    }
+}
+
 /// Execute tool by name.
 /// Returns string result. Caller must free.
 pub fn executeTool(alloc: Allocator, io: std.Io, name: []const u8, input_json: []const u8) ![]u8 {
@@ -295,7 +331,7 @@ pub fn executeTool(alloc: Allocator, io: std.Io, name: []const u8, input_json: [
 // Tool metadata
 // ---------------------------------------------------------------------------
 
-pub const definitions = [_]proto.ToolDefinition{
+pub var definitions = [_]proto.ToolDefinition{
     .{
         .name = "codeact",
         .description = "Execute JavaScript in an embedded CodeAct QuickJS VM with direct access to the global `mini` object.\n" ++
@@ -987,7 +1023,8 @@ const extended_triggers = [_]Trigger{
 /// Buffer for filtered tool list (module-level, single-threaded safe).
 var filtered_buf: [definitions.len + 64]proto.ToolDefinition = undefined;
 
-/// Return all tool definitions.
+/// Return all tool definitions (built-ins already carry `timeout_ms` after
+/// `initSchemaInjection`).
 pub fn getDefinitions() []const proto.ToolDefinition {
     return &definitions;
 }
@@ -1287,7 +1324,7 @@ fn executeSkillDetail(alloc: Allocator, io: std.Io, input_json: []const u8) ![]u
             return std.fmt.allocPrint(
                 alloc,
                 "## Tool: {s}\n\n{s}\n\n**Schema:**\n```json\n{s}\n```",
-                .{ td.name, td.description, td.input_schema_json },
+                .{ td.name, td.description, withModelTimeoutSchema(alloc, td.input_schema_json) catch td.input_schema_json },
             );
         }
     }

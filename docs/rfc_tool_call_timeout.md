@@ -102,3 +102,16 @@ Hệ quả:
   bash trong ngân → kết quả bình thường; http tới server chậm → timeout.
 - Chạy targeted: `zig build test-unit-only -Dunit-filter=...` theo AGENTS.md
   (tránh full suite treo ở benchmark).
+
+
+## 6. Model-estimated timeout (luôn luôn)
+
+Mọi tool schema quảng bá `timeout_ms` (tiêm tự động ở registry cho cả built-in
+lẫn MCP động; bash/codeact khai báo sẵn). System prompt yêu cầu model **tự
+ước lượng thời gian cần thiết và luôn luôn đặt `timeout_ms` cho mọi call**.
+Thứ tự phân giải giữ nguyên: estimate của model (JSON) → env `MINI_TOOL_TIMEOUT_*`
+→ mặc định theo loại — nhưng estimate giờ là đường chính, fallback chỉ còn
+cho đường gọi nội bộ/không phải LLM (hooks, subagent nội bộ). Estimate được
+clamp `[1000, 3600000]` ms. Trong CodeAct, `mini.sh` / `mini.http` /
+`mini.callTool` nhận `timeout_ms` riêng từng thao tác trong ngân `codeact`
+bao ngoài (đã clamp theo thời gian còn lại).

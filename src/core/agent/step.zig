@@ -959,6 +959,14 @@ fn handleEndTurnStop(
             loop.last_agent_decision = .fail_stalled;
             loop.last_step_outcome = .protocol_failure;
             loop.last_turn_outcome = .stalled;
+            // Issue #100: a manual-approval `proposed` plan parks here as
+            // awaiting approval — surface it instead of a bare stall.
+            if (loop.plan.plan_approval_gate) {
+                if (loop.plan.getAwaitingApprovalDirective(loop.alloc)) |directive| {
+                    defer loop.alloc.free(directive);
+                    try loop.history.addUser(directive);
+                }
+            }
             if (loop.journal) |*j| {
                 j.recordEvent(loop.io, act_id, .plan_final_answer_blocked, "reason=action_loop_stalled") catch {};
             }

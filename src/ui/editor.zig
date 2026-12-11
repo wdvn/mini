@@ -77,6 +77,10 @@ pub const LineEditor = struct {
     paste_undo_pushed: bool,
     /// Buffer accumulating paste content before flushing to main buffer.
     paste_buf: std.ArrayListUnmanaged(u8),
+    /// Bytes read from stdin after a submit but belonging to the NEXT line
+    /// (e.g. two lines sent in one read chunk, or paste + Enter typed ahead).
+    /// Replayed at the start of the next readLine instead of being dropped.
+    pending_input: std.ArrayListUnmanaged(u8),
     /// Test-only: suppress writing stdout during redraw (no valid std.Io).
     suppress_redraw: bool,
     /// Timestamp of the most recent Ctrl+C press (ms).
@@ -111,6 +115,7 @@ pub const LineEditor = struct {
             .pasting = false,
             .paste_undo_pushed = false,
             .paste_buf = .empty,
+            .pending_input = .empty,
             .suppress_redraw = false,
             .last_ctrl_c_ms = 0,
             .exit_pending = false,
@@ -122,6 +127,7 @@ pub const LineEditor = struct {
         self.draft.deinit(self.alloc);
         self.buf.deinit(self.alloc);
         self.paste_buf.deinit(self.alloc);
+        self.pending_input.deinit(self.alloc);
         
         var u: usize = 0;
         var ui: usize = if (self.undo_head >= self.undo_len) self.undo_head - self.undo_len else UNDO_DEPTH - (self.undo_len - self.undo_head);
@@ -534,23 +540,27 @@ pub const LineEditor = struct {
         // 3. Render logical lines with multiline indent and calculate cursor row/col.
         // 4. Move terminal cursor to calculated position and flush buffer.
         if (self.suppress_redraw) return;
-        var out_buf: [8192]u8 = undefined;
-        var w = std.Io.Writer.fixed(&out_buf);
+        // Growing writer: a fixed 8KB buffer silently dropped the whole frame
+        // once a large paste pushed the render past the cap (WriteFailed ->
+        // early return -> nothing written, cursor tracking desynced, prompt gone).
+        var out = std.Io.Writer.Allocating.init(self.alloc);
+        defer out.deinit();
+        const w = &out.writer;
 
-        renderClearPrevious(&w, self.cursor_row, self.limit_msg) catch return;
+        renderClearPrevious(w, self.cursor_row, self.limit_msg) catch return;
 
         const term_size = term.getTerminalSize();
         const cols: usize = if (term_size.cols > 0) term_size.cols else 80;
         const prompt_w = unicode.visibleWidth(prompt);
 
-        const layout = self.renderLogicalLines(&w, prompt, prompt_w, cols) catch return;
-        positionCursor(&w, layout.total_rows, layout.cur_row, layout.cur_col) catch return;
+        const layout = self.renderLogicalLines(w, prompt, prompt_w, cols) catch return;
+        positionCursor(w, layout.total_rows, layout.cur_row, layout.cur_col) catch return;
 
         self.rendered_rows = layout.total_rows;
         self.cursor_row = layout.cur_row;
 
         const stdout_file = std.Io.File.stdout();
-        stdout_file.writeStreamingAll(io, out_buf[0..w.end]) catch {};
+        stdout_file.writeStreamingAll(io, out.written()) catch {};
     }
 
     // -----------------------------------------------------------------------
@@ -569,7 +579,10 @@ pub const LineEditor = struct {
         raw.iflag.IXON = false;
         raw.cc[@intFromEnum(std.posix.V.MIN)] = 1;
         raw.cc[@intFromEnum(std.posix.V.TIME)] = 0;
-        try std.posix.tcsetattr(stdin_fd, .FLUSH, raw);
+        // NOW, not FLUSH: FLUSH discards bytes already queued on stdin, so a
+        // burst containing two lines (or paste + Enter typed ahead while the
+        // previous turn ran) lost everything after the first line.
+        try std.posix.tcsetattr(stdin_fd, .NOW, raw);
         return orig_termios;
     }
 
@@ -638,12 +651,15 @@ pub const LineEditor = struct {
             }
         }
 
-        if (self.rendered_rows > self.cursor_row) {
-            var move_down_buf: [32]u8 = undefined;
-            const seq = std.fmt.bufPrint(&move_down_buf, "\x1b[{d}B", .{self.rendered_rows - self.cursor_row}) catch "";
-            stdout_file.writeStreamingAll(io, seq) catch {};
+        // suppress_redraw also mutes terminal writes so unit tests stay safe.
+        if (!self.suppress_redraw) {
+            if (self.rendered_rows > self.cursor_row) {
+                var move_down_buf: [32]u8 = undefined;
+                const seq = std.fmt.bufPrint(&move_down_buf, "\x1b[{d}B", .{self.rendered_rows - self.cursor_row}) catch "";
+                stdout_file.writeStreamingAll(io, seq) catch {};
+            }
+            stdout_file.writeStreamingAll(io, "\r\n") catch {};
         }
-        stdout_file.writeStreamingAll(io, "\r\n") catch {};
         return try self.alloc.dupe(u8, self.buf.items);
     }
 
@@ -852,6 +868,15 @@ pub const LineEditor = struct {
                 break;
             }
             if (try self.processInputByte(io, stdin_file, stdout_file, prompt, chunk, &i)) |submitted| {
+                // i still points at the submitting byte (handleEnterKey returns
+                // before processInputByte advances it). Anything after it in this
+                // same read chunk belongs to the NEXT line: keep it for the next
+                // readLine instead of silently dropping it (two-line burst,
+                // paste + Enter typed ahead).
+                if (i + 1 < chunk.len) {
+                    self.pending_input.clearRetainingCapacity();
+                    self.pending_input.appendSlice(self.alloc, chunk[i + 1 ..]) catch {};
+                }
                 return submitted;
             }
         }
@@ -870,7 +895,8 @@ pub const LineEditor = struct {
         const orig_termios = try setupRawTerminal(stdin_fd);
         defer {
             stdout_file.writeStreamingAll(io, "\x1b[?2004l\x1b[<u\x1b[>4;0m") catch {};
-            std.posix.tcsetattr(stdin_fd, .FLUSH, orig_termios) catch {};
+            // DRAIN (not FLUSH): keeps input typed ahead for the next readLine.
+            std.posix.tcsetattr(stdin_fd, .DRAIN, orig_termios) catch {};
         }
 
         // modifyOtherKeys=2: re-encode ALL keys incl. Shift+Enter (level 1 skips
@@ -879,6 +905,17 @@ pub const LineEditor = struct {
 
         self.initReadLineState();
         self.redraw(io, prompt);
+
+        // Replay bytes carried over from the previous readLine (trailing part of
+        // a burst that submitted the previous line).
+        if (self.pending_input.items.len > 0) {
+            const leftover = try self.alloc.dupe(u8, self.pending_input.items);
+            defer self.alloc.free(leftover);
+            self.pending_input.clearRetainingCapacity();
+            if (try self.processReadChunk(io, stdin_file, stdout_file, prompt, leftover)) |submitted| {
+                return submitted;
+            }
+        }
 
         while (true) {
             if (self.exit_pending and self.buf.items.len == 0) return null;
@@ -1352,6 +1389,12 @@ pub const LineEditor = struct {
         if (content) |text| {
             self.pushUndo();
             _ = self.insertBytes(text);
+        } else {
+            // No clipboard helper (wl-paste/xclip/xsel/pbpaste) on this system.
+            // Stay silent no longer: tell the user how to paste instead, otherwise
+            // Ctrl+V looks like a broken/unresponsive key.
+            const stdout_file = std.Io.File.stdout();
+            stdout_file.writeStreamingAll(io, "\r\n\x1b[33m[clipboard] no wl-paste/xclip/xsel found — use your terminal's paste shortcut (Ctrl+Shift+V or middle-click)\x1b[0m\r\n") catch {};
         }
         self.redraw(io, prompt);
     }
@@ -1861,4 +1904,53 @@ test "Backslash line continuation: trailing backslash stripped and newline inser
         }
     }
     try std.testing.expectEqualStrings("first line \n", e.buf.items);
+}
+test "redraw renders frames larger than 8KB (growing writer, not fixed buffer)" {
+    const alloc = std.testing.allocator;
+    var e = LineEditor.init(alloc);
+    defer e.deinit();
+    e.suppress_redraw = true;
+    // 500 logical lines would overflow the old fixed [8192]u8 frame; the render
+    // must now succeed and advance the cursor tracking.
+    var i: usize = 0;
+    while (i < 500) : (i += 1) {
+        try e.buf.appendSlice(alloc, "long-line-content-xxxxxxxxxxxxxxxx\n");
+    }
+    e.pos = e.buf.items.len;
+
+    var out = std.Io.Writer.Allocating.init(alloc);
+    defer out.deinit();
+    const layout = try e.renderLogicalLines(&out.writer, "You > ", 6, 80);
+    _ = layout;
+    // Every logical line must have made it into the frame; the old fixed 8KB
+    // buffer returned WriteFailed before finishing.
+    try std.testing.expect(out.written().len > 8192);
+    try std.testing.expectEqual(@as(usize, 500), std.mem.count(u8, out.written(), "long-line-content"));
+}
+
+test "processReadChunk carries trailing bytes after submit to pending_input" {
+    const alloc = std.testing.allocator;
+    var e = LineEditor.init(alloc);
+    defer e.deinit();
+    e.suppress_redraw = true; // mute terminal writes, run headless
+
+    // One read chunk holding TWO lines: "abc\r" submits, "def" must be kept.
+    const chunk = "abc\rdef";
+    const submitted = try e.processReadChunk(undefined, undefined, undefined, "", chunk);
+    try std.testing.expect(submitted != null);
+    try std.testing.expectEqualStrings("abc", submitted.?);
+    alloc.free(submitted.?);
+    try std.testing.expectEqualStrings("def", e.pending_input.items);
+}
+
+test "processReadChunk leaves no pending bytes when chunk ends at submit" {
+    const alloc = std.testing.allocator;
+    var e = LineEditor.init(alloc);
+    defer e.deinit();
+    e.suppress_redraw = true;
+
+    const submitted = try e.processReadChunk(undefined, undefined, undefined, "", "abc\r");
+    try std.testing.expect(submitted != null);
+    alloc.free(submitted.?);
+    try std.testing.expectEqual(@as(usize, 0), e.pending_input.items.len);
 }

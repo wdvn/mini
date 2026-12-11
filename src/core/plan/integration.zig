@@ -76,6 +76,10 @@ pub const PlanState = struct {
     plan_ctx: plan_executor.ExecutionContext = .{},
     /// Plan store for cross-turn persistence.
     plan_store: ?*plan_store_mod.PlanStore = null,
+    /// Whether `plan_store` was created (and therefore must be destroyed) by
+    /// `init()`. A caller that injects its own store keeps ownership and must
+    /// release it itself; freeing it here too was a double free.
+    plan_store_owned: bool = false,
     /// Drift score tracker.
     plan_drift_score: f64 = 0.0,
     /// Enable structured planning (config-gated; default: true, overridable via /plan).
@@ -130,15 +134,23 @@ pub const PlanState = struct {
             .alloc = alloc,
             .enable_structured_planning = config.enable_structured_planning,
             .plan_store = plan_store_ptr,
+            .plan_store_owned = plan_store_ptr != null,
         };
     }
 
     /// Release plan-related resources.
+    ///
+    /// Ownership of `plan_store` is explicit: only a store created by `init()`
+    /// (`plan_store_owned`) is released here. A store injected by a caller
+    /// (tests, embedders) is left untouched so they can free it once.
     pub fn deinit(self: *PlanState) void {
         if (self.plan_store) |ps| {
-            ps.deinit();
-            self.alloc.destroy(ps);
+            if (self.plan_store_owned) {
+                ps.deinit();
+                self.alloc.destroy(ps);
+            }
             self.plan_store = null;
+            self.plan_store_owned = false;
         }
         if (self.current_plan) |*p| {
             p.deinit(self.alloc);
@@ -999,6 +1011,34 @@ pub const PlanState = struct {
         }
     }
 
+    test "ownership: caller-injected plan_store is not freed by PlanState.deinit" {
+        // Regression for #98: `deinit()` used to always `destroy()` the store,
+        // so a store the caller created and freed itself was double-freed.
+        const alloc = std.testing.allocator;
+        const dir = "/tmp/mini_plan_ownership_deinit";
+        std.Io.Dir.cwd().deleteTree(std.testing.io, dir) catch {};
+        defer std.Io.Dir.cwd().deleteTree(std.testing.io, dir) catch {};
+
+        var cas = try cas_mod.CAS.init(alloc, std.testing.io, dir);
+        defer cas.deinit();
+
+        const store = try alloc.create(plan_store_mod.PlanStore);
+        store.* = try plan_store_mod.PlanStore.init(alloc, std.testing.io, cas, dir);
+
+        {
+            var ps = PlanState{ .alloc = alloc, .plan_store = store };
+            defer ps.deinit();
+            // Sanity: the state still sees the store it was handed.
+            try std.testing.expect(ps.plan_store == store);
+        }
+
+        // `ps.deinit()` ran above. Because the store was injected (not owned),
+        // it must still be alive and releasable exactly once here.
+        try std.testing.expect(store.plans_dir.len > 0);
+        store.deinit();
+        alloc.destroy(store);
+    }
+
     test "verificationSatisfied: completed step with failed verification is not done" {
         const alloc = std.testing.allocator;
         var plan = try plan_mod.Plan.init(alloc, "Task", 0x7777);
@@ -1012,7 +1052,12 @@ pub const PlanState = struct {
 
         // Required but failing verification -> must not count as done, even
         // though every step reads `completed`.
-        plan.steps.items[0].verification = .{ .kind = .file_exists, .value = "out.bin" };
+        // `StepVerification.value` is an owned slice freed by `Plan.deinit`;
+        // assigning a string literal here freed static memory ("Invalid free").
+        plan.steps.items[0].verification = .{
+            .kind = .file_exists,
+            .value = try alloc.dupe(u8, "out.bin"),
+        };
         plan.steps.items[0].verification_status = .failed;
         try std.testing.expect(plan.isComplete());
         try std.testing.expect(!plan.verificationSatisfied());

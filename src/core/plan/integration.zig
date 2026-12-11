@@ -14,6 +14,7 @@ const Allocator = std.mem.Allocator;
 const plan_mod = @import("types.zig");
 const plan_parser = @import("parser.zig");
 const plan_executor = @import("executor.zig");
+const plan_mw = @import("middleware.zig");
 const plan_store_mod = @import("store.zig");
 const cas_mod = @import("../cas.zig");
 const config_mod = @import("../config.zig");
@@ -168,11 +169,12 @@ pub const PlanState = struct {
         }
         self.current_plan = plan;
         // No approval gate: a parsed plan is actionable immediately. Advance
-        // proposed/approved to executing right away so the first matching
-        // tool call can complete steps (gateFinalAnswer only arms on
-        // executing/incomplete/stalled; parking in proposed deadlocked turns).
+        // proposed/approved to executing right away via Commit's adoptPlan
+        // so the first matching tool call can complete steps
+        // (gateFinalAnswer only arms on executing/incomplete/stalled;
+        // parking in proposed deadlocked turns).
         if (self.current_plan) |*p| {
-            if (p.phase == .proposed or p.phase == .approved) p.phase = .executing;
+            plan_mw.adoptPlan(p);
         }
         // D3: `parser.zig` hashed the plan's own `task` field while restore
         // hashed the user prompt, so a restore could never match. Adopt the
@@ -241,7 +243,7 @@ pub const PlanState = struct {
         const plan = &(self.current_plan orelse return false);
         switch (plan.phase) {
             .proposed, .approved => {
-                plan.phase = .executing;
+                _ = plan_mw.commitPhase(plan, &self.plan_ctx, .executing, self.plan_store);
                 self.renderPlanDisplay();
             },
             else => {}, // executing / complete / rejected: no-op
@@ -253,10 +255,7 @@ pub const PlanState = struct {
     pub fn reject(self: *PlanState) bool {
         const plan = &(self.current_plan orelse return false);
         if (plan.phase == .rejected or plan.phase == .complete) return false;
-        plan.phase = .rejected;
-        if (self.plan_store) |ps| {
-            ps.save(plan) catch {};
-        }
+        _ = plan_mw.commitPhase(plan, &self.plan_ctx, .rejected, self.plan_store);
         self.renderPlanDisplay();
         return true;
     }
@@ -310,47 +309,48 @@ pub const PlanState = struct {
     /// `.proposed` plans with pending work settle honestly (never parked,
     /// never complete): there is no approval gate anymore.
     pub fn settleOnTurnEnd(self: *PlanState, outcome: plan_outcome_mod.TurnOutcome) void {
-        // PSEUDOCODE:
-        // 1. Ignore null plans and already-settled terminal plans (.complete
-        //    only; `rejected`/`failed`/`cancelled` claims come from model JSON
-        //    and fall through to the honest re-settle below unless done).
-        // 2. `.proposed` with pending work settles via terminalPhaseForOutcome
-        //    (completed -> incomplete), never parked and never complete.
-        // 3. If the plan is fully done+verified -> phase .complete.
-        // 4. Otherwise map the turn outcome to an honest terminal phase.
-        // 5. Persist the truthful snapshot, then clear in-memory state.
+        // Plan Middleware Pipeline — Settle (Gate's Allow-side closer):
+        //   The ONLY place (besides Commit's invariant-checked writes) that
+        //   transitions `phase` to a terminal value and clears the in-memory
+        //   plan. Reads the persisted committed store first (same truth as
+        //   the Gate); falls back to the live plan when no snapshot exists.
+        //   `.complete` iff committed plan isFullyDone(); any model-claimed
+        //   `.complete` with pending work is re-settled honestly. Syncs the
+        //   derived ctx fields via Commit helpers before clearing.
+        // PSEUDOCODE kept in the doc comment above (rules 1-5 unchanged).
+        var committed_store: ?plan_mod.Plan = plan_mw.loadCommittedSnapshot(self.plan_store, self.request_hash);
+        defer if (committed_store) |*cp| cp.deinit(self.alloc);
+
+        if (committed_store) |*cp| {
+            _ = plan_mw.enforceCompleteInvariant(cp);
+            plan_mw.syncDerived(cp, &self.plan_ctx);
+            if (cp.phase == .complete and cp.isFullyDone()) return;
+            const done = cp.isFullyDone();
+            const target: plan_mod.PlanPhase = if (done) .complete else terminalPhaseForOutcome(outcome);
+            _ = plan_mw.commitPhase(cp, &self.plan_ctx, target, self.plan_store);
+            self.clearPlan();
+            return;
+        }
+
         if (self.current_plan) |*p| {
             switch (p.phase) {
-                .complete => {
-                    // Only a genuinely fully-done plan may stay complete; a
-                    // model-claimed `complete` with pending steps (#100)
-                    // falls through and is re-settled honestly below.
-                    if (p.isFullyDone()) return;
-                },
                 .proposed => {
-                    // A proposed plan with pending work is never "done": settle
-                    // it honestly (incomplete/stalled) instead of returning
-                    // untouched on a model-claimed completion.
-                    p.phase = terminalPhaseForOutcome(outcome);
-                    if (p.phase == .complete) p.phase = .incomplete;
-                    self.plan_ctx.is_complete = false;
-                    if (self.plan_store) |ps| ps.save(p) catch {};
+                    // A proposed plan with pending work settles honestly
+                    // (never parked in proposed, never complete).
+                    var target = terminalPhaseForOutcome(outcome);
+                    if (target == .complete) target = .incomplete;
+                    _ = plan_mw.commitPhase(p, &self.plan_ctx, target, self.plan_store);
                     self.clearPlan();
                     return;
+                },
+                .complete => {
+                    if (p.isFullyDone()) return;
                 },
                 .approved, .executing, .incomplete, .stalled, .rejected, .failed, .cancelled => {},
             }
             const done = p.isFullyDone();
-            p.phase = if (done) .complete else terminalPhaseForOutcome(outcome);
-            if (done) {
-                p.completed_at = utils.milliTimestamp();
-                self.plan_ctx.is_complete = true;
-            } else {
-                self.plan_ctx.is_complete = false;
-            }
-            if (self.plan_store) |ps| {
-                ps.save(p) catch {};
-            }
+            const target: plan_mod.PlanPhase = if (done) .complete else terminalPhaseForOutcome(outcome);
+            _ = plan_mw.commitPhase(p, &self.plan_ctx, target, self.plan_store);
             self.clearPlan();
         }
     }
@@ -397,15 +397,32 @@ pub const PlanState = struct {
     }
 
     pub fn gateFinalAnswer(self: *PlanState) FinalAnswerGate {
-        // PSEUDOCODE (issue #100 spec; see docs/verification/Issue100.lean):
-        // 1. structured planning explicitly off -> allow (opt-out).
-        // 2. structured plan fully done + verified -> allow (turn-end marks .complete).
-        // 3. manual-approval `proposed` + human present -> park immediately
-        //    (no reinject budget burned on an unsatisfiable order).
-        // 4. ANY other committed signal with pending work -> reinject/stall.
-        // 5. otherwise (pure chat, no signal) -> allow.
+        // Plan Middleware Pipeline — FinalAnswerGate (layer 8):
+        //   1. structured planning explicitly off -> allow (opt-out).
+        //   2. The decision READS THE PERSISTED COMMITTED STORE (the newest
+        //      snapshot Commit wrote), not in-memory act state. Only when no
+        //      store/hash/snapshot exists does it fall back to the live plan
+        //      (the committed plan Commit persists after every write). A
+        //      corrupted/uncommitted in-memory mutation therefore cannot
+        //      change the gate decision.
+        //   3. fully done + verified in the committed snapshot -> allow.
+        //   4. ANY other committed signal with pending work -> reinject/stall
+        //      (409-style while budget remains, honest stall at cap).
+        //   5. otherwise (pure chat, no signal) -> allow.
+        // The Gate itself writes only `final_answer_blocks`; it never writes
+        // step status/phase and never disables any write-path layer. Settle
+        // (after allow) is the only place that closes/clears the plan.
         if (!self.enable_structured_planning) return .allow;
-        if (self.current_plan) |*p| {
+
+        var committed_store: ?plan_mod.Plan = plan_mw.loadCommittedSnapshot(self.plan_store, self.request_hash);
+        defer if (committed_store) |*cp| cp.deinit(self.alloc);
+
+        if (committed_store) |*cp| {
+            // Keep derived ctx fields honest with the committed truth.
+            _ = plan_mw.enforceCompleteInvariant(cp);
+            plan_mw.syncDerived(cp, &self.plan_ctx);
+            if (!cp.hasPendingWork()) return .allow;
+        } else if (self.current_plan) |*p| {
             if (!p.hasPendingWork()) return .allow;
         } else if (!self.hasCommittedPlanSignal()) {
             return .allow;

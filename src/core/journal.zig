@@ -62,6 +62,8 @@ pub const ActEventType = enum {
     /// Two-stage review gate verdict (Critical/Important/Minor) on a
     /// subagent-executed plan step.
     plan_review_outcome,
+    plan_verification_result,
+    plan_commit_outcome,
     /// A skill was read into the conversation (tracked for post-compaction reinjection).
     skill_loaded,
     /// Plan/skill/task context re-injected after MemAct compaction.

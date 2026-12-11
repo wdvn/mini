@@ -517,7 +517,10 @@ fn handleCodeActScriptError(loop: *AgentLoop, res: ExecutionResult, dur_ms: u64)
 // 1. notifyCodeActExecution: Clear plan if mutating file operations exist, announce tool start.
 // 2. executeCodeActBlock: Check loop trip, announce, eval JS, log debug, handle error or success.
 fn notifyCodeActExecution(loop: *AgentLoop, js_code: []const u8) void {
-    if (loop.plan.plan_active and !AgentLoop.isPlanOnlyRequest(loop.current_user_request)) {
+    // Legacy-plan cleanup only: a structured plan (current_plan != null) is
+    // owned by the Plan Middleware Pipeline (Commit writes it, Settle
+    // clears it after the FinalAnswerGate allows) and must survive here.
+    if (loop.plan.plan_active and loop.plan.current_plan == null and !AgentLoop.isPlanOnlyRequest(loop.current_user_request)) {
         if (std.mem.indexOf(u8, js_code, "file_edit") != null or
             std.mem.indexOf(u8, js_code, "file_write") != null or
             std.mem.indexOf(u8, js_code, "write") != null)

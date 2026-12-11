@@ -67,6 +67,7 @@ pub const file_mod = @import("tools/file.zig");
 pub const plan_mod = @import("core/plan.zig");
 pub const plan_parser_mod = @import("core/plan/parser.zig");
 pub const plan_executor_mod = @import("core/plan/executor.zig");
+pub const plan_middleware_mod = @import("core/plan/middleware.zig");
 pub const plan_dispatch_mod = @import("core/plan/dispatch.zig");
 pub const plan_monitor_mod = @import("core/plan/monitor.zig");
 pub const plan_store_mod = @import("core/plan/store.zig");
@@ -831,6 +832,7 @@ test {
     _ = plan_mod;
     _ = plan_parser_mod;
     _ = plan_executor_mod;
+    _ = plan_middleware_mod;
     _ = plan_dispatch_mod;
     _ = plan_monitor_mod;
     _ = plan_store_mod;

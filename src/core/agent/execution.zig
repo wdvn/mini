@@ -14,6 +14,7 @@ const tools_mod = @import("../../tooling/registry.zig");
 const image_attach_tool = @import("../../tools/image_attach.zig");
 const prompts_mod = @import("../prompts.zig");
 const plan_executor = @import("../plan/executor.zig");
+const plan_mw = @import("../plan/middleware.zig");
 const plan_monitor = @import("../plan/monitor.zig");
 const main = @import("../../main.zig");
 const loop_mod = @import("loop.zig");
@@ -117,31 +118,31 @@ pub fn renderToolInvocationFinish(self: *AgentLoop, tu: proto.ToolUse, result: [
 
 /// Updates structured plan progress, step completion, and drift monitoring.
 pub fn trackPlanToolExecution(self: *AgentLoop, act_id: usize, tu: proto.ToolUse) !?[]u8 {
-    // PSEUDOCODE:
-    // 1. Guard: structured planning off or no plan -> null
-    // 2. Bump act counters so actual_acts accounting is maintained
-    // 3. Approval gate — a proposed plan is not actionable; emit advisory
-    // 4. Check drift (existing)
-    // 5. On tool_hint match: run verification gate when enabled, then complete/advance
-    // 6. Persist at phase transitions (step complete, plan complete), not only at the end
+    // Plan Middleware Pipeline (single-writer redesign):
+    //   Snapshot (committed plan) -> Routing -> [HANDLER already ran] ->
+    //   Proposal -> Verification (422 on declared failure) -> Commit
+    //   (the ONLY writer of steps[].status / phase) -> Gate reads store.
+    // This tracker no longer completes steps, closes the plan, or clears it
+    // directly; closing clearing is owned by FinalAnswerGate/Settle.
     if (!self.plan.enable_structured_planning or self.plan.current_plan == null) return null;
     var plan = &self.plan.current_plan.?;
     var drift_advisory: ?[]u8 = null;
+    const store_ptr = self.plan.plan_store;
 
     plan_executor.bumpActCounters(&self.plan.plan_ctx);
 
     if (plan.phase == .rejected) return null;
-    // No approval-gate config: a parsed (`proposed`) or `approved` plan is
-    // immediately actionable and advances to `executing` on the first tool
-    // call; otherwise the phase stays `proposed` for the whole turn and no
-    // `plan_phase_changed` is ever journaled.
-    if (plan.phase == .approved or plan.phase == .proposed) {
-        const from = @tagName(plan.phase);
-        plan.phase = .executing;
-        if (self.journal) |*j| {
-            var desc_buf: [64]u8 = undefined;
-            const desc = std.fmt.bufPrint(&desc_buf, "{s} -> executing", .{from}) catch "proposed -> executing";
-            j.recordEvent(self.io, act_id, .plan_phase_changed, desc) catch {};
+
+    // Adopt: proposed/approved become executing immediately (no approval gate).
+    {
+        const from_phase = plan.phase;
+        plan_mw.adoptPlan(plan);
+        if (plan.phase != from_phase) {
+            if (self.journal) |*j| {
+                var desc_buf: [64]u8 = undefined;
+                const desc = std.fmt.bufPrint(&desc_buf, "{s} -> executing", .{@tagName(from_phase)}) catch "proposed -> executing";
+                j.recordEvent(self.io, act_id, .plan_phase_changed, desc) catch {};
+            }
         }
     }
 
@@ -156,73 +157,74 @@ pub fn trackPlanToolExecution(self: *AgentLoop, act_id: usize, tu: proto.ToolUse
         }
     }
 
-    if (self.plan.plan_ctx.current_step_idx < plan.stepCount()) {
-        const current_step = &plan.steps.items[self.plan.plan_ctx.current_step_idx];
-        if (current_step.tool_hint) |hint| {
-            if (std.mem.eql(u8, tu.name, hint)) {
-                // Verification: when the step carries a verification, the
-                // hint match is necessary-not-sufficient: run the check and
-                // only complete on .passed. No verification -> hint match completes.
-                if (current_step.verification != null) {
-                    const vstatus = plan_executor.verifyStep(
-                        self.io, self.alloc, plan, &self.plan.plan_ctx,
-                        &plan_executor.defaultVerificationRunner,
-                    );
-                    const step_desc = current_step.description;
-                    const vtext = try std.fmt.allocPrint(self.alloc,
-                        "step \"{s}\" -> {s}", .{ step_desc, @tagName(vstatus) });
-                    if (self.journal) |*j| j.recordEvent(self.io, act_id, .plan_step_verified, vtext) catch {};
-                    self.alloc.free(vtext);
+    // Snapshot + Routing + Proposal (proposal writes nothing).
+    const snap = plan_mw.PlanSnapshot.fromCommitted(plan);
+    const route = plan_mw.routingChoose(snap.plan);
+    const cand = plan_mw.proposalFromTool(plan, &self.plan.plan_ctx, route, tu.name);
 
-                    if (vstatus == .passed) {
-                        plan_executor.completeStep(plan, &self.plan.plan_ctx);
-                        if (!utils.isSubagent()) main.stderrPrint("[agent] Plan step verified & completed: {s}\n", .{step_desc});
-                    } else {
-                        const adv = try std.fmt.allocPrint(self.alloc,
-                            \\[plan] Verification for "{s}" returned {s} — the step is NOT complete. Fix and re-run verification.
-                        , .{ step_desc, @tagName(vstatus) });
-                        drift_advisory = adv;
-                    }
-                } else {
-                    // No verification on this step: hint match completes.
-                    plan_executor.completeStep(plan, &self.plan.plan_ctx);
-                    if (!utils.isSubagent()) main.stderrPrint("[agent] Plan step completed: {s}\n", .{current_step.description});
-                }
+    if (cand) |candidate| {
+        const step_desc = plan.steps.items[candidate.step_idx].description;
 
-                // Persistence trigger — a step transition is a
-                // phase transition; save the running plan so a crash revives it.
-                if (self.plan.plan_store) |ps| {
-                    ps.save(plan) catch |e| main.stderrPrint("[agent] Warning: Failed to persist running plan: {s}\n", .{@errorName(e)});
-                }
-            }
+        // VerificationMiddleware: mandatory iff the step declares one.
+        // Writes only verification_status; undeclared is journaled skipped.
+        const verdict = plan_mw.verificationCheck(
+            self.io, self.alloc, plan, candidate.step_idx,
+            &plan_executor.defaultVerificationRunner,
+        );
+        {
+            var vbuf: [64]u8 = undefined;
+            const vtext = plan_mw.verdictJournalText(verdict, &vbuf);
+            const desc = std.fmt.allocPrint(self.alloc, "step {s} -> {s}", .{ step_desc, vtext }) catch "";
+            defer if (desc.len > 0) self.alloc.free(desc);
+            if (self.journal) |*j| j.recordEvent(self.io, act_id, .plan_verification_result, desc) catch {};
+        }
+        // Make verification_status durable even when rejected (422 path).
+        plan_mw.persist(plan, store_ptr);
+
+        // CommitMiddleware: the single writer. A declared verification that
+        // did not pass is refused here even if every upstream layer misbehaved.
+        const res = plan_mw.commitCandidate(plan, &self.plan.plan_ctx, candidate, verdict, store_ptr);
+        {
+            const desc = std.fmt.allocPrint(self.alloc, "step {s} -> {s}", .{ step_desc, @tagName(res) }) catch "";
+            defer if (desc.len > 0) self.alloc.free(desc);
+            if (self.journal) |*j| j.recordEvent(self.io, act_id, .plan_commit_outcome, desc) catch {};
+        }
+        switch (res) {
+            .committed => {
+                if (!utils.isSubagent()) main.stderrPrint("[agent] Plan step completed: {s}\n", .{step_desc});
+            },
+            .rejected_verification => {
+                drift_advisory = try std.fmt.allocPrint(self.alloc,
+                    "[plan] Verification for {s} did not pass (422) - the step is NOT complete. Fix and re-run verification.",
+                    .{step_desc});
+            },
+            .invariant_violation => {
+                drift_advisory = try std.fmt.allocPrint(self.alloc,
+                    "[plan] Completion of {s} refused by commit invariant (complete requires all steps done and required verifications passed).",
+                    .{step_desc});
+            },
+            else => {},
         }
     }
 
-    if (self.plan.plan_ctx.is_complete or plan.isComplete()) {
-        plan.phase = .complete;
+    if (plan.isFullyDone()) {
+        // The ONLY path to phase=.complete, via Commit's invariant check.
+        // Deliberately no clearPlan() here: Settle (after Gate allows the
+        // final answer) owns closing/clearing the in-memory plan.
+        _ = plan_mw.commitPhase(plan, &self.plan.plan_ctx, .complete, store_ptr);
         if (self.journal) |*j| {
             j.recordEvent(self.io, act_id, .plan_phase_changed, "executing -> complete") catch {};
         }
         if (!utils.isSubagent()) main.stderrPrint("[agent] Plan completed! Saving to store...\n", .{});
-        if (self.plan.plan_store) |ps| {
-            ps.save(plan) catch |e| main.stderrPrint("[agent] Warning: Failed to save plan: {s}\n", .{@errorName(e)});
-        }
-        self.plan.clearPlan();
     } else {
-        // Advance via the dependency-aware ready-set selector instead
-        // of a sequential index scan, so independent steps can go ready the
-        // moment their dependencies complete (runtime DAG wiring, §3.4).
-        if (plan.findReadyStepIndex()) |next_idx| {
-            self.plan.plan_ctx.current_step_idx = next_idx;
-            plan.steps.items[next_idx].status = .active;
-        }
-        // No ready step: do NOT fake plan completion. Pending non-ready steps
-        // (blocked deps, failed/blocked steps) stay pending; gateFinalAnswer /
-        // settleOnTurnEnd decide the honest terminal phase. The guard above
-        // (is_complete or plan.isComplete()) already handled true completion.
+        // Routing advance only. NoneReady (pending > 0, no ready step) is
+        // explicit in routingChoose and is NEVER inferred as complete.
+        _ = plan_mw.activateReadyStep(plan, &self.plan.plan_ctx);
+        plan_mw.persist(plan, store_ptr);
     }
     return drift_advisory;
 }
+
 
 pub fn checkToolDedupeCache(
     self: *AgentLoop,

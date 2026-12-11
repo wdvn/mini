@@ -699,6 +699,14 @@ pub const PlanState = struct {
         // (plan_execution_pending), or legacy mode (structured planning disabled).
         // A bare plan_active flag from keyword-only text detection in structured
         // mode is descriptive text, not an enforceable plan commitment.
+        // A fully-done structured plan is never enforceable: Commit already
+        // closed its steps and the Gate already allowed the final answer,
+        // so this legacy path must not command re-execution forever
+        // (rcbench1: passed -> committed -> complete, then 80+ acts of
+        // "Enforcing Step 1 execution" on already-written files).
+        if (self.current_plan) |*plan| {
+            if (plan.isFullyDone()) return .no_action;
+        }
         const enforceable = self.plan_execution_pending or
             self.current_plan != null or
             (self.plan_active and self.plan_summary_len > 0) or
@@ -964,6 +972,24 @@ pub const PlanState = struct {
             };
             defer ps.clearPlan();
             try std.testing.expectEqual(EnforcementAction.continue_loop, ps.handleEndTurnEnforcement(null, false));
+        }
+
+        // A fully-done structured plan is never enforceable even with a
+        // pending-execution recovery flag: Commit+Gate already closed it.
+        {
+            var ps = PlanState{
+                .alloc = std.testing.allocator,
+                .plan_active = true,
+                .plan_execution_pending = true,
+                .enable_structured_planning = true,
+            };
+            defer ps.clearPlan();
+            var plan = try plan_mod.Plan.init(std.testing.allocator, "Task", 0x5151);
+            try plan.addStepWithDetails(std.testing.allocator, 1, "A", &.{}, null);
+            plan.steps.items[0].status = .completed;
+            try std.testing.expect(plan.isFullyDone());
+            ps.current_plan = plan;
+            try std.testing.expectEqual(EnforcementAction.no_action, ps.handleEndTurnEnforcement(null, false));
         }
 
         // Plan-only requests are never enforced.

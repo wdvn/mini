@@ -3,14 +3,12 @@
 //! Organizes prompt templates and advisories into functional submodules:
 //!   - `system`   — Default system prompt, meta-knowledge, and skills guidance
 //!   - `loop`     — Action loop checkpoints, warnings, and repetition advisories
-//!   - `watchdog` — Trajectory recaps, progress diagnostics, and supervisor prompts
 //!   - `plan`     — Structured planning drift feedback, progress, and review templates
 //!   - `memory`   — MemAct expansion, extraction, compaction, and graph directives
 //!   - `recovery` — CodeAct execution errors, thinking hints, and stream continuations
 
 pub const system = @import("system.zig");
 pub const loop = @import("loop.zig");
-pub const watchdog = @import("watchdog.zig");
 pub const plan = @import("plan.zig");
 pub const memory = @import("memory.zig");
 pub const recovery = @import("recovery.zig");
@@ -23,19 +21,6 @@ pub const skills_guidance_header = system.skills_guidance_header;
 pub const advisory_note_strong = loop.advisory_note_strong;
 pub const empty_response_advisory = loop.empty_response_advisory;
 
-// watchdog.zig re-exports
-pub const watchdog_recap_fmt = watchdog.watchdog_recap_fmt;
-pub const watchdog_no_tools_traj = watchdog.watchdog_no_tools_traj;
-pub const watchdog_diag_dup = watchdog.watchdog_diag_dup;
-pub const watchdog_adv_repeat = watchdog.watchdog_adv_repeat;
-pub const watchdog_diag_cycle = watchdog.watchdog_diag_cycle;
-pub const watchdog_diag_readonly = watchdog.watchdog_diag_readonly;
-pub const watchdog_adv_explore = watchdog.watchdog_adv_explore;
-pub const watchdog_diag_normal = watchdog.watchdog_diag_normal;
-pub const watchdog_adv_normal = watchdog.watchdog_adv_normal;
-pub const watchdog_timeout_fmt = watchdog.watchdog_timeout_fmt;
-pub const watchdog_supervisor_system_prompt = watchdog.watchdog_supervisor_system_prompt;
-pub const watchdog_supervisor_decision_prompt_fmt = watchdog.watchdog_supervisor_decision_prompt_fmt;
 
 // plan.zig re-exports
 pub const plan_wire_format_spec = plan.plan_wire_format_spec;
@@ -55,7 +40,7 @@ pub const plan_step_enforcement_head = plan.plan_step_enforcement_head;
 pub const plan_step_enforcement_directive = plan.plan_step_enforcement_directive;
 pub const plan_step_required_tool_fmt = plan.plan_step_required_tool_fmt;
 pub const post_compact_plan_header = plan.post_compact_plan_header;
-pub const plan_watchdog_directive_fmt = plan.plan_watchdog_directive_fmt;
+pub const plan_enforcement_directive_fmt = plan.plan_enforcement_directive_fmt;
 pub const plan_final_answer_blocked_fmt = plan.plan_final_answer_blocked_fmt;
 pub const plan_drift_header = plan.plan_drift_header;
 pub const plan_dispatch_review_step_fmt = plan.plan_dispatch_review_step_fmt;
@@ -99,7 +84,6 @@ const std = @import("std");
 test {
     _ = system;
     _ = loop;
-    _ = watchdog;
     _ = plan;
     _ = memory;
     _ = recovery;
@@ -110,7 +94,6 @@ test "prompts: modular subpackages and symbols are accessible" {
     // 1. Verify submodule namespaces exist
     try testing.expect(@hasDecl(@This(), "system"));
     try testing.expect(@hasDecl(@This(), "loop"));
-    try testing.expect(@hasDecl(@This(), "watchdog"));
     try testing.expect(@hasDecl(@This(), "plan"));
     try testing.expect(@hasDecl(@This(), "memory"));
     try testing.expect(@hasDecl(@This(), "recovery"));
@@ -118,7 +101,6 @@ test "prompts: modular subpackages and symbols are accessible" {
     // 2. Verify submodule declarations
     try testing.expect(system.default_system_prompt.len > 0);
     try testing.expect(loop.empty_response_advisory.len > 0);
-    try testing.expect(watchdog.watchdog_no_tools_traj.len > 0);
     try testing.expect(plan.plan_drift_header.len > 0);
     try testing.expect(memory.pg_orbit_break_directive.len > 0);
     try testing.expect(recovery.codeact_js_error_header.len > 0);
@@ -126,7 +108,6 @@ test "prompts: modular subpackages and symbols are accessible" {
     // 3. Verify backward-compatible re-exports
     try testing.expectEqualStrings(system.default_system_prompt, default_system_prompt);
     try testing.expectEqualStrings(loop.empty_response_advisory, empty_response_advisory);
-    try testing.expectEqualStrings(watchdog.watchdog_no_tools_traj, watchdog_no_tools_traj);
     try testing.expectEqualStrings(plan.plan_drift_header, plan_drift_header);
     try testing.expectEqualStrings(memory.pg_orbit_break_directive, pg_orbit_break_directive);
     try testing.expectEqualStrings(recovery.codeact_js_error_header, codeact_js_error_header);

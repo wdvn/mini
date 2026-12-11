@@ -81,7 +81,7 @@ pub const GLYPH_BULLET = "•";
 // // PSEUDOCODE:
 // // 1. A single background writer thread drains a FIFO of byte items (global
 // //    `g_queue`, guarded by `g_queue_mu`) and writes them to stdout in order.
-// // 2. Producers (renderer, spinner, editor, watchdog notices) call
+// // 2. Producers (renderer, spinner, editor) call
 // //    writeStdout / writeAllStdout, which only copy bytes onto the queue.
 // //    FIFO ordering makes multi-write "in-place" sections atomic: no other
 // //    producer can slip writes between the section's items.

@@ -293,7 +293,7 @@ fn postProcessToolResult(
     if (!is_err) {
         self.plan.loop_plan_retries = 0;
         self.plan.plan_execution_pending = false;
-        self.plan.plan_watchdog_retries = 0;
+        self.plan.plan_enforce_retries = 0;
         if (!loop_monitor.isExploratoryToolCall(tu.name, tu.input_json)) {
             if (try trackPlanToolExecution(self, act_id, tu)) |adv| {
                 try allocated_strings.append(self.alloc, adv);

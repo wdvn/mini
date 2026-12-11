@@ -39,13 +39,11 @@ pub const journal_mod = loop.journal_mod;
 pub const act_logger_mod = loop.act_logger_mod;
 pub const signals = loop.signals;
 pub const act_queue = loop.act_queue;
-pub const watchdog_mod = loop.watchdog_mod;
 
 // Parsing helpers
 pub const extractJsCodeBlock = parsing.extractJsCodeBlock;
 pub const convertXmlToolTagsToJs = parsing.convertXmlToolTagsToJs;
 pub const findJsCodeInResponse = parsing.findJsCodeInResponse;
-pub const parseTimeoutDecision = parsing.parseTimeoutDecision;
 
 // Loop monitor helpers
 pub const isReadOnlyTool = loop_monitor.isReadOnlyTool;

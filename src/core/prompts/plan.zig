@@ -121,13 +121,13 @@ pub const plan_step_required_tool_fmt = "Required tool: {s}\n";
 pub const post_compact_plan_header = "[Post-Compact Plan Context]\n";
 
 // ---------------------------------------------------------------------------
-// Plan execution & watchdog directives
+// Plan execution & enforcement directives
 // ---------------------------------------------------------------------------
 
-/// Directive injected by Plan Watchdog when model returns text only during active plan.
+/// Directive injected by plan enforcement when model returns text only during active plan.
 /// Format args: {s} = plan summary.
-pub const plan_watchdog_directive_fmt =
-    "[Plan Watchdog Directive]: You formulated an active implementation plan ('{s}') but ended your turn with descriptive text only without executing any tools. You MUST now proceed directly to executing Step 1 using tools (e.g. file_edit, bash, etc.). Do not return monologue or explanation without tool actions.";
+pub const plan_enforcement_directive_fmt =
+    "[Plan Enforcement Directive]: You formulated an active implementation plan ('{s}') but ended your turn with descriptive text only without executing any tools. You MUST now proceed directly to executing Step 1 using tools (e.g. file_edit, bash, etc.). Do not return monologue or explanation without tool actions.";
 
 /// Injected when the harness rejects a final answer because the structured
 /// plan still has committed-but-unfinished steps. Format args:

@@ -27,7 +27,7 @@ pub const ActEventType = enum {
     act_completed,
     act_failed,
     /// Act ended without a result: cancelled by the user (Ctrl+C) or killed by
-    /// the watchdog. Distinct from `act_failed` (an *error* was classified) and
+    /// an aborted act. Distinct from `act_failed` (an *error* was classified) and
     /// from `act_completed` (the act produced a result).
     ///
     /// Without this, every interrupted act left its `act_started` with no

@@ -34,13 +34,13 @@ pub const tools_mod = @import("tooling/registry.zig");
 pub const session_diagnostics = @import("tools/session_diagnostics.zig");
 pub const act_logger_mod = @import("core/act_logger.zig");
 pub const act_queue_mod = @import("core/act_queue.zig");
-pub const watchdog_mod = @import("core/watchdog.zig");
 pub const mcp_mod = @import("tooling/mcp.zig");
 pub const utils = @import("core/utils.zig");
 pub const cron_mod = @import("core/cron.zig");
 pub const hooks_mod = @import("core/hooks.zig");
 pub const artifacts_mod = @import("core/artifacts.zig");
 pub const signals_mod = @import("core/signals.zig");
+pub const tool_timeout_mod = @import("core/tool_timeout.zig");
 pub const acp_mod = @import("acp/server.zig");
 pub const ui_repl = @import("ui/repl.zig");
 pub const ui_terminal = @import("ui/terminal.zig");
@@ -523,7 +523,7 @@ fn runApp(init: std.process.Init) !u8 {
     if (try handleCronInstallation(alloc, init.io, &args, args_raw[0])) return 0;
 
     // Queue-based terminal rendering (TTY only): a single background writer
-    // thread drains every producer's writes (renderer, spinner, watchdog
+    // thread drains every producer's writes (renderer, spinner
     // notices) so in-place sections cannot interleave. Non-TTY / ACP pipe
     // mode keeps the direct synchronous stdout path. The defer guarantees the
     // queue is drained on every exit path.
@@ -763,8 +763,8 @@ fn printHelp() void {
         \\  MINI_TOOL_ALLOWLIST    Allow only these tools (comma-separated)
         \\  MINI_TOOL_BLOCKLIST    Block these tools (comma-separated)
         \\  MINI_MCP_CONFIG        Path to mcp.json (default: <MINI_HOME>/mcp.json)
-        \\  MINI_ACT_TIMEOUT_SECS  Per-act LLM timeout in seconds (default: 120)
-        \\  MINI_WATCHDOG_INTERVAL_MS Watchdog poll interval in ms (default: 200)
+        \\  MINI_TOOL_TIMEOUT_DEFAULT_MS  Default per-tool-call timeout in ms (default: 0 = kind defaults)
+        \\  MINI_TOOL_TIMEOUT_BASH_MS    Bash per-call timeout in ms (default: 600000)
         \\  MINI_ENABLE_STRUCTURED_PLANNING  LLM-driven planning ("0" to disable)
         \\  MINI_PLAN_MAX_STEPS    Max plan steps per task (default: 20)
         \\
@@ -823,7 +823,6 @@ test {
     _ = @import("ui/diff_renderer.zig");
     _ = @import("ui/markdown.zig");
     _ = @import("core/act_queue.zig");
-    _ = @import("core/watchdog.zig");
     _ = quickjs_engine;
     _ = js_bindings;
     _ = process_manager;

@@ -12,6 +12,7 @@ const json = @import("../core/json.zig");
 const main = @import("../main.zig");
 const signals_mod = @import("../core/signals.zig");
 const process_manager = @import("../runtime/process_manager.zig");
+const tool_timeout = @import("../core/tool_timeout.zig");
 
 /// Maximum default subagent depth allowed to prevent infinite recursion.
 pub const DEFAULT_MAX_SUBAGENT_DEPTH: usize = 2;
@@ -174,6 +175,12 @@ pub fn executeTool(alloc: Allocator, io: std.Io, input_json: []const u8) ![]u8 {
     defer stderr_buf.deinit(alloc);
 
     drainChildPipes(io, alloc, &child, &stdout_buf, &stderr_buf);
+    const timed_out = tool_timeout.isCancelled() and !signals_mod.isInterrupted();
+    if (timed_out and managed_pid > 0) {
+        _ = process_manager.signalProcessGroup(managed_pid, .TERM);
+        std.Io.sleep(io, std.Io.Duration.fromMilliseconds(200), .awake) catch {};
+        _ = process_manager.signalProcessGroup(managed_pid, .KILL);
+    }
     // Close the child's owned pipe fds on the owning thread BEFORE child.wait,
     // so the stdlib's childCleanupPosix will not re-close an already-released
     // fd (a double close trips std.Io.Threaded's use-after-free detector and
@@ -184,6 +191,10 @@ pub fn executeTool(alloc: Allocator, io: std.Io, input_json: []const u8) ![]u8 {
         return e;
     };
     process_manager.unregisterProcessGroup(managed_pid);
+    if (timed_out) {
+        const budget_ms: u64 = if (tool_timeout.currentDeadline()) |d| d.budget_ms else tool_timeout.Kind.subagent.defaultMs();
+        return tool_timeout.formatTimeoutError(alloc, "invoke_subagent", budget_ms);
+    }
     return formatSubagentResult(alloc, term, stdout_buf.items, stderr_buf.items);
 }
 
@@ -196,6 +207,7 @@ pub fn executeTool(alloc: Allocator, io: std.Io, input_json: []const u8) ![]u8 {
 pub fn drainInto(io: std.Io, alloc: Allocator, pipe: std.Io.File, buf: *std.ArrayListUnmanaged(u8), cap: usize) void {
     var stored: usize = 0;
     while (true) {
+        if (tool_timeout.isCancelled() or signals_mod.isInterrupted()) break;
         var chunk: [4096]u8 = undefined;
         const n = pipe.readStreaming(io, &.{&chunk}) catch break;
         if (n == 0) break;
@@ -215,6 +227,7 @@ fn drainAndStream(io: std.Io, pipe: std.Io.File, buf: *std.ArrayListUnmanaged(u8
     var stored: usize = 0;
 
     while (true) {
+        if (tool_timeout.isCancelled() or signals_mod.isInterrupted()) break;
         var chunk: [4096]u8 = undefined;
         const n = pipe.readStreaming(io, &.{&chunk}) catch break;
         if (n == 0) break;

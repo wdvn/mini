@@ -48,6 +48,7 @@ const utils = @import("../core/utils.zig");
 const main = @import("../main.zig");
 const hooks = @import("../core/hooks.zig");
 const signals = @import("../core/signals.zig");
+const tool_timeout = @import("../core/tool_timeout.zig");
 const process_manager = @import("../runtime/process_manager.zig");
 const builtin = @import("builtin");
 
@@ -150,7 +151,7 @@ pub const McpServer = struct {
     recv_buf: ArrayList(u8) = .empty,
     /// Per-server mutex. Serializes access to the child pipe fds and
     /// child.stdin/stdout between the agent worker thread (tools/call
-    /// reads, shutdown close) and the watchdog/SIGINT thread. The kill
+    /// reads, shutdown close) and the deadline/SIGINT thread. The kill
     /// path only signals the child process; every fd close and
     /// child.stdin/stdout mutation happens here, on the owning thread,
     /// so the worker can never race a cross-thread close.
@@ -166,6 +167,7 @@ pub const McpServer = struct {
         var loop_count: usize = 0;
         while (true) {
             if (signals.isInterrupted()) return error.Interrupted;
+            if (tool_timeout.isCancelled()) return error.Interrupted;
             loop_count += 1;
             if (loop_count % 50 == 0) {
                 std.Io.sleep(main.g_io, std.Io.Duration.fromMilliseconds(1), .awake) catch {};
@@ -290,10 +292,14 @@ pub const McpServer = struct {
         const url_esc = try json.escape(self.alloc, self.http_url);
         defer self.alloc.free(url_esc);
 
+        const eff_timeout_ms: i64 = if (tool_timeout.currentDeadline()) |d|
+            @min(self.http_timeout_ms, @max(0, d.remainingMs()))
+        else
+            self.http_timeout_ms;
         const code = try std.fmt.allocPrint(
             self.alloc,
             "globalThis.__mcp.call(\"{s}\", \"{s}\", {d}, \"{s}\", \"{s}\", {d})",
-            .{ url_esc, headers_esc, id, method_esc, params_esc, self.http_timeout_ms },
+            .{ url_esc, headers_esc, id, method_esc, params_esc, eff_timeout_ms },
         );
         defer self.alloc.free(code);
 
@@ -485,7 +491,7 @@ pub const McpServer = struct {
     /// Close stdin/stdout pipes exactly once (idempotent, thread-safe).
     /// Guards the fd close and child.stdin/stdout nulling under the
     /// server mutex so concurrent paths (tool-call worker vs. shutdown /
-    /// watchdog escalation) can never double-close an fd — a second close
+    /// deadline escalation) can never double-close an fd — a second close
     /// of an already-closed fd hits std's BADF panic. Returns true if
     /// this call closed the pipes.
     pub fn closePipesOnce(self: *McpServer) bool {

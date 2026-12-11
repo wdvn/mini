@@ -64,7 +64,7 @@ pub const PlanPhase = enum {
     complete,
     /// User rejected the plan.
     rejected,
-    /// Turn ended with work left (provider error, watchdog stop, action loop
+    /// Turn ended with work left (provider error, enforcement stop, action loop
     /// cap, hard kill). Progress is preserved and the plan stays resumable.
     incomplete,
     /// Repeated reinjection failed to produce forward progress. Resumable but

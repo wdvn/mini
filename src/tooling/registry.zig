@@ -49,6 +49,7 @@ const process_manager = @import("../runtime/process_manager.zig");
 const skills_mod = @import("../core/skills.zig");
 const quickjs = @import("../runtime/quickjs_engine.zig");
 const signals = @import("../core/signals.zig");
+const tool_timeout = @import("../core/tool_timeout.zig");
 
 // ---------------------------------------------------------------------------
 // Global state (single-threaded)
@@ -99,6 +100,8 @@ pub fn setPolicy(allowlist: ?[]const u8, blocklist: ?[]const u8) void {
 pub const ToolExecOutcome = struct {
     output: []u8,
     is_error: bool,
+    /// True when this call was cut short by its per-tool deadline (RFC tool timeout).
+    timed_out: bool = false,
 };
 
 fn okOutcome(output: []u8) ToolExecOutcome {
@@ -194,6 +197,17 @@ fn executeCodeActToolDetailed(alloc: Allocator, io: std.Io, input_json: []const 
     }
 }
 
+/// Best-effort cancellation for a tool whose deadline expired. Only affects
+/// processes the tool itself spawned (bash children, MCP stdio server);
+/// cooperative handlers also observe the CancelToken/deadline directly.
+fn cancelForTool(name: []const u8) void {
+    switch (tool_timeout.classifyTool(name)) {
+        .bash => interruptActiveBash(),
+        .mcp => interruptActiveMcp(),
+        else => {},
+    }
+}
+
 /// Execute tool by name, returning both output string and business/execution error status.
 /// Caller owns `outcome.output` and must free it.
 // PSEUDOCODE:
@@ -220,15 +234,41 @@ pub fn executeToolDetailed(alloc: Allocator, io: std.Io, name: []const u8, input
         .input_json = input_json,
     });
 
+    // Per-tool-call deadline (replaces the old Thread-2 watchdog): every
+    // dispatch runs with an explicit budget. Kind-aware handlers (bash, MCP,
+    // QuickJS, http) read `tool_timeout.currentDeadline()` and unwind on
+    // expiry; after return we also convert a late finish into a timed_out
+    // error instead of silently accepting over-budget output.
+    const budget_ms = tool_timeout.resolveTimeoutMs(name, input_json);
+    var cancel_token = tool_timeout.CancelToken{};
+    _ = tool_timeout.enterCall(name, budget_ms, &cancel_token);
+    defer tool_timeout.exitCall();
+
     const outcome = executeToolInternalDetailed(alloc, io, name, input_json) catch |e| blk: {
         if (e == error.Interrupted or signals.isInterrupted()) {
             return error.Interrupted;
+        }
+        if (tool_timeout.isCancelled()) {
+            break :blk ToolExecOutcome{
+                .output = try tool_timeout.formatTimeoutError(alloc, name, budget_ms),
+                .is_error = true,
+                .timed_out = true,
+            };
         }
         break :blk ToolExecOutcome{
             .output = try std.fmt.allocPrint(alloc, "Tool error: {s}", .{@errorName(e)}),
             .is_error = true,
         };
     };
+    if (tool_timeout.isCancelled()) {
+        alloc.free(outcome.output);
+        cancelForTool(name);
+        return .{
+            .output = try tool_timeout.formatTimeoutError(alloc, name, budget_ms),
+            .is_error = true,
+            .timed_out = true,
+        };
+    }
     if (signals.isInterrupted()) {
         alloc.free(outcome.output);
         return error.Interrupted;
@@ -270,14 +310,14 @@ pub const definitions = [_]proto.ToolDefinition{
             "- Artifacts & Skills: mini.artifact(name, content), mini.skill(name, file_path?), mini.env(name)\n" ++
             "- Metadata & Reflection: mini.workspaceRoot, mini.sessionId, mini.home, mini.sessions(), mini.sessionDetail(pid)",
         .input_schema_json =
-        \\{"type":"object","properties":{"code":{"type":"string","description":"JavaScript code to execute synchronously in the CodeAct VM. Must use console.log(...) to return outputs in the observation. Accesses the global mini.* API."}},"required":["code"]}
+        \\{"type":"object","properties":{"code":{"type":"string","description":"JavaScript code to execute synchronously in the CodeAct VM. Must use console.log(...) to return outputs in the observation. Accesses the global mini.* API."},"timeout_ms":{"type":"integer","description":"Optional per-call timeout in milliseconds for the whole script."}},"required":["code"]}
         ,
     },
     .{
         .name = "bash",
         .description = "Execute shell commands via /bin/sh. Returns stdout and stderr. CWD is the project root. Dangerous commands (rm -rf /, dd, shutdown...) are blocked. You MUST provide a non-empty, actionable shell command in the 'command' argument (e.g. {\"command\": \"ls -la\"}). Never invoke with empty arguments or an empty command string.",
         .input_schema_json =
-        \\{"type":"object","properties":{"command":{"type":"string","description":"The exact shell command to execute. Must be a non-empty string. Never pass an empty or blank string.","minLength":1}},"required":["command"]}
+        \\{"type":"object","properties":{"command":{"type":"string","description":"The exact shell command to execute. Must be a non-empty string. Never pass an empty or blank string.","minLength":1},"timeout_ms":{"type":"integer","description":"Optional per-call timeout in milliseconds (default 600000, clamped 1000..3600000)."}},"required":["command"]}
         ,
     },
     // NOTE: file_read removed from exposed tool list — force the model to use
@@ -1384,19 +1424,19 @@ pub fn executeSkills(alloc: Allocator, io: std.Io, input_json: []const u8) ![]u8
     return executeSkillList(alloc);
 }
 
-/// Interrupt active bash process (called on Watchdog timeout or SIGINT).
+/// Interrupt active bash process (called on tool deadline or SIGINT).
 pub fn interruptActiveBash() void {
     bash_tool.interruptCurrent();
 }
 
-/// Force kill active bash process group with SIGKILL (called on Watchdog escalation).
+/// Force kill active bash process group with SIGKILL (called on deadline escalation).
 pub fn forceKillActiveBash() void {
     bash_tool.forceKillCurrent();
 }
 
-/// Interrupt active MCP server (called on Watchdog timeout or SIGINT).
+/// Interrupt active MCP server (called on tool deadline or SIGINT).
 ///
-/// Thread-safety: this may run on the watchdog/SIGINT thread while the agent
+/// Thread-safety: this may run on the SIGINT thread while the agent
 /// worker thread is blocked in readStreaming on the child's pipe fds.
 /// Therefore we only signal the child process here; the pipe fds and
 /// child.stdin/stdout are NOT touched cross-thread. The worker's read loop
@@ -1418,7 +1458,7 @@ pub fn interruptActiveMcp() void {
     }
 }
 
-/// Force kill active MCP server process group with SIGKILL (called on Watchdog escalation).
+/// Force kill active MCP server process group with SIGKILL (called on deadline escalation).
 ///
 /// Thread-safety: same as interruptActiveMcp — only signal the child from
 /// this thread; never touch the pipe fds or child.stdin/stdout cross-thread.

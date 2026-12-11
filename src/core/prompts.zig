@@ -8,7 +8,6 @@ const root = @import("prompts/root.zig");
 // Submodules
 pub const system = root.system;
 pub const loop = root.loop;
-pub const watchdog = root.watchdog;
 pub const plan = root.plan;
 pub const memory = root.memory;
 pub const recovery = root.recovery;
@@ -21,19 +20,6 @@ pub const skills_guidance_header = root.skills_guidance_header;
 pub const advisory_note_strong = root.advisory_note_strong;
 pub const empty_response_advisory = root.empty_response_advisory;
 
-// watchdog re-exports
-pub const watchdog_recap_fmt = root.watchdog_recap_fmt;
-pub const watchdog_no_tools_traj = root.watchdog_no_tools_traj;
-pub const watchdog_diag_dup = root.watchdog_diag_dup;
-pub const watchdog_adv_repeat = root.watchdog_adv_repeat;
-pub const watchdog_diag_cycle = root.watchdog_diag_cycle;
-pub const watchdog_diag_readonly = root.watchdog_diag_readonly;
-pub const watchdog_adv_explore = root.watchdog_adv_explore;
-pub const watchdog_diag_normal = root.watchdog_diag_normal;
-pub const watchdog_adv_normal = root.watchdog_adv_normal;
-pub const watchdog_timeout_fmt = root.watchdog_timeout_fmt;
-pub const watchdog_supervisor_system_prompt = root.watchdog_supervisor_system_prompt;
-pub const watchdog_supervisor_decision_prompt_fmt = root.watchdog_supervisor_decision_prompt_fmt;
 
 // plan re-exports
 pub const plan_wire_format_spec = root.plan_wire_format_spec;
@@ -53,7 +39,7 @@ pub const plan_step_enforcement_head = root.plan_step_enforcement_head;
 pub const plan_step_enforcement_directive = root.plan_step_enforcement_directive;
 pub const plan_step_required_tool_fmt = root.plan_step_required_tool_fmt;
 pub const post_compact_plan_header = root.post_compact_plan_header;
-pub const plan_watchdog_directive_fmt = root.plan_watchdog_directive_fmt;
+pub const plan_enforcement_directive_fmt = root.plan_enforcement_directive_fmt;
 pub const plan_final_answer_blocked_fmt = root.plan_final_answer_blocked_fmt;
 pub const plan_drift_header = root.plan_drift_header;
 pub const plan_dispatch_review_step_fmt = root.plan_dispatch_review_step_fmt;

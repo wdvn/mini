@@ -665,7 +665,7 @@ fn printConfig(agent: *agent_mod.AgentLoop) void {
     // PSEUDOCODE:
     // 1. Format backend protocol and endpoint details.
     // 2. Format reasoning effort string.
-    // 3. Format tools/hooks/session/loop-cap/watchdog lines into stack buffers.
+    // 3. Format tools/hooks/session/loop-cap/tool-timeout lines into stack buffers.
     // 4. Print unified configuration summary to stdout.
     var proto_buf: [64]u8 = undefined;
     const be_info = getBackendInfo(agent, &proto_buf);
@@ -753,8 +753,7 @@ fn printConfig(agent: *agent_mod.AgentLoop) void {
             "  \x1b[1mHooks:\x1b[0m             {s}\n" ++
             "  \x1b[1mSession:\x1b[0m           {s}\n" ++
             "  \x1b[1mHistory:\x1b[0m           {s}\n" ++
-            "  \x1b[1mAct Timeout:\x1b[0m      {d}s\n" ++
-            "  \x1b[1mWatchdog:\x1b[0m         track {d}s, recap every {d}, poll {d}ms\n\n",
+            "  \x1b[1mTool timeouts:\x1b[0m default {d}ms (0 = per-kind defaults)\n\n",
         .{
             agent.backend.name(),
             agent.backend.model(),
@@ -774,10 +773,7 @@ fn printConfig(agent: *agent_mod.AgentLoop) void {
             if (agent.config.hooks_config_path) |p| p else "none",
             session_str,
             if (agent.config.history_enabled) "enabled" else "disabled",
-            agent.config.act_timeout_secs,
-            agent.config.watchdog_tracking_interval_s,
-            agent.config.watchdog_recap_interval,
-            agent.config.watchdog_interval_ms,
+            agent.config.tool_timeout_default_ms,
         },
     );
 }
@@ -814,10 +810,8 @@ fn printBasicConfigHelp(io: std.Io) void {
         \\
         \\### Execution Mode
         \\  MINI_EXECUTION_MODE   Agent execution mode: codeact|tools|auto (default: auto)
-        \\  MINI_ACT_TIMEOUT_SECS   Per-act LLM timeout in seconds (default: 120)
-        \\  MINI_WATCHDOG_TRACKING_S Watchdog tracking interval in seconds (default: 10)
-        \\  MINI_WATCHDOG_RECAP_INTERVAL Watchdog recap interval in seconds (default: 10)
-        \\  MINI_WATCHDOG_INTERVAL_MS Watchdog poll interval in ms (default: 200)
+        \\  MINI_TOOL_TIMEOUT_DEFAULT_MS Default per-tool timeout ms (default: 0 = kind defaults)
+        \\  MINI_TOOL_TIMEOUT_BASH_MS    Bash per-call timeout ms (default: 600000)
         \\
     ) catch {};
 }

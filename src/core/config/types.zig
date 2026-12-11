@@ -246,11 +246,8 @@ pub const Config = struct {
     /// Two-stage review gate after subagent-executed steps. Default: false.
     plan_review_gate: bool = false,
 
-    // 3-Thread Watchdog & Act Coordinator
-    act_timeout_secs: u32 = 120,
-    watchdog_tracking_interval_s: u32 = 10,
-    watchdog_recap_interval: usize = 10,
-    watchdog_interval_ms: u32 = 200,
+    // Per-tool-call timeout default (ms); 0 = kind defaults from tool_timeout.zig.
+    tool_timeout_default_ms: u32 = 0,
 
     /// Default system prompt when MINI_SYSTEM_FILE is not configured.
     pub const default_system_prompt = prompts_mod.default_system_prompt;
@@ -261,7 +258,7 @@ pub const Config = struct {
     pub const resolveMemActSettings = resolvers.resolveMemActSettings;
     pub const resolveLoopAndExecutionSettings = resolvers.resolveLoopAndExecutionSettings;
     pub const resolveReasoningAndMediaSettings = resolvers.resolveReasoningAndMediaSettings;
-    pub const resolvePlanningAndWatchdogSettings = resolvers.resolvePlanningAndWatchdogSettings;
+    pub const resolvePlanningSettings = resolvers.resolvePlanningSettings;
 
 
     /// Releases allocated memory (system_prompt_buf + skills arena).
@@ -369,11 +366,8 @@ pub const JsonConfig = struct {
     post_compact_reinject: ?bool = null,
     plan_subagent_dispatch: ?bool = null,
     plan_review_gate: ?bool = null,
-    // 3-Thread Watchdog & Act Coordinator
-    act_timeout_secs: ?u32 = null,
-    watchdog_tracking_interval_s: ?u32 = null,
-    watchdog_recap_interval: ?usize = null,
-    watchdog_interval_ms: ?u32 = null,
+    // Per-tool-call timeout default (ms); 0 = kind defaults.
+    tool_timeout_default_ms: ?u32 = null,
 };
 
 pub const JsonProviderConfig = struct {

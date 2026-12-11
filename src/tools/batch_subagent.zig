@@ -6,6 +6,7 @@ const utils = @import("../core/utils.zig");
 const subagent = @import("subagent.zig");
 const main = @import("../main.zig");
 const process_manager = @import("../runtime/process_manager.zig");
+const tool_timeout = @import("../core/tool_timeout.zig");
 
 // Thread worker context
 const WorkerContext = struct {
@@ -15,12 +16,37 @@ const WorkerContext = struct {
     result: ?[]const u8,
     error_msg: ?[]const u8,
     index: usize,
+    /// Shared deadline of the enclosing batch call (thread-local Ctx of the
+    /// dispatching thread is invisible to worker threads).
+    deadline: ?tool_timeout.Deadline = null,
+    token: ?*tool_timeout.CancelToken = null,
+
+    fn expired(self: *const WorkerContext) bool {
+        if (self.token) |t| {
+            if (t.isCancelled()) return true;
+        }
+        if (self.deadline) |d| {
+            if (d.expired()) return true;
+        }
+        return false;
+    }
 };
 
 fn drainPipe(io: std.Io, alloc: Allocator, pipe_opt: ?std.Io.File, buf: *std.ArrayListUnmanaged(u8)) void {
     // PSEUDOCODE: Read streaming chunks from pipe into unmanaged buffer.
     const pipe = pipe_opt orelse return;
     subagent.drainInto(io, alloc, pipe, buf, 0);
+}
+
+fn drainPipeCtx(ctx: *WorkerContext, pipe_opt: ?std.Io.File, buf: *std.ArrayListUnmanaged(u8)) void {
+    const pipe = pipe_opt orelse return;
+    while (true) {
+        if (ctx.expired()) break;
+        var chunk: [4096]u8 = undefined;
+        const n = pipe.readStreaming(ctx.io, &.{&chunk}) catch break;
+        if (n == 0) break;
+        buf.appendSlice(ctx.alloc, chunk[0..n]) catch break;
+    }
 }
 
 fn evaluateChildTerm(ctx: *WorkerContext, term: std.process.Child.Term, stdout_buf: []const u8, stderr_buf: []const u8) void {
@@ -75,8 +101,13 @@ fn runSubAgentThread(ctx: *WorkerContext) void {
 
     const managed_pid = if (child.id) |pid| @as(i32, @intCast(pid)) else 0;
 
-    drainPipe(ctx.io, ctx.alloc, child.stdout, &stdout_buf);
-    drainPipe(ctx.io, ctx.alloc, child.stderr, &stderr_buf);
+    drainPipeCtx(ctx, child.stdout, &stdout_buf);
+    drainPipeCtx(ctx, child.stderr, &stderr_buf);
+    if (ctx.expired() and managed_pid > 0) {
+        _ = process_manager.signalProcessGroup(managed_pid, .TERM);
+        std.Io.sleep(ctx.io, std.Io.Duration.fromMilliseconds(200), .awake) catch {};
+        _ = process_manager.signalProcessGroup(managed_pid, .KILL);
+    }
 
     // Close the child's owned pipe fds on the owning thread BEFORE child.wait,
     // so the stdlib's childCleanupPosix will not re-close an already-released
@@ -89,6 +120,11 @@ fn runSubAgentThread(ctx: *WorkerContext) void {
     };
     child_reaped = true;
     process_manager.unregisterProcessGroup(managed_pid);
+    if (ctx.expired()) {
+        const budget_ms: u64 = if (ctx.deadline) |d| d.budget_ms else tool_timeout.Kind.subagent.defaultMs();
+        ctx.error_msg = tool_timeout.formatTimeoutError(ctx.alloc, "batch_subagent", budget_ms) catch null;
+        return;
+    }
     evaluateChildTerm(ctx, term, stdout_buf.items, stderr_buf.items);
 }
 
@@ -115,6 +151,8 @@ fn spawnWorkerThreads(alloc: Allocator, io: std.Io, tasks: []const std.json.Valu
             .result = null,
             .error_msg = null,
             .index = i,
+            .deadline = tool_timeout.currentDeadline(),
+            .token = tool_timeout.currentToken(),
         };
         threads[i] = try std.Thread.spawn(.{}, runSubAgentThread, .{&contexts[i]});
     }

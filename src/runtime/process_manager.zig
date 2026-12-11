@@ -60,7 +60,7 @@ pub fn isTrackedProcessGroup(pid: i32) bool {
 }
 
 /// Protect a direct child PID (e.g. an MCP server) from `reapOrphanZombies()`
-/// without adding it to `tracked_process_groups` killed on Ctrl-C/watchdog.
+/// without adding it to `tracked_process_groups` killed on Ctrl-C/deadline.
 pub fn protectChildPid(pid: i32) void {
     _ = registerPidSlot(&protected_child_pids, pid);
 }
@@ -142,7 +142,7 @@ pub fn currentPgid() i32 {
     return @intCast(getpgrp());
 }
 
-/// The single guard every watchdog / shutdown signal must pass.
+/// The single guard every deadline / shutdown signal must pass.
 ///
 /// Proven minimal in `docs/verification/WatchdogSelfKill.lean`:
 /// `guarded_safe_and_complete` shows that requiring

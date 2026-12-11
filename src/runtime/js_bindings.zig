@@ -43,6 +43,7 @@ const artifacts_mod = @import("../core/artifacts.zig");
 const utils = @import("../core/utils.zig");
 const json_mod = @import("../core/json.zig");
 const main = @import("../main.zig");
+const tool_timeout = @import("../core/tool_timeout.zig");
 const registry = @import("../tooling/registry.zig");
 const hooks = @import("../core/hooks.zig");
 const snapshot_mod = @import("../core/snapshot.zig");
@@ -719,13 +720,19 @@ fn makeHttpResult(ctx: ?*c.JSContext, res: *const http_lib.Response) c.JSValue {
 }
 
 fn executeHttpFetch(alloc: Allocator, io: std.Io, method: []const u8, url: []const u8, opts: *const HttpJsOptions) !http_lib.Response {
+    // Clamp to the enclosing tool call's remaining deadline (codeact budget).
+    const requested_s = opts.timeout_s_opt orelse http_lib.DEFAULT_TIMEOUT_S;
+    const eff_s: u32 = if (tool_timeout.currentDeadline()) |d|
+        @min(requested_s, d.remainingSecs())
+    else
+        requested_s;
     return http_lib.fetch(alloc, io, .{
         .url = url,
         .method = method,
         .body = opts.body_opt,
         .headers_json = opts.headers_json_opt,
         .max_body_size = opts.max_body_size_opt orelse http_lib.DEFAULT_MAX_BODY_SIZE,
-        .timeout_s = opts.timeout_s_opt orelse http_lib.DEFAULT_TIMEOUT_S,
+        .timeout_s = eff_s,
     });
 }
 

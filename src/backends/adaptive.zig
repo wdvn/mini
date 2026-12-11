@@ -221,7 +221,7 @@ pub const Client = struct {
     }
 
     fn effectiveIdleTimeout(self: *const Client) u32 {
-        if (utils.getEnvSlice("MINI_WATCHDOG_ENABLED")) |s| {
+        if (utils.getEnvSlice("MINI_STREAM_WATCHDOG_ENABLED")) |s| {
             const v = std.mem.trim(u8, s, " \t");
             if (std.mem.eql(u8, v, "0") or std.mem.eql(u8, v, "false") or std.mem.eql(u8, v, "off")) return 0;
         }

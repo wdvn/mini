@@ -9,6 +9,7 @@ const Allocator = std.mem.Allocator;
 const json = @import("../core/json.zig");
 const http_lib = @import("../lib/http_request.zig");
 const main = @import("../main.zig");
+const tool_timeout = @import("../core/tool_timeout.zig");
 
 // ---------------------------------------------------------------------------
 // Tool entry point
@@ -37,11 +38,14 @@ pub fn httpRequest(
     body: ?[]const u8,
     headers_json: ?[]const u8,
 ) ![]u8 {
+    // Per-tool-call deadline: never let a single fetch outlive the call budget.
+    const timeout_s: u32 = if (tool_timeout.currentDeadline()) |d| d.remainingSecs() else http_lib.DEFAULT_TIMEOUT_S;
     var res = try http_lib.fetch(alloc, main.getIo(), .{
         .url = url,
         .method = method,
         .body = body,
         .headers_json = headers_json,
+        .timeout_s = timeout_s,
     });
     defer res.deinit(alloc);
 

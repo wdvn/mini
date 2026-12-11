@@ -55,7 +55,7 @@ pub const GuidanceProgressContext = struct {
         temp_input_msgs: *std.ArrayListUnmanaged(proto.Message),
     ) !void {
         // Procedural Graph: Prepare ephemeral situational guidance block
-        if (loop.config.prompt_enforcement_enabled) {
+        {
             if (loop.pg_store) |pg| {
                 if (loop.config.memact_pg_advisory) {
                     const traj_slice: []const []const u8 = if (loop.turn_tool_trajectory.items.len > 0)
@@ -919,8 +919,8 @@ fn handleEndTurnStop(
 ) !StepResult {
     loop.logActDebug(act_id, input_msgs_count, tool_defs, response, null, .{ .exec_type = "none" });
 
-    // Plan completion gate — a harness invariant, deliberately *outside* the
-    // `prompt_enforcement_enabled` switch. The issue report's session closed
+    // Plan completion gate — a harness invariant (only the master
+    // `enable_structured_planning` switch gates it). The session closed
     // `task_completed` with 1/3 steps done because the only guard was the
     // flag-gated enforcement below, which also yields to any "recent mutation".
     // A plan with committed-but-unfinished steps may never close a turn as a
@@ -968,11 +968,6 @@ fn handleEndTurnStop(
                     defer loop.alloc.free(directive);
                     try loop.history.addUser(directive);
                 }
-            } else if (loop.plan.plan_approval_gate) {
-                if (loop.plan.getAwaitingApprovalDirective(loop.alloc)) |directive| {
-                    defer loop.alloc.free(directive);
-                    try loop.history.addUser(directive);
-                }
             }
             if (loop.journal) |*j| {
                 j.recordEvent(loop.io, act_id, .plan_final_answer_blocked, "reason=action_loop_stalled") catch {};
@@ -988,10 +983,7 @@ fn handleEndTurnStop(
         .allow => {},
     }
 
-    const enforce_action = if (loop.config.prompt_enforcement_enabled)
-        loop.plan.handleEndTurnEnforcement(loop.current_user_request, loop.hasRecentVerifiedMutation())
-    else
-        @as(@TypeOf(loop.plan.handleEndTurnEnforcement(loop.current_user_request, loop.hasRecentVerifiedMutation())), .no_action);
+    const enforce_action = loop.plan.handleEndTurnEnforcement(loop.current_user_request, loop.hasRecentVerifiedMutation());
     switch (enforce_action) {
         .continue_loop => {
             loop.last_agent_decision = .request_continuation;

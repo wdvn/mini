@@ -177,4 +177,4 @@ The plan parser automatically detects and parses plans in two formats:
 
 - Monitors executed actions against the active plan.
 - If the agent performs actions that diverge from the dependencies of the active step, the monitor logs an advisory message in stderr and guides the agent back to the structured plan.
-- Optional gates (`MINI_PLAN_APPROVAL_GATE` and `MINI_PLAN_VERIFICATION_GATE`) enforce explicit verification before advancing step state.
+- When a step carries a `verification`, the hint match alone does not complete it — the check must pass. There is no approval gate: a parsed plan is immediately actionable.

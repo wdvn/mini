@@ -84,16 +84,6 @@ pub const PlanState = struct {
     plan_drift_score: f64 = 0.0,
     /// Enable structured planning (config-gated; default: true, overridable via /plan).
     enable_structured_planning: bool = true,
-    /// Manual plan approval gate (`MINI_PLAN_APPROVAL_GATE`, default: false).
-    /// Snapshotted into `PlanState` at init so `gateFinalAnswer` can apply the
-    /// issue #100 `awaiting_approval` semantics without reaching into Config.
-    plan_approval_gate: bool = false,
-    /// True when no human can answer `/plan approve` mid-turn (ACP/headless
-    /// `-e`/subagent). In that case the approval gate must NOT park the plan:
-    /// the harness auto-approves so the plan can execute and complete within
-    /// the turn (follow-up to #100: gate demanding execution of a plan it
-    /// itself locks in ACP turns). Set by AgentLoop from its SessionMode.
-    non_interactive: bool = false,
     /// Fnv1a_64 hash of the current turn's user request. Plans parsed during
     /// this turn adopt it so save and restore hash the same string (D3).
     request_hash: u64 = 0,
@@ -143,7 +133,6 @@ pub const PlanState = struct {
         return .{
             .alloc = alloc,
             .enable_structured_planning = config.enable_structured_planning,
-            .plan_approval_gate = config.plan_approval_gate,
             .plan_store = plan_store_ptr,
             .plan_store_owned = plan_store_ptr != null,
         };
@@ -178,6 +167,13 @@ pub const PlanState = struct {
             p.deinit(self.alloc);
         }
         self.current_plan = plan;
+        // No approval gate: a parsed plan is actionable immediately. Advance
+        // proposed/approved to executing right away so the first matching
+        // tool call can complete steps (gateFinalAnswer only arms on
+        // executing/incomplete/stalled; parking in proposed deadlocked turns).
+        if (self.current_plan) |*p| {
+            if (p.phase == .proposed or p.phase == .approved) p.phase = .executing;
+        }
         // D3: `parser.zig` hashed the plan's own `task` field while restore
         // hashed the user prompt, so a restore could never match. Adopt the
         // turn's request hash when one is known.
@@ -212,7 +208,7 @@ pub const PlanState = struct {
         if (plan.phase != .executing and plan.phase != .complete) {
             buf.print(" \x1b[36m[{s}]\x1b[0m", .{@tagName(plan.phase)}) catch return;
             if (plan.phase == .proposed) {
-                buf.writeAll(" — run `/plan approve` to activate\n") catch return;
+                buf.writeAll(" — awaiting execution\n") catch return;
             } else {
                 buf.writeAll("\n") catch return;
             }
@@ -311,17 +307,15 @@ pub const PlanState = struct {
     ///   2. Any other ending is recorded as incomplete/stalled/failed/cancelled
     ///      with the real `steps_completed`, and stays resumable.
     ///
-    /// `.proposed` plans are left untouched so interactive `/plan approve`
-    /// flows survive across turns.
+    /// `.proposed` plans with pending work settle honestly (never parked,
+    /// never complete): there is no approval gate anymore.
     pub fn settleOnTurnEnd(self: *PlanState, outcome: plan_outcome_mod.TurnOutcome) void {
         // PSEUDOCODE:
         // 1. Ignore null plans and already-settled terminal plans (.complete
         //    only; `rejected`/`failed`/`cancelled` claims come from model JSON
         //    and fall through to the honest re-settle below unless done).
-        // 2. `.proposed` stays untouched only while the turn ended completed
-        //    without ever being gated (legacy interactive flows); a stalled /
-        //    failed / cancelled ending becomes resumable incomplete/stalled so
-        //    issue #100's "awaiting approval" park persists instead of vanishing.
+        // 2. `.proposed` with pending work settles via terminalPhaseForOutcome
+        //    (completed -> incomplete), never parked and never complete.
         // 3. If the plan is fully done+verified -> phase .complete.
         // 4. Otherwise map the turn outcome to an honest terminal phase.
         // 5. Persist the truthful snapshot, then clear in-memory state.
@@ -334,8 +328,11 @@ pub const PlanState = struct {
                     if (p.isFullyDone()) return;
                 },
                 .proposed => {
-                    if (outcome == .completed) return;
+                    // A proposed plan with pending work is never "done": settle
+                    // it honestly (incomplete/stalled) instead of returning
+                    // untouched on a model-claimed completion.
                     p.phase = terminalPhaseForOutcome(outcome);
+                    if (p.phase == .complete) p.phase = .incomplete;
                     self.plan_ctx.is_complete = false;
                     if (self.plan_store) |ps| ps.save(p) catch {};
                     self.clearPlan();
@@ -361,8 +358,8 @@ pub const PlanState = struct {
     /// Pre-final-answer gate: may the model close this turn as "task done"?
     ///
     /// This is a harness invariant, not a prompt nudge — the reported session
-    /// ended in "Task completed" because the only guard was conditional on
-    /// `prompt_enforcement_enabled` and bypassable by "last act touched a file".
+    /// ended in "Task completed" because the only guard was bypassable by
+    /// "last act touched a file".
     /// A plan with committed-but-unfinished steps must never reach a completed
     /// turn, no matter which flags are set.
     /// Committed-work signals for the final-answer gate (issue #100):
@@ -390,7 +387,11 @@ pub const PlanState = struct {
     /// so demanding execution via reinject is unsatisfiable (#100 follow-up).
     /// Non-interactive runs (ACP/`-e`/subagent) never park — they auto-approve.
     pub fn isAwaitingApproval(self: *const PlanState) bool {
-        if (!self.enable_structured_planning or !self.plan_approval_gate or self.non_interactive) return false;
+        // No manual approval gate config exists anymore: a `proposed` plan
+        // is auto-advanced to `executing` by the execution loop, so nothing
+        // is ever parked awaiting approval. Kept returning false so existing
+        // callers stay honest (never demand an approval nobody can give ACP).
+        if (!self.enable_structured_planning) return false;
         const plan = self.current_plan orelse return false;
         return plan.phase == .proposed and plan.hasPendingWork();
     }
@@ -629,8 +630,8 @@ pub const PlanState = struct {
 
     /// Build the progress checkpoint text block to inject before each act.
     /// Returns owned slice on success, null if no progress to report.
-    pub fn buildProgressBlock(self: *PlanState, alloc: Allocator, act_id: usize, config: *const config_mod.Config) ?[]u8 {
-        if (!config.prompt_enforcement_enabled) return null;
+    pub fn buildProgressBlock(self: *PlanState, alloc: std.mem.Allocator, act_id: usize, config: *const config_mod.Config) ?[]u8 {
+        _ = config;
         if (self.progress_summary_len == 0 or act_id <= 1) return null;
 
         var progress_buf = utils.BufWriter.init(alloc);
@@ -645,7 +646,7 @@ pub const PlanState = struct {
             progress_buf.writeAll(progress_msg) catch return null;
             progress_buf.writeAll("\n") catch return null;
 
-            if (config.plan_drift_detection and self.plan_drift_score > 0.5) {
+            if (self.plan_drift_score > 0.5) {
                 progress_buf.writeAll(prompts_mod.progress_drift_warn) catch return null;
             }
         } else if (self.plan_active and self.plan_summary_len > 0) {
@@ -715,9 +716,9 @@ pub const PlanState = struct {
         return self.buildEnforcementDirective(alloc);
     }
 
-    /// Awaiting-approval park directive (issue #100, manual gate only):
-    /// injected/reported when a `proposed` plan under
-    /// `plan_approval_gate` ends its turn stalled instead of completed.
+    /// Awaiting-approval park directive (legacy issue #100 path): with no
+    /// approval-gate config a `proposed` plan is auto-approved to
+    /// `executing`, so `isAwaitingApproval()` never reports true.
     pub fn getAwaitingApprovalDirective(self: *PlanState, alloc: Allocator) ?[]u8 {
         _ = self; // parked-plan text needs no plan state (format has no args)
         var dir_buf = utils.BufWriter.init(alloc);
@@ -1023,7 +1024,8 @@ pub const PlanState = struct {
         try std.testing.expect(ps.current_plan == null);
         try std.testing.expect((try store.restoreRunning(0x2222)) == null);
 
-        // 3. A bare `plan_active` (keyword text, no structured plan) is untouched.
+        // 3. A proposed plan with pending work must settle honestly to
+        //    incomplete on a model-claimed completion (never stay parked).
         var prop = try plan_mod.Plan.init(alloc, "Pending approval", 0x9999);
         try prop.addStepWithDetails(alloc, 1, "Edit file", &.{}, "file_edit");
         prop.phase = .proposed;
@@ -1031,8 +1033,13 @@ pub const PlanState = struct {
         ps.plan_active = true;
 
         ps.settleOnTurnEnd(.completed);
-        try std.testing.expect(ps.current_plan != null);
-        try std.testing.expectEqual(plan_mod.PlanPhase.proposed, ps.current_plan.?.phase);
+        try std.testing.expect(ps.current_plan == null);
+        const prop_resumed = (try store.restoreRunning(0x9999)).?;
+        defer {
+            var r = prop_resumed;
+            r.deinit(alloc);
+        }
+        try std.testing.expectEqual(plan_mod.PlanPhase.incomplete, prop_resumed.phase);
     }
 
     test "gateFinalAnswer: rejects final answer while plan has pending steps" {
@@ -1154,7 +1161,7 @@ pub const PlanState = struct {
 
     test "gateFinalAnswer #100: proposed pending parks under manual approval gate (interactive)" {
         const alloc = std.testing.allocator;
-        var ps = PlanState{ .alloc = alloc, .enable_structured_planning = true, .plan_approval_gate = true };
+        var ps = PlanState{ .alloc = alloc, .enable_structured_planning = true };
         defer ps.deinit();
         var plan = try plan_mod.Plan.init(alloc, "Task", 0xA101);
         try plan.addStepWithDetails(alloc, 1, "A", &.{}, null);
@@ -1172,7 +1179,7 @@ pub const PlanState = struct {
 
     test "gateFinalAnswer #100 follow-up: non-interactive proposed reinjects, never parks" {
         const alloc = std.testing.allocator;
-        var ps = PlanState{ .alloc = alloc, .enable_structured_planning = true, .plan_approval_gate = true, .non_interactive = true };
+        var ps = PlanState{ .alloc = alloc, .enable_structured_planning = true, .non_interactive = true };
         defer ps.deinit();
         var plan = try plan_mod.Plan.init(alloc, "Task", 0xA107);
         try plan.addStepWithDetails(alloc, 1, "A", &.{}, null);

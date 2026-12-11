@@ -102,10 +102,8 @@ test "JsonConfig parsing planning fields" {
     const json_str =
         \\{
         \\  "enable_structured_planning": true,
-        \\  "plan_drift_detection": true,
         \\  "plan_max_steps": 15,
-        \\  "plans_dir": "/tmp/custom_plans",
-        \\  "prompt_enforcement_enabled": false
+        \\  "plans_dir": "/tmp/custom_plans"
         \\}
     ;
 
@@ -113,23 +111,17 @@ test "JsonConfig parsing planning fields" {
     defer parsed.deinit();
 
     try std.testing.expectEqual(true, parsed.value.enable_structured_planning.?);
-    try std.testing.expectEqual(true, parsed.value.plan_drift_detection.?);
     try std.testing.expectEqual(@as(usize, 15), parsed.value.plan_max_steps.?);
     try std.testing.expectEqualStrings("/tmp/custom_plans", parsed.value.plans_dir.?);
-    try std.testing.expectEqual(false, parsed.value.prompt_enforcement_enabled.?);
 }
 
-test "Config prompt enforcement is disabled by default" {
+test "Config structured planning defaults on when env unset" {
     const alloc = std.testing.allocator;
     var env_map = std.process.Environ.Map.init(alloc);
     defer env_map.deinit();
 
     const settings = Config.resolvePlanningSettings(&env_map);
-    try std.testing.expectEqual(false, settings.prompt_enforcement_enabled);
-
-    try env_map.put("MINI_PROMPT_ENFORCEMENT_ENABLED", "1");
-    const enabled = Config.resolvePlanningSettings(&env_map);
-    try std.testing.expectEqual(true, enabled.prompt_enforcement_enabled);
+    try std.testing.expectEqual(true, settings.enable_structured_planning);
 }
 
 test "Config default memact_pg_enabled is true" {

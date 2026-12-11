@@ -225,27 +225,10 @@ pub const Config = struct {
     // Structured Planning System
     /// Enable structured planning system. Default: true.
     enable_structured_planning: bool = true,
-    /// Enable drift detection. Default: true.
-    plan_drift_detection: bool = true,
     /// Max plan steps (prevent infinite planning). Default: 20.
     plan_max_steps: usize = 20,
     /// Plan persistence directory. Null = ~/.mini/plans/.
     plans_dir: ?[]const u8 = null,
-    /// Inject plan, progress, action-loop, and trajectory enforcement prompts. Default: false.
-    prompt_enforcement_enabled: bool = false,
-
-    // AI Plan Framework
-    /// Gate plan step completion on explicit verification. Default: false.
-    plan_verification_gate: bool = false,
-    /// Require user approval before executing a parsed plan (advisory gate). Default: false.
-    plan_approval_gate: bool = false,
-    /// Re-inject plan + skill + task context after MemAct compaction. Default: true.
-    post_compact_reinject: bool = true,
-    /// Dispatch plan steps to subagents (per-step or auto-parallel for independent steps). Default: false.
-    plan_subagent_dispatch: bool = false,
-    /// Two-stage review gate after subagent-executed steps. Default: false.
-    plan_review_gate: bool = false,
-
     // Per-tool-call timeout default (ms); 0 = kind defaults from tool_timeout.zig.
     tool_timeout_default_ms: u32 = 0,
 
@@ -356,16 +339,10 @@ pub const JsonConfig = struct {
     image_input_max_bytes: ?usize = null,
     // Structured Planning System
     enable_structured_planning: ?bool = null,
-    plan_drift_detection: ?bool = null,
     plan_max_steps: ?usize = null,
     plans_dir: ?[]const u8 = null,
-    prompt_enforcement_enabled: ?bool = null,
     // AI Plan Framework
-    plan_verification_gate: ?bool = null,
-    plan_approval_gate: ?bool = null,
-    post_compact_reinject: ?bool = null,
-    plan_subagent_dispatch: ?bool = null,
-    plan_review_gate: ?bool = null,
+    // AI Plan Framework
     // Per-tool-call timeout default (ms); 0 = kind defaults.
     tool_timeout_default_ms: ?u32 = null,
 };

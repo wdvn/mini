@@ -217,15 +217,8 @@ Every key in `config.json` maps 1:1 to an environment variable. The **JSON Key**
 | Variable | JSON Key | Type | Default | Description |
 |---|---|---|---|---|
 | `MINI_ENABLE_STRUCTURED_PLANNING` | `enable_structured_planning` | Boolean | `1` | Enables DAG-based planning engine and plan parsing. |
-| `MINI_PLAN_DRIFT_DETECTION` | `plan_drift_detection` | Boolean | `1` | Automatically detects when agent actions diverge from the active plan. |
 | `MINI_PLAN_MAX_STEPS` | `plan_max_steps` | Integer | `20` | Upper limit on steps allowed in a single generated plan. |
 | `MINI_PLANS_DIR` | `plans_dir` | Path | `~/.mini/plans` | Storage directory for active and archived plans. |
-| `MINI_PROMPT_ENFORCEMENT_ENABLED` | `prompt_enforcement_enabled` | Boolean | `0` | Set `1` to hard-enforce plan adherence in the system prompt. |
-| `MINI_PLAN_VERIFICATION_GATE` | `plan_verification_gate` | Boolean | `0` | Set `1` to require automated verification checks before marking plan steps complete. |
-| `MINI_PLAN_APPROVAL_GATE` | `plan_approval_gate` | Boolean | `0` | Set `1` to prompt user for explicit interactive approval before executing a plan. |
-| `MINI_PLAN_SUBAGENT_DISPATCH` | `plan_subagent_dispatch` | Boolean | `0` | Set `1` to dispatch independent plan steps to parallel subagents. |
-| `MINI_PLAN_REVIEW_GATE` | `plan_review_gate` | Boolean | `0` | Set `1` to mandate a two-stage code review after subagent execution. |
-| `MINI_POST_COMPACT_REINJECT` | `post_compact_reinject` | Boolean | `1` | Set `0` to skip re-injecting the active plan after context compaction. |
 
 ### 2.7. Durable Tasks, Sessions & Journaling
 

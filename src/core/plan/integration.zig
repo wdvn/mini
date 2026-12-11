@@ -84,6 +84,10 @@ pub const PlanState = struct {
     plan_drift_score: f64 = 0.0,
     /// Enable structured planning (config-gated; default: true, overridable via /plan).
     enable_structured_planning: bool = true,
+    /// Manual plan approval gate (`MINI_PLAN_APPROVAL_GATE`, default: false).
+    /// Snapshotted into `PlanState` at init so `gateFinalAnswer` can apply the
+    /// issue #100 `awaiting_approval` semantics without reaching into Config.
+    plan_approval_gate: bool = false,
     /// Fnv1a_64 hash of the current turn's user request. Plans parsed during
     /// this turn adopt it so save and restore hash the same string (D3).
     request_hash: u64 = 0,
@@ -133,6 +137,7 @@ pub const PlanState = struct {
         return .{
             .alloc = alloc,
             .enable_structured_planning = config.enable_structured_planning,
+            .plan_approval_gate = config.plan_approval_gate,
             .plan_store = plan_store_ptr,
             .plan_store_owned = plan_store_ptr != null,
         };
@@ -266,7 +271,9 @@ pub const PlanState = struct {
         /// Plan still has committed steps: reject the final answer, re-inject a
         /// directive, and keep the turn running.
         reinject,
-        /// Reinjection budget exhausted: stop truthfully as stalled/incomplete.
+        /// Reinjection budget exhausted — or, in manual-approval mode, the
+        /// plan is parked at `proposed` waiting for `/plan approve`: stop
+        /// truthfully as stalled/incomplete, never as completed.
         stall,
     };
 
@@ -298,15 +305,33 @@ pub const PlanState = struct {
     /// flows survive across turns.
     pub fn settleOnTurnEnd(self: *PlanState, outcome: plan_outcome_mod.TurnOutcome) void {
         // PSEUDOCODE:
-        // 1. Ignore null plans and non-actionable phases (proposed/rejected).
-        // 2. If the plan is fully done+verified -> phase .complete.
-        // 3. Otherwise map the turn outcome to an honest terminal phase.
-        // 4. Persist the truthful snapshot, then clear in-memory state.
+        // 1. Ignore null plans and already-settled terminal plans (.complete
+        //    only; `rejected`/`failed`/`cancelled` claims come from model JSON
+        //    and fall through to the honest re-settle below unless done).
+        // 2. `.proposed` stays untouched only while the turn ended completed
+        //    without ever being gated (legacy interactive flows); a stalled /
+        //    failed / cancelled ending becomes resumable incomplete/stalled so
+        //    issue #100's "awaiting approval" park persists instead of vanishing.
+        // 3. If the plan is fully done+verified -> phase .complete.
+        // 4. Otherwise map the turn outcome to an honest terminal phase.
+        // 5. Persist the truthful snapshot, then clear in-memory state.
         if (self.current_plan) |*p| {
             switch (p.phase) {
-                .proposed, .rejected, .complete => return,
-                .approved, .executing, .incomplete, .stalled => {},
-                else => return,
+                .complete => {
+                    // Only a genuinely fully-done plan may stay complete; a
+                    // model-claimed `complete` with pending steps (#100)
+                    // falls through and is re-settled honestly below.
+                    if (p.isFullyDone()) return;
+                },
+                .proposed => {
+                    if (outcome == .completed) return;
+                    p.phase = terminalPhaseForOutcome(outcome);
+                    self.plan_ctx.is_complete = false;
+                    if (self.plan_store) |ps| ps.save(p) catch {};
+                    self.clearPlan();
+                    return;
+                },
+                .approved, .executing, .incomplete, .stalled, .rejected, .failed, .cancelled => {},
             }
             const done = p.isFullyDone();
             p.phase = if (done) .complete else terminalPhaseForOutcome(outcome);
@@ -330,19 +355,41 @@ pub const PlanState = struct {
     /// `prompt_enforcement_enabled` and bypassable by "last act touched a file".
     /// A plan with committed-but-unfinished steps must never reach a completed
     /// turn, no matter which flags are set.
-    pub fn gateFinalAnswer(self: *PlanState) FinalAnswerGate {
-        // PSEUDOCODE:
-        // 1. No structured plan / non-actionable phase -> allow.
-        // 2. Fully done + verified -> allow (turn-end will mark .complete).
-        // 3. Pending work -> reinject until the block budget is spent, then stall.
-        if (!self.enable_structured_planning) return .allow;
-        const plan = if (self.current_plan) |*p| p else return .allow;
-        switch (plan.phase) {
-            .approved, .executing, .incomplete, .stalled => {},
-            else => return .allow,
-        }
-        if (!plan.hasPendingWork()) return .allow;
+    /// Committed-work signals for the final-answer gate (issue #100):
+    /// a structured plan exists, OR a watchdog asked for execution
+    /// (`plan_execution_pending`: action-loop break / code-act completion),
+    /// OR legacy text detection left an active summary. Pure chat has none.
+    pub fn hasCommittedPlanSignal(self: *const PlanState) bool {
+        return self.current_plan != null or
+            self.plan_execution_pending or
+            (self.plan_active and self.plan_summary_len > 0);
+    }
 
+    /// True when the structured plan still has unfinished work. A
+    /// model-claimed terminal phase (`complete`/`rejected`/...) with pending
+    /// steps is NOT trusted here — the parser now normalises such claims to
+    /// `proposed`, and restored terminal snapshots are never resurrected —
+    /// so this stays honest even if a stale snapshot slips through.
+    pub fn planHasPendingWork(self: *const PlanState) bool {
+        if (self.current_plan) |*p| return p.hasPendingWork();
+        return self.hasCommittedPlanSignal();
+    }
+
+    pub fn gateFinalAnswer(self: *PlanState) FinalAnswerGate {
+        // PSEUDOCODE (issue #100 closure spec; see docs/verification/Issue100.lean):
+        // 1. structured planning explicitly off -> allow (opt-out).
+        // 2. structured plan fully done + verified -> allow (turn-end marks .complete).
+        // 3. ANY committed signal with pending work -> reinject/stall, regardless
+        //    of claimed phase (incl. proposed / claimed-terminal) or missing plan.
+        //    Manual-approval `proposed` uses the same budget; on stall the plan
+        //    stays proposed-but-resumable (awaiting approval), never completed.
+        // 4. otherwise (pure chat, no signal) -> allow.
+        if (!self.enable_structured_planning) return .allow;
+        if (self.current_plan) |*p| {
+            if (!p.hasPendingWork()) return .allow;
+        } else if (!self.hasCommittedPlanSignal()) {
+            return .allow;
+        }
         if (self.final_answer_blocks >= final_answer_block_cap) return .stall;
         self.final_answer_blocks += 1;
         return .reinject;
@@ -350,7 +397,15 @@ pub const PlanState = struct {
 
     /// Directive injected when `gateFinalAnswer` rejects a premature final answer.
     pub fn getFinalAnswerBlockDirective(self: *PlanState, alloc: Allocator) ?[]u8 {
-        const plan = if (self.current_plan) |*p| p else return null;
+        const plan = if (self.current_plan) |*p| p else {
+            if (!self.hasCommittedPlanSignal()) return null;
+            var dir_buf = utils.BufWriter.init(alloc);
+            dir_buf.print(prompts_mod.plan_committed_final_answer_blocked_fmt, .{self.getPlanSummary()}) catch {
+                dir_buf.deinit();
+                return null;
+            };
+            return dir_buf.toOwnedSlice() catch null;
+        };
         const remaining = plan.stepCount() -| plan.completedCount();
         var buf = utils.BufWriter.init(alloc);
         buf.print(
@@ -608,6 +663,7 @@ pub const PlanState = struct {
         // mode is descriptive text, not an enforceable plan commitment.
         const enforceable = self.plan_execution_pending or
             self.current_plan != null or
+            (self.plan_active and self.plan_summary_len > 0) or
             (!self.enable_structured_planning and self.plan_active);
         // Gate 2 (completion): a verified mutation in the last act means
         // the model just finished real work — allow the Final Answer through.
@@ -635,6 +691,19 @@ pub const PlanState = struct {
     }
 
     /// Build the watchdog directive text to inject into history when handleEndTurnWatchdog returns continue_loop.
+    /// Awaiting-approval park directive (issue #100, manual gate only):
+    /// injected/reported when a `proposed` plan under
+    /// `plan_approval_gate` ends its turn stalled instead of completed.
+    pub fn getAwaitingApprovalDirective(self: *PlanState, alloc: Allocator) ?[]u8 {
+        _ = self; // parked-plan text needs no plan state (format has no args)
+        var dir_buf = utils.BufWriter.init(alloc);
+        dir_buf.print(prompts_mod.plan_awaiting_approval_fmt, .{}) catch {
+            dir_buf.deinit();
+            return null;
+        };
+        return dir_buf.toOwnedSlice() catch null;
+    }
+
     pub fn getWatchdogDirective(self: *PlanState, alloc: Allocator) ?[]u8 {
         var dir_buf = utils.BufWriter.init(alloc);
         dir_buf.print(
@@ -1037,6 +1106,147 @@ pub const PlanState = struct {
         try std.testing.expect(store.plans_dir.len > 0);
         store.deinit();
         alloc.destroy(store);
+    }
+
+    test "gateFinalAnswer #100: proposed pending blocks in auto-approve mode" {
+        const alloc = std.testing.allocator;
+        var ps = PlanState{ .alloc = alloc, .enable_structured_planning = true };
+        defer ps.deinit();
+        var plan = try plan_mod.Plan.init(alloc, "Task", 0xA100);
+        try plan.addStepWithDetails(alloc, 1, "A", &.{}, null);
+        try plan.addStepWithDetails(alloc, 2, "B", &.{1}, null);
+        plan.phase = .proposed;
+        ps.current_plan = plan;
+        try std.testing.expectEqual(FinalAnswerGate.reinject, ps.gateFinalAnswer());
+        try std.testing.expectEqual(FinalAnswerGate.reinject, ps.gateFinalAnswer());
+        try std.testing.expectEqual(FinalAnswerGate.stall, ps.gateFinalAnswer());
+    }
+
+    test "gateFinalAnswer #100: proposed pending blocks under manual approval gate" {
+        const alloc = std.testing.allocator;
+        var ps = PlanState{ .alloc = alloc, .enable_structured_planning = true, .plan_approval_gate = true };
+        defer ps.deinit();
+        var plan = try plan_mod.Plan.init(alloc, "Task", 0xA101);
+        try plan.addStepWithDetails(alloc, 1, "A", &.{}, null);
+        plan.phase = .proposed;
+        ps.current_plan = plan;
+        try std.testing.expectEqual(FinalAnswerGate.reinject, ps.gateFinalAnswer());
+        try std.testing.expectEqual(FinalAnswerGate.reinject, ps.gateFinalAnswer());
+        try std.testing.expectEqual(FinalAnswerGate.stall, ps.gateFinalAnswer());
+        const directive = ps.getAwaitingApprovalDirective(alloc).?;
+        defer alloc.free(directive);
+        try std.testing.expect(std.mem.indexOf(u8, directive, "Awaiting Approval") != null);
+    }
+
+    test "gateFinalAnswer #100: claimed terminal phase with pending steps still blocks" {
+        const alloc = std.testing.allocator;
+        inline for (.{
+            plan_mod.PlanPhase.complete, plan_mod.PlanPhase.rejected,
+            plan_mod.PlanPhase.failed, plan_mod.PlanPhase.cancelled,
+        }) |ph| {
+            var ps = PlanState{ .alloc = alloc, .enable_structured_planning = true };
+            defer ps.deinit();
+            var plan = try plan_mod.Plan.init(alloc, "Task", 0xA102);
+            try plan.addStepWithDetails(alloc, 1, "A", &.{}, null);
+            plan.phase = ph;
+            ps.current_plan = plan;
+            try std.testing.expectEqual(FinalAnswerGate.reinject, ps.gateFinalAnswer());
+        }
+    }
+
+    test "gateFinalAnswer #100: no-plan committed signals block, pure chat allows" {
+        const alloc = std.testing.allocator;
+        // plan_execution_pending (action-loop break / code-act completion signal)
+        {
+            var ps = PlanState{ .alloc = alloc, .enable_structured_planning = true };
+            defer ps.deinit();
+            ps.plan_execution_pending = true;
+            try std.testing.expectEqual(FinalAnswerGate.reinject, ps.gateFinalAnswer());
+            const directive = ps.getFinalAnswerBlockDirective(alloc).?;
+            defer alloc.free(directive);
+            try std.testing.expect(std.mem.indexOf(u8, directive, "committed") != null or
+                std.mem.indexOf(u8, directive, "Plan Gate") != null);
+        }
+        // plan_active + summary (legacy text-detected plan in structured mode)
+        {
+            var ps = PlanState{ .alloc = alloc, .enable_structured_planning = true };
+            defer ps.deinit();
+            ps.plan_active = true;
+            ps.plan_summary_len = 4;
+            @memcpy(ps.plan_summary_buf[0..4], "plan");
+            try std.testing.expectEqual(FinalAnswerGate.reinject, ps.gateFinalAnswer());
+        }
+        // pure chat: no signal -> allow
+        {
+            var ps = PlanState{ .alloc = alloc, .enable_structured_planning = true };
+            defer ps.deinit();
+            try std.testing.expectEqual(FinalAnswerGate.allow, ps.gateFinalAnswer());
+        }
+        // explicit opt-out: structured planning disabled -> allow
+        {
+            var ps = PlanState{ .alloc = alloc, .enable_structured_planning = false, .plan_execution_pending = true };
+            defer ps.deinit();
+            try std.testing.expectEqual(FinalAnswerGate.allow, ps.gateFinalAnswer());
+        }
+        // empty/fully-done structured plan -> allow
+        {
+            var ps = PlanState{ .alloc = alloc, .enable_structured_planning = true };
+            defer ps.deinit();
+            var plan = try plan_mod.Plan.init(alloc, "Task", 0xA103);
+            plan.phase = .proposed;
+            ps.current_plan = plan;
+            try std.testing.expectEqual(FinalAnswerGate.allow, ps.gateFinalAnswer());
+        }
+    }
+
+    test "settleOnTurnEnd #100: proposed plan parks resumable on non-completed outcome" {
+        const alloc = std.testing.allocator;
+        // Proposed + stalled outcome -> persisted incomplete, still resumable.
+        {
+            var buf: [256]u8 = undefined;
+            const dir = try std.fmt.bufPrint(&buf, "/tmp/mini_plan_settle100_{d}", .{std.c.getpid()});
+            std.Io.Dir.cwd().deleteTree(std.testing.io, dir) catch {};
+            defer std.Io.Dir.cwd().deleteTree(std.testing.io, dir) catch {};
+            var cas = try cas_mod.CAS.init(alloc, std.testing.io, dir);
+            defer cas.deinit();
+            const store = try alloc.create(plan_store_mod.PlanStore);
+            store.* = try plan_store_mod.PlanStore.init(alloc, std.testing.io, cas, dir);
+            defer { store.deinit(); alloc.destroy(store); }
+            var ps = PlanState{ .alloc = alloc, .plan_store = store };
+            defer ps.deinit();
+            var plan = try plan_mod.Plan.init(alloc, "Park me", 0xA104);
+            try plan.addStepWithDetails(alloc, 1, "A", &.{}, null);
+            plan.phase = .proposed;
+            ps.current_plan = plan;
+            ps.settleOnTurnEnd(.stalled);
+            try std.testing.expect(ps.current_plan == null);
+            var resumed = (try store.restoreRunning(0xA104)).?;
+            defer resumed.deinit(alloc);
+            try std.testing.expect(!resumed.isFullyDone());
+        }
+        // Proposed + completed (legacy interactive, never gated) -> untouched.
+        {
+            var ps = PlanState{ .alloc = alloc };
+            defer ps.deinit();
+            var plan = try plan_mod.Plan.init(alloc, "Legacy", 0xA105);
+            try plan.addStepWithDetails(alloc, 1, "A", &.{}, null);
+            plan.phase = .proposed;
+            ps.current_plan = plan;
+            ps.settleOnTurnEnd(.completed);
+            try std.testing.expect(ps.current_plan != null);
+            try std.testing.expectEqual(plan_mod.PlanPhase.proposed, ps.current_plan.?.phase);
+        }
+        // Model-claimed complete with pending steps -> never recorded complete.
+        {
+            var ps = PlanState{ .alloc = alloc };
+            defer ps.deinit();
+            var plan = try plan_mod.Plan.init(alloc, "Phony", 0xA106);
+            try plan.addStepWithDetails(alloc, 1, "A", &.{}, null);
+            plan.phase = .complete;
+            ps.current_plan = plan;
+            ps.settleOnTurnEnd(.completed);
+            try std.testing.expect(ps.current_plan == null);
+        }
     }
 
     test "verificationSatisfied: completed step with failed verification is not done" {

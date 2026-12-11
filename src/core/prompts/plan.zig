@@ -129,6 +129,22 @@ pub const post_compact_plan_header = "[Post-Compact Plan Context]\n";
 pub const plan_watchdog_directive_fmt =
     "[Plan Watchdog Directive]: You formulated an active implementation plan ('{s}') but ended your turn with descriptive text only without executing any tools. You MUST now proceed directly to executing Step 1 using tools (e.g. file_edit, bash, etc.). Do not return monologue or explanation without tool actions.";
 
+/// Injected when the harness parks a manual-approval plan as
+/// `awaiting_approval` (issue #100): the turn ends stalled, the plan stays
+/// `proposed` and resumable via `/plan approve`. No format args.
+pub const plan_awaiting_approval_fmt =
+    "[Plan Gate — Awaiting Approval]: Your structured plan is still `proposed` and manual approval is required. " ++
+    "This turn is ending WITHOUT executing it — do not report it as done. " ++
+    "The plan remains saved and resumable: run `/plan approve` (or explicit user confirmation) to start executing.";
+
+/// Injected when the harness rejects a final answer on a committed plan
+/// signal with no structured plan in memory (issue #100). Format args:
+/// {s} = plan summary.
+pub const plan_committed_final_answer_blocked_fmt =
+    "[Plan Gate — Final Answer Rejected]: A plan was committed this turn ('{s}'), but no finished structured plan backs this answer. " ++
+    "A committed plan that has not been executed cannot be reported as completed. " ++
+    "Execute the next step with a real tool call now; if it genuinely cannot run, say precisely which step, the root cause, and how to resume.";
+
 /// Injected when the harness rejects a final answer because the structured
 /// plan still has committed-but-unfinished steps. Format args:
 /// {d} = steps completed, {d} = total steps, {d} = remaining, {s} = plan summary.

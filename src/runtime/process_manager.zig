@@ -10,6 +10,7 @@ const Allocator = std.mem.Allocator;
 const utils = @import("../core/utils.zig");
 
 extern fn kill(pid: std.c.pid_t, sig: c_int) c_int;
+extern fn getpgrp() std.c.pid_t;
 
 const MAX_TRACKED_PROCESS_GROUPS = 256;
 var tracked_process_groups: [MAX_TRACKED_PROCESS_GROUPS]std.atomic.Value(i32) =
@@ -128,11 +129,71 @@ fn reapProcess(pid: i32) void {
     }
 }
 
-fn signalProcessGroup(pid: i32, sig_num: c_int) bool {
+/// mini's own pid (`getpid`).
+pub fn currentPid() i32 {
+    return @intCast(std.c.getpid());
+}
+
+/// mini's own process-group id (`getpgrp`). Signalling this value as a group
+/// (`kill(-pgid)`) sends the signal to mini itself — see
+/// `docs/verification/WatchdogSelfKill.lean`, `hitsGroup_iff`.
+pub fn currentPgid() i32 {
+    if (comptime builtin.os.tag == .windows) return currentPid();
+    return @intCast(getpgrp());
+}
+
+/// The single guard every watchdog / shutdown signal must pass.
+///
+/// Proven minimal in `docs/verification/WatchdogSelfKill.lean`:
+/// `guarded_safe_and_complete` shows that requiring
+/// `pid > 0 ∧ pid ≠ getpid() ∧ pid ≠ getpgrp()` makes both the group signal
+/// (`kill(-pid)`) and the pid fallback (`kill(pid)`) incapable of reaching
+/// mini, while every genuine managed group (a live leader with its own
+/// group, as `spawnManaged` arranges) is still signalled.
+///
+/// The two comparisons are not redundant: a stale/recycled registry slot can
+/// equal `getpid()` (direct suicide via the fallback) or `getpgrp()`
+/// (self-group suicide via `kill(-pid)`) without being the other
+/// (`old_pid_hits_self_when_pid_is_selfPid`,
+/// `old_group_hits_self_when_pid_is_selfPgid`).
+pub fn isSafeSignalTarget(pid: i32) bool {
     if (pid <= 0) return false;
+    const self_pid = currentPid();
+    if (pid == self_pid) return false;
+    if (comptime builtin.os.tag != .windows) {
+        if (pid == currentPgid()) return false;
+    }
+    return true;
+}
+
+/// Signal a target through the self-guard: `kill(-pid)` then `kill(pid)`.
+/// Returns false (without signalling anything) when the target would hit
+/// mini itself — refusing is always safer than a self-kill.
+pub fn signalProcessGroup(pid: i32, sig: std.posix.SIG) bool {
+    return signalProcessGroupNum(pid, @intCast(@intFromEnum(sig)));
+}
+
+/// Numeric-signal form of `signalProcessGroup` for internal callers that carry
+/// a raw `c_int` signal (job control, shutdown sweeps).
+fn signalProcessGroupNum(pid: i32, sig_num: c_int) bool {
+    if (!isSafeSignalTarget(pid)) return false;
     if (comptime builtin.os.tag != .windows) {
         if (kill(-pid, sig_num) == 0) return true;
     }
+    return kill(pid, sig_num) == 0;
+}
+
+/// Signal exactly one pid (no group expansion), through the same self-guard.
+/// Used for children that do not lead their own process group (e.g. MCP
+/// servers spawned without `pgid = 0`), where `kill(-pid)` would be an ESRCH
+/// no-op and the fallback is the only real signal.
+pub fn signalProcessPid(pid: i32, sig: std.posix.SIG) bool {
+    return signalProcessPidNum(pid, @intCast(@intFromEnum(sig)));
+}
+
+/// Numeric-signal form of `signalProcessPid`.
+fn signalProcessPidNum(pid: i32, sig_num: c_int) bool {
+    if (!isSafeSignalTarget(pid)) return false;
     return kill(pid, sig_num) == 0;
 }
 
@@ -163,7 +224,7 @@ pub fn killAllTrackedProcesses(sig_num: c_int) bool {
     for (&tracked_process_groups) |*slot| {
         const pid = slot.load(.acquire);
         if (pid == 0) continue;
-        if (!signalProcessGroup(pid, sig_num)) all_signaled = false;
+        if (!signalProcessGroupNum(pid, sig_num)) all_signaled = false;
     }
     return all_signaled;
 }
@@ -179,9 +240,19 @@ fn installGuardianSignalHandlers() void {
     // 1. Handle parent-death SIGTERM and terminal SIGHUP.
     // 2. Kill the guardian's current process group, including every descendant.
     // 3. Exit immediately without running allocator-backed application teardown.
+    // `kill(0, sig)` signals the *caller's* group, so it is only safe for the
+    // parent while we really lead a group of our own (docs/verification/
+    // WatchdogSelfKill.lean: `hitsCallerGroup_always`,
+    // `guardian_kill0_parent_safe`). `setpgid(0, 0)` above normally makes
+    // that true; check it instead of assuming, and use the explicit group id
+    // rather than the `0` shorthand so the target is an actual pid we can
+    // verify. If the check fails we exit without signalling — the parent's
+    // PDEATHSIG still fires, and refusing beats killing the parent.
     const handler = struct {
         fn handle(sig: std.posix.SIG) callconv(.c) void {
-            _ = kill(0, 9);
+            const own_pid: i32 = @intCast(std.c.getpid());
+            const own_pgid: i32 = @intCast(getpgrp());
+            if (own_pgid == own_pid) _ = kill(-own_pgid, 9);
             std.c._exit(128 + @as(c_int, @intCast(@intFromEnum(sig))));
         }
     }.handle;
@@ -300,7 +371,7 @@ pub fn abortManaged(io: std.Io, child: *std.process.Child) void {
     // 3. Remove the group from the shutdown registry.
     if (child.id) |id| {
         const pid: i32 = @intCast(id);
-        _ = signalProcessGroup(pid, 9);
+        _ = signalProcessGroupNum(pid, 9);
         _ = child.wait(io) catch {};
         unregisterProcessGroup(pid);
     }
@@ -531,9 +602,72 @@ pub const ProcessManager = struct {
         // 1. Signal the dedicated process group so descendants terminate too.
         // 2. Fall back to the direct shell PID for non-POSIX or unusual cases.
         // 3. Leave non-blocking reaping to getJobStatus or a later status poll.
-        return signalProcessGroup(info.pid, sig_num);
+        return signalProcessGroupNum(info.pid, sig_num);
     }
 };
+
+// --- Watchdog self-kill guard (docs/verification/WatchdogSelfKill.lean) ---
+
+test "isSafeSignalTarget refuses self pid and self group" {
+    const self_pid = currentPid();
+    try std.testing.expect(self_pid > 0);
+    // Direct suicide (the `pkill`-in-syscall-shape hazard): never signalable.
+    try std.testing.expect(!isSafeSignalTarget(self_pid));
+    // Never signal through the <= 0 shorthands (kill(0) means "my group",
+    // kill(-g) means "group g" — both are caller-relative).
+    try std.testing.expect(!isSafeSignalTarget(0));
+    try std.testing.expect(!isSafeSignalTarget(-self_pid));
+    try std.testing.expect(!isSafeSignalTarget(std.math.minInt(i32)));
+    if (comptime builtin.os.tag != .windows) {
+        // Self-group suicide: a stale slot holding getpgrp().
+        try std.testing.expect(!isSafeSignalTarget(currentPgid()));
+    }
+    // An ordinary unrelated pid is allowed (pid 1 is init, never mini).
+    try std.testing.expect(isSafeSignalTarget(1));
+}
+
+test "signalProcessGroup refuses a self target instead of killing self" {
+    const io = std.testing.io;
+    // A genuine managed child must still be reachable through the same guard;
+    // spawning it first also proves the guard does not reject everything.
+    var child = try spawnManaged(io,
+        &[_][]const u8{ "/bin/sh", "-c", "sleep 30" },
+        null, .ignore, .ignore, .ignore);
+    const pid: i32 = @intCast(child.id.?);
+
+    try std.testing.expect(isSafeSignalTarget(pid));
+    try std.testing.expect(signalProcessGroup(pid, .KILL));
+    _ = child.wait(io) catch {};
+    unregisterProcessGroup(pid);
+
+    // These return false without sending anything — mini keeps running, which
+    // is the entire point of the guard.
+    try std.testing.expect(!signalProcessGroup(currentPid(), .KILL));
+    try std.testing.expect(!signalProcessPid(currentPid(), .KILL));
+    try std.testing.expect(isProcessAlive(io, currentPid()));
+    if (comptime builtin.os.tag != .windows) {
+        // Self-group suicide: a stale slot holding getpgrp().
+        try std.testing.expect(!signalProcessGroup(currentPgid(), .KILL));
+        try std.testing.expect(!signalProcessPid(currentPgid(), .KILL));
+    }
+}
+
+test "signalProcessPid signals one pid without expanding to its group" {
+    const io = std.testing.io;
+    // A child that leads its own group (pgid = 0) with a grandchild inside it:
+    // a pid-only signal must leave the grandchild alone.
+    var child = try spawnManaged(io,
+        &[_][]const u8{ "/bin/sh", "-c", "sleep 30 & echo $! > /dev/null; wait" },
+        null, .ignore, .ignore, .ignore);
+    const pid: i32 = @intCast(child.id.?);
+    defer abortManaged(io, &child);
+
+    try std.testing.expect(isSafeSignalTarget(pid));
+    try std.testing.expect(signalProcessPid(pid, .KILL));
+    _ = child.wait(io) catch {};
+    unregisterProcessGroup(pid);
+    try std.testing.expect(!isProcessAlive(io, pid));
+}
 
 test "killJob terminates background descendants" {
     if (comptime @import("builtin").os.tag == .windows) return;

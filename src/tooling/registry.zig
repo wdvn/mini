@@ -45,6 +45,7 @@ const session_diag = @import("../tools/session_diagnostics.zig");
 const image_attach_tool = @import("../tools/image_attach.zig");
 const mcp_mod = @import("mcp.zig");
 const hooks = @import("../core/hooks.zig");
+const process_manager = @import("../runtime/process_manager.zig");
 const skills_mod = @import("../core/skills.zig");
 const quickjs = @import("../runtime/quickjs_engine.zig");
 const signals = @import("../core/signals.zig");
@@ -1410,11 +1411,7 @@ pub fn interruptActiveMcp() void {
         for (m.servers.items) |srv| {
             if (comptime builtin.os.tag != .windows) {
                 if (srv.child_pid) |pid| {
-                    if (pid > 0) {
-                        _ = std.posix.kill(-pid, std.posix.SIG.TERM) catch {
-                            _ = std.posix.kill(pid, std.posix.SIG.TERM) catch {};
-                        };
-                    }
+                    if (pid > 0) _ = process_manager.signalProcessPid(@intCast(pid), .TERM);
                 }
             }
         }
@@ -1434,11 +1431,7 @@ pub fn forceKillActiveMcp() void {
         for (m.servers.items) |srv| {
             if (comptime builtin.os.tag != .windows) {
                 if (srv.child_pid) |pid| {
-                    if (pid > 0) {
-                        _ = std.posix.kill(-pid, std.posix.SIG.KILL) catch {
-                            _ = std.posix.kill(pid, std.posix.SIG.KILL) catch {};
-                        };
-                    }
+                    if (pid > 0) _ = process_manager.signalProcessPid(@intCast(pid), .KILL);
                 }
             }
         }

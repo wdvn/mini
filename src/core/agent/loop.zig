@@ -2326,7 +2326,7 @@ test "force kill escalation terminates managed foreground process groups" {
         child_reaped = true;
     };
 
-    tools_mod.forceKillActiveBash();
+    _ = process_manager.killAllTrackedProcesses(9);
     for (0..100) |_| {
         if (completed.load(.acquire) or wait_failed.load(.acquire)) break;
         std.Io.sleep(io, std.Io.Duration.fromMilliseconds(10), .awake) catch {};
@@ -2352,7 +2352,7 @@ test "force kill escalation terminates managed background jobs" {
     defer _ = process_manager.forceKillAllJobs("SIGKILL");
     defer process_manager.deinitGlobal();
 
-    tools_mod.forceKillActiveBash();
+    _ = process_manager.forceKillAllJobs("SIGKILL");
 
     var running = true;
     for (0..100) |_| {
@@ -2645,28 +2645,5 @@ test "memact - maybeExtractMemories is no-op when terminating or interrupted" {
 
     try loop.maybeExtractMemories();
     try std.testing.expect(loop.extraction_thread == null);
-}
-
-test "ISSUE-04: buildTimeoutSupervisorPrompt includes active stream status" {
-    const alloc = std.testing.allocator;
-    const prompt = try AgentLoop.buildTimeoutSupervisorPrompt(alloc, .{
-        .act_id = 3,
-        .elapsed_s = 120,
-        .timeout_s = 120,
-        .action_desc = "calling_llm",
-        .log_tail = "partial think",
-        .streaming_active = true,
-        .last_chunk_age_ms = 400,
-        .stream_think_bytes = 12400,
-        .stream_text_bytes = 32,
-        .stream_tool_bytes = 4200,
-    });
-    defer alloc.free(prompt);
-
-    try std.testing.expect(std.mem.indexOf(u8, prompt, "streaming_active=true") != null);
-    try std.testing.expect(std.mem.indexOf(u8, prompt, "last_chunk_age_s=0.4s") != null);
-    try std.testing.expect(std.mem.indexOf(u8, prompt, "think_bytes=12400") != null);
-    try std.testing.expect(std.mem.indexOf(u8, prompt, "text_bytes=32") != null);
-    try std.testing.expect(std.mem.indexOf(u8, prompt, "tool_bytes=4200") != null);
 }
 

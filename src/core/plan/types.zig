@@ -629,10 +629,24 @@ pub const Plan = struct {
         return try buf.toOwnedSlice(alloc);
     }
 
+    // PSEUDOCODE:
+    // 1. Accept non-negative .integer (i64) directly
+    // 2. Accept .number_string (Zig 0.16.0 std.json.Value overflow repr for u64 >= 2^63)
+    // 3. Return null for all other JSON value variants
+    fn parseJsonU64(v: std.json.Value) ?u64 {
+        return switch (v) {
+            .integer => |i| if (i >= 0) @as(u64, @intCast(i)) else null,
+            .number_string => |s| std.fmt.parseInt(u64, s, 10) catch null,
+            else => null,
+        };
+    }
+
     fn populatePlanMetadata(plan: *Plan, root_obj: std.json.ObjectMap) void {
         // PSEUDOCODE: Extract optional id and timestamps into plan.
         if (root_obj.get("id")) |id_val| {
-            if (id_val == .integer and id_val.integer > 0) plan.id = @as(u64, @intCast(id_val.integer));
+            if (parseJsonU64(id_val)) |id| {
+                if (id > 0) plan.id = id;
+            }
         }
         if (root_obj.get("created_at")) |ca_val| {
             if (ca_val == .integer) plan.created_at = ca_val.integer;
@@ -641,7 +655,9 @@ pub const Plan = struct {
             if (ca_val == .integer) plan.completed_at = ca_val.integer;
         }
         if (root_obj.get("parent_plan_id")) |pid_val| {
-            if (pid_val == .integer and pid_val.integer > 0) plan.parent_plan_id = @as(u64, @intCast(pid_val.integer));
+            if (parseJsonU64(pid_val)) |pid| {
+                if (pid > 0) plan.parent_plan_id = pid;
+            }
         }
         if (root_obj.get("phase")) |ph_val| {
             if (ph_val == .string) plan.phase = parsePlanPhase(ph_val.string);
@@ -727,18 +743,18 @@ pub const Plan = struct {
             else => return null,
         };
 
-        const step_id: u64 = if (s_obj.get("id")) |sid| switch (sid) {
-            .integer => |i| @as(u64, @intCast(if (i >= 0) i else 1)),
-            else => fallback_id,
-        } else fallback_id;
+        const step_id: u64 = if (s_obj.get("id")) |sid|
+            parseJsonU64(sid) orelse fallback_id
+        else
+            fallback_id;
 
         var deps_list = std.ArrayListUnmanaged(u64).empty;
         defer deps_list.deinit(alloc);
         if (s_obj.get("dependencies")) |deps_val| {
             if (deps_val == .array) {
                 for (deps_val.array.items) |dep_val| {
-                    if (dep_val == .integer and dep_val.integer >= 0) {
-                        try deps_list.append(alloc, @as(u64, @intCast(dep_val.integer)));
+                    if (parseJsonU64(dep_val)) |dep_id| {
+                        try deps_list.append(alloc, dep_id);
                     }
                 }
             }
@@ -777,10 +793,10 @@ pub const Plan = struct {
             else => return error.InvalidTaskField,
         };
 
-        const req_hash: u64 = if (root_obj.get("request_hash")) |rh| switch (rh) {
-            .integer => |i| @as(u64, @intCast(if (i >= 0) i else 0)),
-            else => 0,
-        } else 0;
+        const req_hash: u64 = if (root_obj.get("request_hash")) |rh|
+            parseJsonU64(rh) orelse 0
+        else
+            0;
 
         var plan = try Plan.init(alloc, task_str, req_hash);
         errdefer plan.deinit(alloc);

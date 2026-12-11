@@ -82,6 +82,25 @@ pub const PlanState = struct {
     progress_summary_buf: [512]u8 = undefined,
     /// Length of valid data in progress_summary_buf.
     progress_summary_len: usize = 0,
+    /// Latest failed verification context surfaced to the model on reinject.
+    last_verification_error_buf: [512]u8 = undefined,
+    /// Length of valid data in last_verification_error_buf.
+    last_verification_error_len: usize = 0,
+    /// Pending phase transition awaiting journal emission by AgentLoop.
+    last_phase_transition: ?PhaseTransition = null,
+
+    pub const PhaseTransition = struct {
+        from: plan_mod.PlanPhase,
+        to: plan_mod.PlanPhase,
+        is_replan: bool = false,
+    };
+
+    /// Consume and return the last recorded plan phase transition, if any.
+    pub fn takePhaseTransition(self: *PlanState) ?PhaseTransition {
+        const tr = self.last_phase_transition;
+        self.last_phase_transition = null;
+        return tr;
+    }
 
     /// Initialize PlanState from config, optionally creating a PlanStore.
     pub fn init(
@@ -151,10 +170,20 @@ pub const PlanState = struct {
     // -----------------------------------------------------------------------
 
     pub fn setStructuredPlan(self: *PlanState, plan: plan_mod.Plan) void {
+        // PSEUDOCODE:
+        // 1. Free any replaced plan (preserving distinct id if replacing within same ms)
+        // 2. Adopt proposed/approved -> executing, record transition for journal, and stamp turn request_hash
+        // 3. Reset plan_ctx, drift_score, final_answer_blocks, and last verification error
+        // 4. Persist immediately to PlanStore so store never lags behind live plan (Gap 3)
+        // 5. Render plan display
+        const is_replan = self.current_plan != null;
+        var new_plan = plan;
+        const initial_phase = new_plan.phase;
         if (self.current_plan) |*p| {
+            if (new_plan.id == p.id) new_plan.id = p.id +% 1;
             p.deinit(self.alloc);
         }
-        self.current_plan = plan;
+        self.current_plan = new_plan;
         // No approval gate: a parsed plan is actionable immediately. Advance
         // proposed/approved to executing right away via Commit's adoptPlan
         // so the first matching tool call can complete steps
@@ -162,6 +191,13 @@ pub const PlanState = struct {
         // parking in proposed deadlocked turns).
         if (self.current_plan) |*p| {
             plan_mw.adoptPlan(p);
+            if (p.phase != initial_phase or is_replan) {
+                self.last_phase_transition = .{
+                    .from = initial_phase,
+                    .to = p.phase,
+                    .is_replan = is_replan,
+                };
+            }
         }
         // D3: `parser.zig` hashed the plan's own `task` field while restore
         // hashed the user prompt, so a restore could never match. Adopt the
@@ -169,7 +205,12 @@ pub const PlanState = struct {
         if (self.request_hash != 0) self.current_plan.?.request_hash = self.request_hash;
         self.plan_ctx = .{};
         self.plan_drift_score = 0.0;
+        self.final_answer_blocks = 0;
+        self.last_verification_error_len = 0;
         self.plan_active = true;
+        if (self.current_plan) |*p| {
+            plan_mw.persist(p, self.plan_store);
+        }
         self.renderPlanDisplay();
     }
 
@@ -238,12 +279,17 @@ pub const PlanState = struct {
         return true;
     }
 
-    /// Reject the current plan (proposed → rejected).
+    /// Reject the current plan (user `/plan reject` -> `.rejected` persisted + cleared).
     pub fn reject(self: *PlanState) bool {
+        // PSEUDOCODE:
+        // 1. Refuse if no active plan or already rejected/complete
+        // 2. Persist terminal `.rejected` phase to PlanStore and render display
+        // 3. Clear in-memory plan so looper does not stall a user-rejected plan (Gap 6)
         const plan = &(self.current_plan orelse return false);
         if (plan.phase == .rejected or plan.phase == .complete) return false;
         _ = plan_mw.commitPhase(plan, &self.plan_ctx, .rejected, self.plan_store);
         self.renderPlanDisplay();
+        self.clearPlan();
         return true;
     }
 
@@ -296,50 +342,54 @@ pub const PlanState = struct {
     /// `.proposed` plans with pending work settle honestly (never parked,
     /// never complete): there is no approval gate anymore.
     pub fn settleOnTurnEnd(self: *PlanState, outcome: plan_outcome_mod.TurnOutcome) void {
-        // Plan Middleware Pipeline — Settle (Gate's Allow-side closer):
-        //   The ONLY place (besides Commit's invariant-checked writes) that
-        //   transitions `phase` to a terminal value and clears the in-memory
-        //   plan. Reads the persisted committed store first (same truth as
-        //   the Gate); falls back to the live plan when no snapshot exists.
-        //   `.complete` iff committed plan isFullyDone(); any model-claimed
-        //   `.complete` with pending work is re-settled honestly. Syncs the
-        //   derived ctx fields via Commit helpers before clearing.
-        // PSEUDOCODE kept in the doc comment above (rules 1-5 unchanged).
+        // PSEUDOCODE:
+        // 1. If no live plan is active, clear state and never touch/un-cancel ghost
+        //    snapshots in PlanStore (Gap 10).
+        // 2. Load committed store snapshot only if its plan_id matches live.id (Gap 3).
+        // 3. Enforce complete invariant and sync derived ctx.
+        // 4. Even when already `.complete && isFullyDone()`, ALWAYS clearPlan() so
+        //    the finished plan does not leak into the next REPL turn (Gap 2).
+        // 5. Otherwise commit the honest terminal phase and clearPlan().
+        const live = if (self.current_plan) |*p| p else {
+            self.clearPlan();
+            return;
+        };
+
         var committed_store: ?plan_mod.Plan = plan_mw.loadCommittedSnapshot(self.plan_store, self.request_hash);
         defer if (committed_store) |*cp| cp.deinit(self.alloc);
 
         if (committed_store) |*cp| {
-            _ = plan_mw.enforceCompleteInvariant(cp);
-            plan_mw.syncDerived(cp, &self.plan_ctx);
-            if (cp.phase == .complete and cp.isFullyDone()) return;
-            const done = cp.isFullyDone();
-            const target: plan_mod.PlanPhase = if (done) .complete else terminalPhaseForOutcome(outcome);
-            _ = plan_mw.commitPhase(cp, &self.plan_ctx, target, self.plan_store);
+            if (cp.id == live.id) {
+                _ = plan_mw.enforceCompleteInvariant(cp);
+                plan_mw.syncDerived(cp, &self.plan_ctx);
+                if (cp.phase == .complete and cp.isFullyDone()) {
+                    self.clearPlan();
+                    return;
+                }
+                const done = cp.isFullyDone();
+                const from_phase = cp.phase;
+                const target: plan_mod.PlanPhase = if (done) .complete else terminalPhaseForOutcome(outcome);
+                _ = plan_mw.commitPhase(cp, &self.plan_ctx, target, self.plan_store);
+                if (target != from_phase) {
+                    self.last_phase_transition = .{ .from = from_phase, .to = target, .is_replan = false };
+                }
+                self.clearPlan();
+                return;
+            }
+        }
+
+        if (live.phase == .complete and live.isFullyDone()) {
             self.clearPlan();
             return;
         }
-
-        if (self.current_plan) |*p| {
-            switch (p.phase) {
-                .proposed => {
-                    // A proposed plan with pending work settles honestly
-                    // (never parked in proposed, never complete).
-                    var target = terminalPhaseForOutcome(outcome);
-                    if (target == .complete) target = .incomplete;
-                    _ = plan_mw.commitPhase(p, &self.plan_ctx, target, self.plan_store);
-                    self.clearPlan();
-                    return;
-                },
-                .complete => {
-                    if (p.isFullyDone()) return;
-                },
-                .approved, .executing, .incomplete, .stalled, .rejected, .failed, .cancelled => {},
-            }
-            const done = p.isFullyDone();
-            const target: plan_mod.PlanPhase = if (done) .complete else terminalPhaseForOutcome(outcome);
-            _ = plan_mw.commitPhase(p, &self.plan_ctx, target, self.plan_store);
-            self.clearPlan();
+        const done = live.isFullyDone();
+        const from_phase = live.phase;
+        const target: plan_mod.PlanPhase = if (done) .complete else terminalPhaseForOutcome(outcome);
+        _ = plan_mw.commitPhase(live, &self.plan_ctx, target, self.plan_store);
+        if (target != from_phase) {
+            self.last_phase_transition = .{ .from = from_phase, .to = target, .is_replan = false };
         }
+        self.clearPlan();
     }
 
     /// Pre-final-answer gate: may the model close this turn as "task done"?
@@ -369,47 +419,38 @@ pub const PlanState = struct {
         return self.hasCommittedPlanSignal();
     }
 
-    /// True when a manual-approval `proposed` plan with pending work is
-    /// parked awaiting a human decision: the approval gate locks the plan,
-    /// so demanding execution via reinject is unsatisfiable (#100 follow-up).
-    /// Non-interactive runs (ACP/`-e`/subagent) never park — they auto-approve.
+    /// No manual approval gate exists anymore (removed in PR #104): `proposed`
+    /// plans are auto-adopted to `executing`, so nothing parks awaiting approval.
     pub fn isAwaitingApproval(self: *const PlanState) bool {
-        // No manual approval gate config exists anymore: a `proposed` plan
-        // is auto-advanced to `executing` by the execution loop, so nothing
-        // is ever parked awaiting approval. Kept returning false so existing
-        // callers stay honest (never demand an approval nobody can give ACP).
-        if (!self.enable_structured_planning) return false;
-        const plan = self.current_plan orelse return false;
-        return plan.phase == .proposed and plan.hasPendingWork();
+        _ = self;
+        return false;
     }
 
-    /// The ONE end-turn decision (Looper). Reads the persisted committed
-    /// snapshot (the newest write Commit made), falling back to the live
-    /// plan only when no store/hash/snapshot exists, then to legacy
-    /// committed signals (`plan_execution_pending` / `plan_active`+summary)
-    /// that carry no structured plan. Writes nothing except the reinject
-    /// budget counter on a `reinject` decision; step status/phase remain
-    /// Commit's alone and closing/clearing stays with Settle after
-    /// `allow_final`. No tool-name heuristic, no second enforcement pass.
+    /// The ONE end-turn decision (Looper). When a live plan exists, consults
+    /// the persisted committed snapshot matching its `plan_id` (falling back
+    /// to live if not yet persisted). Never resurrects ghost snapshots from
+    /// `plan_store` when `current_plan == null` (Gaps 3 & 10 in LooperGaps.lean).
     pub fn decideEndTurn(self: *PlanState) plan_mw.LooperDecision {
+        // PSEUDOCODE:
+        // 1. If structured planning disabled -> .allow_final
+        // 2. If live current_plan exists: pick matching-id store snapshot else live,
+        //    enforce invariant, syncDerived, run looperDecision, bump blocks on reinject
+        // 3. If no live plan: do NOT query store (prevents ghost resurrection);
+        //    only enforce legacy committed signals if present
         if (!self.enable_structured_planning) return .allow_final;
 
-        var committed_store: ?plan_mod.Plan = plan_mw.loadCommittedSnapshot(self.plan_store, self.request_hash);
-        defer if (committed_store) |*cp| cp.deinit(self.alloc);
+        if (self.current_plan) |*live| {
+            var committed_store: ?plan_mod.Plan = plan_mw.loadCommittedSnapshot(self.plan_store, self.request_hash);
+            defer if (committed_store) |*cp| cp.deinit(self.alloc);
 
-        if (committed_store) |*cp| {
-            // Keep derived ctx fields honest with the committed truth.
-            _ = plan_mw.enforceCompleteInvariant(cp);
-            plan_mw.syncDerived(cp, &self.plan_ctx);
-            const d = plan_mw.looperDecision(cp, self.final_answer_blocks, final_answer_block_cap, self.isAwaitingApproval());
-            switch (d) {
-                .reinject => self.final_answer_blocks += 1,
-                else => {},
-            }
-            return d;
-        }
-        if (self.current_plan) |*p| {
-            const d = plan_mw.looperDecision(p, self.final_answer_blocks, final_answer_block_cap, self.isAwaitingApproval());
+            const truth: *plan_mod.Plan = if (committed_store) |*cp|
+                if (cp.id == live.id) cp else live
+            else
+                live;
+
+            _ = plan_mw.enforceCompleteInvariant(truth);
+            plan_mw.syncDerived(truth, &self.plan_ctx);
+            const d = plan_mw.looperDecision(truth, self.final_answer_blocks, final_answer_block_cap, self.isAwaitingApproval());
             switch (d) {
                 .reinject => self.final_answer_blocks += 1,
                 else => {},
@@ -462,7 +503,22 @@ pub const PlanState = struct {
             buf.deinit();
             return null;
         };
+        if (self.last_verification_error_len > 0) {
+            buf.print("\nLast verification failure: {s}\nIf the declared verification target itself is broken/unrelated, emit an updated fenced ```json plan to replan with an accurate verification check.", .{
+                self.last_verification_error_buf[0..self.last_verification_error_len],
+            }) catch {};
+        }
         return buf.toOwnedSlice() catch null;
+    }
+
+    pub fn setVerificationError(self: *PlanState, msg: []const u8) void {
+        const len = @min(msg.len, self.last_verification_error_buf.len);
+        @memcpy(self.last_verification_error_buf[0..len], msg[0..len]);
+        self.last_verification_error_len = len;
+    }
+
+    pub fn clearVerificationError(self: *PlanState) void {
+        self.last_verification_error_len = 0;
     }
 
     /// List stored plans (delegates to plan_store) and prints a
@@ -524,6 +580,7 @@ pub const PlanState = struct {
         self.plan_procrastination_count = 0;
         self.plan_execution_pending = false;
         self.final_answer_blocks = 0;
+        self.last_verification_error_len = 0;
         if (self.current_plan) |*p| {
             p.deinit(self.alloc);
             self.current_plan = null;
@@ -553,6 +610,7 @@ pub const PlanState = struct {
     pub fn resetTurn(self: *PlanState) void {
         self.loop_plan_retries = 0;
         self.plan_execution_pending = false;
+        self.last_phase_transition = null;
         if (self.current_plan == null) {
             self.clearPlan();
         }
@@ -580,11 +638,15 @@ pub const PlanState = struct {
         };
     }
 
-    /// Try to detect and activate a structured plan from LLM response text.
+    /// Try to detect and activate (or replan) a structured plan from LLM response text.
     /// Called for each text block in the response.
     pub fn tryDetectPlanInResponse(self: *PlanState, text: []const u8) void {
+        // PSEUDOCODE:
+        // 1. If no plan is active: extract JSON or Markdown fallback via tryExtractPlan.
+        // 2. If a plan IS active: accept explicit JSON plans (`extractJsonPlan`, no
+        //    Markdown fallback to prevent false positives on summaries) as a replan,
+        //    linking parent_plan_id and resetting drift/blocks via setStructuredPlan (Gap 4).
         if (self.enable_structured_planning) {
-            // Canonical structured plan parser
             if (self.current_plan == null) {
                 if (self.tryExtractPlan(text, "response text")) |plan| {
                     if (plan.stepCount() > 0) {
@@ -595,6 +657,21 @@ pub const PlanState = struct {
                     } else {
                         var mut_plan = plan;
                         mut_plan.deinit(self.alloc);
+                    }
+                }
+            } else {
+                const replan_opt = plan_parser.extractJsonPlan(text, self.alloc) catch null;
+                if (replan_opt) |replan| {
+                    if (replan.stepCount() > 0) {
+                        var mut_replan = replan;
+                        mut_replan.parent_plan_id = self.current_plan.?.id;
+                        self.setStructuredPlan(mut_replan);
+                        if (!utils.isSubagent()) {
+                            main.stderrPrint("[agent] Structured plan replanned: {d} steps\n", .{self.current_plan.?.stepCount()});
+                        }
+                    } else {
+                        var mut_replan = replan;
+                        mut_replan.deinit(self.alloc);
                     }
                 }
             }
@@ -922,27 +999,17 @@ pub const PlanState = struct {
         }
     }
 
-    test "looper: proposed plan parks interactive, reinjects non-interactive" {
+    test "looper: proposed plan auto-reinjects (no manual approval gate)" {
         const alloc = std.testing.allocator;
-        {
-            var ps = PlanState{ .alloc = alloc, .enable_structured_planning = true };
-            defer ps.deinit();
-            var plan = try plan_mod.Plan.init(alloc, "Task", 0x5155);
-            try plan.addStepWithDetails(alloc, 1, "A", &.{}, null);
-            plan.phase = .proposed;
-            ps.current_plan = plan;
-            try std.testing.expect(ps.decideEndTurn() == .park_awaiting_approval);
-            try std.testing.expectEqual(@as(usize, 0), ps.final_answer_blocks);
-        }
-        {
-            var ps = PlanState{ .alloc = alloc, .enable_structured_planning = true, .non_interactive = true };
-            defer ps.deinit();
-            var plan = try plan_mod.Plan.init(alloc, "Task", 0x5156);
-            try plan.addStepWithDetails(alloc, 1, "A", &.{}, null);
-            plan.phase = .proposed;
-            ps.current_plan = plan;
-            try std.testing.expect(ps.decideEndTurn() == .reinject);
-        }
+        var ps = PlanState{ .alloc = alloc, .enable_structured_planning = true };
+        defer ps.deinit();
+        var plan = try plan_mod.Plan.init(alloc, "Task", 0x5155);
+        try plan.addStepWithDetails(alloc, 1, "A", &.{}, null);
+        plan.phase = .proposed;
+        ps.current_plan = plan;
+        try std.testing.expect(!ps.isAwaitingApproval());
+        try std.testing.expect(ps.decideEndTurn() == .reinject);
+        try std.testing.expectEqual(@as(usize, 1), ps.final_answer_blocks);
     }
 
     test "settleOnTurnEnd: half-finished plan is never recorded complete" {
@@ -1017,12 +1084,14 @@ pub const PlanState = struct {
 
         ps.settleOnTurnEnd(.completed);
         try std.testing.expect(ps.current_plan == null);
-        const prop_resumed = (try store.restoreRunning(0x9999)).?;
-        defer {
-            var r = prop_resumed;
-            r.deinit(alloc);
-        }
-        try std.testing.expectEqual(plan_mod.PlanPhase.incomplete, prop_resumed.phase);
+        // Raw persisted snapshot is honestly recorded `.incomplete`; `restoreRunning`
+        // resumes it back to `.executing`.
+        var prop_persisted = (try store.restore(0x9999)).?;
+        defer prop_persisted.deinit(alloc);
+        try std.testing.expectEqual(plan_mod.PlanPhase.incomplete, prop_persisted.phase);
+        var prop_resumed = (try store.restoreRunning(0x9999)).?;
+        defer prop_resumed.deinit(alloc);
+        try std.testing.expectEqual(plan_mod.PlanPhase.executing, prop_resumed.phase);
     }
 
     test "gateFinalAnswer: rejects final answer while plan has pending steps" {
@@ -1142,7 +1211,7 @@ pub const PlanState = struct {
         try std.testing.expectEqual(FinalAnswerGate.stall, ps.gateFinalAnswer());
     }
 
-    test "gateFinalAnswer #100: proposed pending parks under manual approval gate (interactive)" {
+    test "gateFinalAnswer #100: proposed pending reinjects then stalls (no manual gate)" {
         const alloc = std.testing.allocator;
         var ps = PlanState{ .alloc = alloc, .enable_structured_planning = true };
         defer ps.deinit();
@@ -1150,30 +1219,13 @@ pub const PlanState = struct {
         try plan.addStepWithDetails(alloc, 1, "A", &.{}, null);
         plan.phase = .proposed;
         ps.current_plan = plan;
-        // Park immediately: no reinject budget burned on an execution order
-        // the approval gate itself forbids (#100 follow-up).
-        try std.testing.expect(ps.isAwaitingApproval());
-        try std.testing.expectEqual(FinalAnswerGate.park_awaiting_approval, ps.gateFinalAnswer());
-        try std.testing.expectEqual(@as(usize, 0), ps.final_answer_blocks);
-        const directive = ps.getAwaitingApprovalDirective(alloc).?;
-        defer alloc.free(directive);
-        try std.testing.expect(std.mem.indexOf(u8, directive, "Awaiting Approval") != null);
-    }
-
-    test "gateFinalAnswer #100 follow-up: non-interactive proposed reinjects, never parks" {
-        const alloc = std.testing.allocator;
-        var ps = PlanState{ .alloc = alloc, .enable_structured_planning = true, .non_interactive = true };
-        defer ps.deinit();
-        var plan = try plan_mod.Plan.init(alloc, "Task", 0xA107);
-        try plan.addStepWithDetails(alloc, 1, "A", &.{}, null);
-        plan.phase = .proposed;
-        ps.current_plan = plan;
-        // ACP turns auto-approve (execution.zig), so the gate behaves like
-        // auto-approve mode: reinject with budget, then honest stall.
         try std.testing.expect(!ps.isAwaitingApproval());
         try std.testing.expectEqual(FinalAnswerGate.reinject, ps.gateFinalAnswer());
         try std.testing.expectEqual(FinalAnswerGate.reinject, ps.gateFinalAnswer());
         try std.testing.expectEqual(FinalAnswerGate.stall, ps.gateFinalAnswer());
+        const directive = ps.getAwaitingApprovalDirective(alloc).?;
+        defer alloc.free(directive);
+        try std.testing.expect(std.mem.indexOf(u8, directive, "Awaiting Approval") != null);
     }
 
     test "gateFinalAnswer #100: claimed terminal phase with pending steps still blocks" {
@@ -1262,7 +1314,7 @@ pub const PlanState = struct {
             defer resumed.deinit(alloc);
             try std.testing.expect(!resumed.isFullyDone());
         }
-        // Proposed + completed (legacy interactive, never gated) -> untouched.
+        // Proposed + completed -> settles honestly to incomplete and clears live plan.
         {
             var ps = PlanState{ .alloc = alloc };
             defer ps.deinit();
@@ -1271,8 +1323,7 @@ pub const PlanState = struct {
             plan.phase = .proposed;
             ps.current_plan = plan;
             ps.settleOnTurnEnd(.completed);
-            try std.testing.expect(ps.current_plan != null);
-            try std.testing.expectEqual(plan_mod.PlanPhase.proposed, ps.current_plan.?.phase);
+            try std.testing.expect(ps.current_plan == null);
         }
         // Model-claimed complete with pending steps -> never recorded complete.
         {
@@ -1311,6 +1362,131 @@ pub const PlanState = struct {
         try std.testing.expect(!plan.verificationSatisfied());
         try std.testing.expect(!plan.isFullyDone());
         try std.testing.expect(plan.hasPendingWork());
+    }
+
+    test "looper gaps 2,3,10: settle clears completed plan, no stale shadowing or ghost resurrection" {
+        const alloc = std.testing.allocator;
+        var buf: [256]u8 = undefined;
+        const dir = try std.fmt.bufPrint(&buf, "/tmp/mini_looper_gaps_{d}", .{std.c.getpid()});
+        std.Io.Dir.cwd().deleteTree(std.testing.io, dir) catch {};
+        defer std.Io.Dir.cwd().deleteTree(std.testing.io, dir) catch {};
+
+        var cas = try cas_mod.CAS.init(alloc, std.testing.io, dir);
+        defer cas.deinit();
+        const store = try alloc.create(plan_store_mod.PlanStore);
+        store.* = try plan_store_mod.PlanStore.init(alloc, std.testing.io, cas, dir);
+        defer {
+            store.deinit();
+            alloc.destroy(store);
+        }
+
+        // Gap 2: Completed plan in Turn 1 MUST be cleared by settleOnTurnEnd so
+        // Turn 2 starts clean and can detect a new plan.
+        var ps = PlanState{ .alloc = alloc, .plan_store = store, .enable_structured_planning = true };
+        defer ps.deinit();
+        ps.request_hash = 0x1111_2222;
+        var p1 = try plan_mod.Plan.init(alloc, "Turn 1", ps.request_hash);
+        try p1.addStepWithDetails(alloc, 1, "Run", &.{}, "bash");
+        p1.steps.items[0].status = .completed;
+        p1.phase = .complete;
+        ps.setStructuredPlan(p1);
+        ps.settleOnTurnEnd(.completed);
+        try std.testing.expect(ps.current_plan == null);
+        try std.testing.expect(ps.getToolHint() == null);
+
+        // Gap 3: Same prompt on Turn 2 with a fresh 0/1 plan must NOT be shadowed
+        // by Turn 1's `.complete` snapshot in PlanStore.
+        ps.resetTurn();
+        ps.tryRestoreFromStore("same prompt");
+        const same_hash = ps.request_hash;
+        var completed_old = try plan_mod.Plan.init(alloc, "Old done", same_hash);
+        defer completed_old.deinit(alloc);
+        try completed_old.addStepWithDetails(alloc, 1, "Old", &.{}, "bash");
+        completed_old.steps.items[0].status = .completed;
+        completed_old.phase = .complete;
+        try store.save(&completed_old);
+
+        var fresh = try plan_mod.Plan.init(alloc, "Fresh unfinished", same_hash);
+        fresh.id = completed_old.id + 10;
+        try fresh.addStepWithDetails(alloc, 1, "Edit", &.{}, "file_edit");
+        ps.setStructuredPlan(fresh);
+        try std.testing.expect(ps.decideEndTurn() == .reinject);
+        ps.clearPlan();
+
+        // Gap 10: A `.cancelled` ghost in PlanStore (with high-bit request_hash >= 2^63, Gap 8)
+        // must NOT block a turn with `current_plan == null` or get un-cancelled by settle.
+        const high_hash: u64 = 0xcafe_babe_1234_5678;
+        var ghost = try plan_mod.Plan.init(alloc, "Cancelled task", high_hash);
+        defer ghost.deinit(alloc);
+        try ghost.addStepWithDetails(alloc, 1, "Pending work", &.{}, "file_edit");
+        ghost.phase = .cancelled;
+        try store.save(&ghost);
+
+        ps.resetTurn();
+        ps.request_hash = high_hash;
+        try std.testing.expect(ps.current_plan == null);
+        try std.testing.expect(ps.decideEndTurn() == .allow_final);
+        ps.settleOnTurnEnd(.stalled);
+        // Must remain terminal `.cancelled` (never un-cancelled into `.stalled`).
+        try std.testing.expect((try store.restoreRunning(high_hash)) == null);
+    }
+
+    test "looper gap 4 & 6: explicit JSON replan replaces plan & resets budget; reject clears plan" {
+        const alloc = std.testing.allocator;
+        var ps = PlanState{ .alloc = alloc, .enable_structured_planning = true };
+        defer ps.deinit();
+
+        const plan1_json =
+            \\```json
+            \\{"task":"fix paste","phase":"proposed","steps":[
+            \\  {"id":1,"description":"Edit","dependencies":[],"tool_hint":"file_edit","verification":{"kind":"shell","value":"false"}}
+            \\]}
+            \\```
+        ;
+        ps.tryDetectPlanInResponse(plan1_json);
+        try std.testing.expect(ps.current_plan != null);
+        const tr1 = ps.takePhaseTransition() orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(plan_mod.PlanPhase.proposed, tr1.from);
+        try std.testing.expectEqual(plan_mod.PlanPhase.executing, tr1.to);
+        try std.testing.expect(!tr1.is_replan);
+        const old_id = ps.current_plan.?.id;
+
+        // Exhaust reinject budget and accumulate drift on broken plan.
+        ps.plan_drift_score = 27.2;
+        try std.testing.expect(ps.decideEndTurn() == .reinject);
+        try std.testing.expect(ps.decideEndTurn() == .reinject);
+        try std.testing.expectEqual(@as(usize, 2), ps.final_answer_blocks);
+
+        // Prose markdown summary must NOT accidentally replace active plan.
+        ps.tryDetectPlanInResponse("## Plan\n1. Summary item\n2. Another item\n");
+        try std.testing.expectEqual(old_id, ps.current_plan.?.id);
+        try std.testing.expectEqual(@as(usize, 2), ps.final_answer_blocks);
+
+        // Explicit JSON replan MUST replace active plan, link parent_plan_id,
+        // and reset drift_score + final_answer_blocks.
+        const replan_json =
+            \\I'll re-plan with passing verification:
+            \\```json
+            \\{"task":"fix paste","phase":"proposed","steps":[
+            \\  {"id":1,"description":"Edit v2","dependencies":[],"tool_hint":"file_edit","verification":{"kind":"shell","value":"true"}}
+            \\]}
+            \\```
+        ;
+        ps.tryDetectPlanInResponse(replan_json);
+        try std.testing.expect(ps.current_plan != null);
+        const tr2 = ps.takePhaseTransition() orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(plan_mod.PlanPhase.proposed, tr2.from);
+        try std.testing.expectEqual(plan_mod.PlanPhase.executing, tr2.to);
+        try std.testing.expect(tr2.is_replan);
+        try std.testing.expectEqual(@as(?u64, old_id), ps.current_plan.?.parent_plan_id);
+        try std.testing.expectEqual(@as(usize, 0), ps.final_answer_blocks);
+        try std.testing.expectEqual(@as(f64, 0.0), ps.plan_drift_score);
+        try std.testing.expectEqualStrings("true", ps.current_plan.?.steps.items[0].verification.?.value);
+
+        // Gap 6: User `/plan reject` clears live plan so looper does not stall.
+        try std.testing.expect(ps.reject());
+        try std.testing.expect(ps.current_plan == null);
+        try std.testing.expect(ps.decideEndTurn() == .allow_final);
     }
 
 };

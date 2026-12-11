@@ -902,7 +902,17 @@ fn runActRetryLoop(
                 self.history.truncate(self.act_history_checkpoint);
                 return transition;
             },
-            .stall, .fail => {
+            .stall => |reason| {
+                // PSEUDOCODE:
+                // Keep valid assistant/plan-gate messages in history on `.plan_stalled`
+                // so final answers and park directives are not erased (Gap 9).
+                // Roll back only transport/empty-response stalls.
+                if (reason != .plan_stalled) {
+                    self.history.truncate(self.act_history_checkpoint);
+                }
+                return transition;
+            },
+            .fail => {
                 self.history.truncate(self.act_history_checkpoint);
                 return transition;
             },
@@ -1043,6 +1053,13 @@ pub fn executeTurnWorker(
     // plan; everything else lands in incomplete/stalled/failed/cancelled with
     // honest `steps_completed`, and stays resumable.
     self.plan.settleOnTurnEnd(outcome);
+    if (self.plan.takePhaseTransition()) |tr| {
+        if (self.journal) |*j| {
+            var desc_buf: [64]u8 = undefined;
+            const desc = std.fmt.bufPrint(&desc_buf, "{s} -> {s}", .{ @tagName(tr.from), @tagName(tr.to) }) catch "executing -> settled";
+            j.recordEvent(self.io, act_id, .plan_phase_changed, desc) catch {};
+        }
+    }
 
     self.coordinator.finishAct(act_id, outcome == .completed);
     self.coordinator.notifyTurnComplete();

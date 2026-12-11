@@ -154,3 +154,47 @@ confirms the guard accepts *iff* neither hit shape occurs.
    handler now checks `getpgrp() == getpid()` and skips the signal otherwise.
 3. **Never derive kill targets from command-line patterns** — `patternKill`
    cannot be made safe.
+
+---
+
+# Lean verification: Plan Middleware & End-Turn Looper logic gaps (post PR #105)
+
+Formal model of mini's Plan Middleware Pipeline and End-Turn Looper
+(`src/core/plan/{middleware,integration,types,store}.zig`,
+`src/core/agent/{execution,step,subagent,turn}.zig`,
+`src/tooling/registry.zig`), written in Lean 4 (no Mathlib, no `sorry`, no
+`Lean.ofReduceBool`) to answer:
+
+> **What logic flaws remain in the single-authority looper, plan store,
+> replanning, and subagent dispatch paths after PR #105?**
+
+```bash
+lean docs/verification/LooperGaps.lean
+```
+
+Expected output: 3 finite exhaustive scan `#eval` summaries and 27
+`#print axioms` lines depending only on standard core Lean axioms (`propext`,
+`Classical.choice`, `Quot.sound`) — zero warnings, zero `sorryAx`.
+
+## Exhaustive finite scans
+
+| Scan | State space | Current code violations | Fixed model violations | Theorems |
+|---|---:|---:|---:|---|
+| 1-step `looperDecision` honesty | 30 | **8** | **0** | `gap1_exhaustive_1step_has_violations`, `gap1_exhaustive_1step_fixed_zero` |
+| 2-step DAG `looperDecision` honesty | 450 | **112** | **0** | `gap1_exhaustive_2step_current_violations`, `gap1_exhaustive_2step_fixed_zero` |
+| Store × Live split-brain (`decideEndTurn`) | 576 | **90** | **0** | `split_brain_scan_current_violations`, `split_brain_fixed_universal`, `split_brain_scan_fixed_zero` |
+
+## Ten proven logic gaps
+
+| # | Bug in current Zig code | Source location | Witness / Proof | Fixed proof |
+|---|---|---|---|---|
+| 1 | `routingChoose` counts `pending` only over `.pending`/`.active`, returning `.all_done` → `.allow_final` (`.completed`) on plans with a `.failed` step or an unverified `.completed` step. | `middleware.zig:101-111, 171-192` | `gap1a_failed_step_allows_final`, `gap1b_unverified_completed_allows_final` (8/30 1-step, 112/450 2-step) | `fixed_looper_honest` (universal) |
+| 2 | `settleOnTurnEnd` returns early on `.complete && isFullyDone()` without calling `clearPlan()`, leaking the completed plan into Turn 2 (`resetTurn` skips `clearPlan`, `tryDetectPlanInResponse` rejects new plans, `getToolHint` still filters Turn 2 tools). | `integration.zig:314, 334, 553-645`, `execution.zig:210-218` | `gap2_completed_plan_leaks_to_next_turn` | `fixed_settle_always_clears` (universal) |
+| 3 | Store-vs-memory split-brain: `setStructuredPlan` does not persist, while `decideEndTurn` reads `store.restore(request_hash)` first (no TTL, no `plan_id` check). A previously completed plan for the same prompt shadows a fresh 0/N plan and returns `.allow_final`. | `integration.zig:153-174, 394-425` | `gap3_stale_store_shadows_fresh_plan` | `gap3_closed_fresh_plan_never_shadowed` (universal) |
+| 4 | Replan dead-end (session `journal_24794.jsonl` act 118): `tryDetectPlanInResponse` skips parsing whenever `current_plan != null`, ignoring explicit JSON replans; `setStructuredPlan` also fails to reset `final_answer_blocks` while `plan_drift_score` grows unbounded. | `integration.zig:153-174, 585-600`, `execution.zig:150-157` | `gap4a_session24794_replan_ignored_and_stalls`, `gap4b_setStructuredPlan_retains_spent_budget` | `fixed_replan_converges_to_allow_final` |
+| 5 | `proposalFromTool` returns `null` on optional `tool_hint = null` and checks raw `std.mem.eql` instead of `registry.normalizeToolName` (mismatching `filterDefinitionsForPlan` for `"edit"`/`"sh"`/`"read"` aliases), guaranteeing stall. | `middleware.zig:131-144`, `registry.zig:1117-1157` | `gap5a_null_hint_never_proposes`, `gap5b_alias_hint_never_proposes` | `fixed_proposal_matches_normalized_and_null` (universal) |
+| 6 | `/plan reject` sets `phase = .rejected` without clearing `current_plan`; `trackPlanToolExecution` ignores all tools while `looperDecision` still blocks final answers until `.stall`. | `integration.zig:242-248`, `execution.zig:134`, `middleware.zig:171-192` | `gap6_rejected_plan_deadlocks` | `fixed_rejected_plan_allows_final` |
+| 7 | `maybeDispatchPlanStep` (single-step subagent) never calls `activateReadyStep` after `commitCandidate`; `syncDerived` only clamps `current_step_idx`, so step 0 is re-dispatched forever and step 1 never runs. | `subagent.zig:156-244`, `middleware.zig:255-265` | `gap7_subagent_single_step_redispatches_step0` | `fixed_subagent_advances_and_completes` |
+| 8 | `Plan.fromJson` only accepts `std.json.Value.integer` (`i64`) for `request_hash`; in Zig 0.16.0, `u64 >= 2^63` (50% of FNV-1a hashes) parses as `.number_string` → `0`. `settleOnTurnEnd` then persists `.failed`/`.cancelled` under key `0`, allowing `restoreRunning(H)` to resurrect the old `.executing` plan. | `types.zig:780-783`, `integration.zig:308-319` | `gap8_high_bit_hash_resurrects_failed_plan` (universal for `h >= 2^63`) | `fixed_hash_roundtrip_never_resurrects_failed_plan` (universal) |
+| 9 | On `.park_awaiting_approval`, `handleEndTurnStop` appends the directive to history and returns `.stall`, which `runActRetryLoop` immediately wipes via `history.truncate(act_history_checkpoint)`. | `step.zig:933-940`, `turn.zig:905-908` | `gap9_park_directive_erased_by_retry_truncate` (universal) | — |
+| 10 | Ghost store resurrection & un-cancelling: when `current_plan == null` (e.g. previous plan was `.cancelled`, `.rejected`, or expired >30m TTL so `tryRestoreFromStore` returned `null`), `decideEndTurn` still loads it via `store.restore(request_hash)` and stalls the turn; `settleOnTurnEnd(.stalled)` then overwrites `.cancelled` with `.stalled` (non-terminal), **un-cancelling** it for the next turn. | `integration.zig:308-320, 394-410, 610-635`, `store.zig:124-200` | `gap10a_cancelled_ghost_blocks_and_uncancels_on_noplan_turn`, `gap10b_expired_ttl_ghost_stalls_noplan_turn` (90/576 split-brain scan) | `split_brain_fixed_universal`, `split_brain_scan_fixed_zero` |

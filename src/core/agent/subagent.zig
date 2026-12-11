@@ -158,9 +158,13 @@ pub fn maybeDispatchPlanStep(self: *AgentLoop, act_id: usize) !?[]u8 {
     if (self.plan.current_plan == null) return null;
     const plan = &self.plan.current_plan.?;
     const ctx = &self.plan.plan_ctx;
-    if (ctx.current_step_idx >= plan.stepCount()) return null;
-
-    const step = &plan.steps.items[ctx.current_step_idx];
+    // PSEUDOCODE:
+    // 1. Route via findReadyStepIndex() rather than raw current_step_idx so an
+    //    already-completed step can never be re-dispatched (Gap 7 in LooperGaps.lean).
+    // 2. Sync ctx.current_step_idx to the routed ready step.
+    const ready_idx = plan.findReadyStepIndex() orelse return null;
+    ctx.current_step_idx = ready_idx;
+    const step = &plan.steps.items[ready_idx];
     const mode = step.executor_mode orelse return null;
     if (!std.mem.startsWith(u8, mode, "subagent") and !plan_dispatch.isParallelMode(mode)) return null;
 
@@ -218,6 +222,7 @@ pub fn maybeDispatchPlanStep(self: *AgentLoop, act_id: usize) !?[]u8 {
             .evidence_tool = "invoke_subagent",
         };
         const res = plan_mw.commitCandidate(plan, ctx, cand, verdict, self.plan.plan_store);
+        _ = plan_mw.activateReadyStep(plan, ctx);
         plan_mw.persist(plan, self.plan.plan_store);
         if (self.journal) |*j| {
             var vbuf: [64]u8 = undefined;

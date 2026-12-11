@@ -40,6 +40,7 @@ const store_mod = @import("store.zig");
 const executor_mod = @import("executor.zig");
 const ExecutionContext = executor_mod.ExecutionContext;
 const utils = @import("../utils.zig");
+const registry = @import("../../tooling/registry.zig");
 
 // ---------------------------------------------------------------------------
 // SnapshotMiddleware
@@ -99,15 +100,27 @@ pub const RoutingResult = union(enum) {
 };
 
 pub fn routingChoose(plan: *const Plan) RoutingResult {
+    // PSEUDOCODE:
+    // 1. `.all_done` is returned iff `plan.isFullyDone()` holds (all steps
+    //    completed/skipped AND every required verification passed).
+    // 2. Otherwise if a ready step exists, return `.active_step`.
+    // 3. Otherwise return `.none_ready`: report blocked `.pending`/`.active`
+    //    count when non-zero, or count of `.failed`/unverified steps when none
+    //    are pending (never `.all_done`, Gap 1 in LooperGaps.lean).
+    if (plan.isFullyDone()) return .all_done;
     if (plan.findReadyStepIndex()) |idx| {
         return .{ .active_step = .{ .idx = idx, .step_id = plan.steps.items[idx].id } };
     }
     var pending: usize = 0;
+    var failed_or_unverified: usize = 0;
     for (plan.steps.items) |s| {
-        if (s.status == .pending or s.status == .active) pending += 1;
+        if (s.status == .pending or s.status == .active) {
+            pending += 1;
+        } else if (s.status == .failed or (s.verification != null and s.status == .completed and s.verification_status != .passed)) {
+            failed_or_unverified += 1;
+        }
     }
-    if (pending == 0 and plan.stepCount() > 0) return .all_done;
-    return .{ .none_ready = .{ .pending = pending } };
+    return .{ .none_ready = .{ .pending = if (pending > 0) pending else failed_or_unverified } };
 }
 
 // ---------------------------------------------------------------------------
@@ -133,13 +146,22 @@ pub fn proposalFromTool(
     route: RoutingResult,
     tool_name: []const u8,
 ) ?StepCompletionCandidate {
+    // PSEUDOCODE:
+    // 1. Require route == .active_step
+    // 2. If step omits tool_hint (null), any non-exploratory tool call proposes completion
+    //    (prevents guaranteed stall deadlock on optional tool_hint, Gap 5a).
+    // 3. Otherwise normalize both tool_name and hint via registry.normalizeToolName so
+    //    aliases ("edit"/"sh"/"read") match canonical tools (Gap 5b).
     const idx = switch (route) {
         .active_step => |a| a.idx,
         else => return null,
     };
     const step = &plan.steps.items[idx];
-    const hint = step.tool_hint orelse return null;
-    if (!std.mem.eql(u8, tool_name, hint)) return null;
+    if (step.tool_hint) |hint| {
+        const norm_tool = registry.normalizeToolName(tool_name);
+        const norm_hint = registry.normalizeToolName(hint);
+        if (!std.mem.eql(u8, norm_tool, norm_hint)) return null;
+    }
     return .{ .step_idx = idx, .step_id = step.id, .evidence_tool = tool_name };
 }
 
@@ -584,4 +606,59 @@ test "looper decision: reinject names routed step, none_ready explicit, done all
     const dc = looperDecision(&cyc, 0, 2, false);
     try std.testing.expect(dc == .none_ready);
     try std.testing.expectEqual(@as(usize, 2), dc.none_ready.pending);
+}
+
+test "looper gap 1: failed step and unverified completed step never return allow_final" {
+    const alloc = std.testing.allocator;
+    // Failed step -> none_ready, never all_done / allow_final.
+    {
+        var plan = try Plan.init(alloc, "Failed", 0x12);
+        defer plan.deinit(alloc);
+        try plan.addStepWithDetails(alloc, 1, "A", &.{}, "bash");
+        plan.phase = .executing;
+        plan.steps.items[0].status = .failed;
+        try std.testing.expect(routingChoose(&plan) == .none_ready);
+        try std.testing.expect(looperDecision(&plan, 0, 2, false) == .none_ready);
+    }
+    // Completed step with failed required verification -> none_ready, never allow_final.
+    {
+        var plan = try Plan.init(alloc, "Unverified", 0x13);
+        defer plan.deinit(alloc);
+        try plan.addStepWithDetails(alloc, 1, "A", &.{}, "bash");
+        plan.phase = .executing;
+        plan.steps.items[0].status = .completed;
+        plan.steps.items[0].verification = .{ .kind = .shell, .value = try alloc.dupe(u8, "false") };
+        plan.steps.items[0].verification_status = .failed;
+        try std.testing.expect(routingChoose(&plan) == .none_ready);
+        try std.testing.expect(looperDecision(&plan, 0, 2, false) == .none_ready);
+    }
+}
+
+test "looper gap 5: proposalFromTool accepts null tool_hint and normalized aliases" {
+    const alloc = std.testing.allocator;
+    // Null tool_hint -> any non-exploratory tool proposes completion.
+    {
+        var plan = try Plan.init(alloc, "Unhinted", 0x14);
+        defer plan.deinit(alloc);
+        try plan.addStepWithDetails(alloc, 1, "Do work", &.{}, null);
+        plan.phase = .executing;
+        const route = routingChoose(&plan);
+        const cand = proposalFromTool(&plan, route, "file_edit");
+        try std.testing.expect(cand != null);
+        try std.testing.expectEqual(@as(usize, 0), cand.?.step_idx);
+    }
+    // Alias hint ("edit" / "sh") matches canonical tool ("file_edit" / "bash").
+    {
+        var plan = try Plan.init(alloc, "Aliases", 0x15);
+        defer plan.deinit(alloc);
+        try plan.addStepWithDetails(alloc, 1, "Patch", &.{}, "edit");
+        try plan.addStepWithDetails(alloc, 2, "Run", &.{1}, "sh");
+        plan.phase = .executing;
+        const r1 = routingChoose(&plan);
+        try std.testing.expect(proposalFromTool(&plan, r1, "file_edit") != null);
+        try std.testing.expect(proposalFromTool(&plan, r1, "bash") == null);
+        plan.steps.items[0].status = .completed;
+        const r2 = routingChoose(&plan);
+        try std.testing.expect(proposalFromTool(&plan, r2, "bash") != null);
+    }
 }

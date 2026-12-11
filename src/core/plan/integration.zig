@@ -88,6 +88,12 @@ pub const PlanState = struct {
     /// Snapshotted into `PlanState` at init so `gateFinalAnswer` can apply the
     /// issue #100 `awaiting_approval` semantics without reaching into Config.
     plan_approval_gate: bool = false,
+    /// True when no human can answer `/plan approve` mid-turn (ACP/headless
+    /// `-e`/subagent). In that case the approval gate must NOT park the plan:
+    /// the harness auto-approves so the plan can execute and complete within
+    /// the turn (follow-up to #100: gate demanding execution of a plan it
+    /// itself locks in ACP turns). Set by AgentLoop from its SessionMode.
+    non_interactive: bool = false,
     /// Fnv1a_64 hash of the current turn's user request. Plans parsed during
     /// this turn adopt it so save and restore hash the same string (D3).
     request_hash: u64 = 0,
@@ -271,10 +277,14 @@ pub const PlanState = struct {
         /// Plan still has committed steps: reject the final answer, re-inject a
         /// directive, and keep the turn running.
         reinject,
-        /// Reinjection budget exhausted — or, in manual-approval mode, the
-        /// plan is parked at `proposed` waiting for `/plan approve`: stop
-        /// truthfully as stalled/incomplete, never as completed.
+        /// Reinjection budget exhausted: stop truthfully as
+        /// stalled/incomplete, never as completed.
         stall,
+        /// Manual-approval mode with a human present: the plan is still
+        /// `proposed` and unexecuted — park it as awaiting approval and end
+        /// the turn stalled WITHOUT reinjecting an execution order the
+        /// approval gate itself forbids (issue #100 follow-up).
+        park_awaiting_approval,
     };
 
     /// Single honest mapping from "how the turn ended" to "how the plan ended".
@@ -375,21 +385,31 @@ pub const PlanState = struct {
         return self.hasCommittedPlanSignal();
     }
 
+    /// True when a manual-approval `proposed` plan with pending work is
+    /// parked awaiting a human decision: the approval gate locks the plan,
+    /// so demanding execution via reinject is unsatisfiable (#100 follow-up).
+    /// Non-interactive runs (ACP/`-e`/subagent) never park — they auto-approve.
+    pub fn isAwaitingApproval(self: *const PlanState) bool {
+        if (!self.enable_structured_planning or !self.plan_approval_gate or self.non_interactive) return false;
+        const plan = self.current_plan orelse return false;
+        return plan.phase == .proposed and plan.hasPendingWork();
+    }
+
     pub fn gateFinalAnswer(self: *PlanState) FinalAnswerGate {
-        // PSEUDOCODE (issue #100 closure spec; see docs/verification/Issue100.lean):
+        // PSEUDOCODE (issue #100 spec; see docs/verification/Issue100.lean):
         // 1. structured planning explicitly off -> allow (opt-out).
         // 2. structured plan fully done + verified -> allow (turn-end marks .complete).
-        // 3. ANY committed signal with pending work -> reinject/stall, regardless
-        //    of claimed phase (incl. proposed / claimed-terminal) or missing plan.
-        //    Manual-approval `proposed` uses the same budget; on stall the plan
-        //    stays proposed-but-resumable (awaiting approval), never completed.
-        // 4. otherwise (pure chat, no signal) -> allow.
+        // 3. manual-approval `proposed` + human present -> park immediately
+        //    (no reinject budget burned on an unsatisfiable order).
+        // 4. ANY other committed signal with pending work -> reinject/stall.
+        // 5. otherwise (pure chat, no signal) -> allow.
         if (!self.enable_structured_planning) return .allow;
         if (self.current_plan) |*p| {
             if (!p.hasPendingWork()) return .allow;
         } else if (!self.hasCommittedPlanSignal()) {
             return .allow;
         }
+        if (self.isAwaitingApproval()) return .park_awaiting_approval;
         if (self.final_answer_blocks >= final_answer_block_cap) return .stall;
         self.final_answer_blocks += 1;
         return .reinject;
@@ -1122,7 +1142,7 @@ pub const PlanState = struct {
         try std.testing.expectEqual(FinalAnswerGate.stall, ps.gateFinalAnswer());
     }
 
-    test "gateFinalAnswer #100: proposed pending blocks under manual approval gate" {
+    test "gateFinalAnswer #100: proposed pending parks under manual approval gate (interactive)" {
         const alloc = std.testing.allocator;
         var ps = PlanState{ .alloc = alloc, .enable_structured_planning = true, .plan_approval_gate = true };
         defer ps.deinit();
@@ -1130,12 +1150,30 @@ pub const PlanState = struct {
         try plan.addStepWithDetails(alloc, 1, "A", &.{}, null);
         plan.phase = .proposed;
         ps.current_plan = plan;
-        try std.testing.expectEqual(FinalAnswerGate.reinject, ps.gateFinalAnswer());
-        try std.testing.expectEqual(FinalAnswerGate.reinject, ps.gateFinalAnswer());
-        try std.testing.expectEqual(FinalAnswerGate.stall, ps.gateFinalAnswer());
+        // Park immediately: no reinject budget burned on an execution order
+        // the approval gate itself forbids (#100 follow-up).
+        try std.testing.expect(ps.isAwaitingApproval());
+        try std.testing.expectEqual(FinalAnswerGate.park_awaiting_approval, ps.gateFinalAnswer());
+        try std.testing.expectEqual(@as(usize, 0), ps.final_answer_blocks);
         const directive = ps.getAwaitingApprovalDirective(alloc).?;
         defer alloc.free(directive);
         try std.testing.expect(std.mem.indexOf(u8, directive, "Awaiting Approval") != null);
+    }
+
+    test "gateFinalAnswer #100 follow-up: non-interactive proposed reinjects, never parks" {
+        const alloc = std.testing.allocator;
+        var ps = PlanState{ .alloc = alloc, .enable_structured_planning = true, .plan_approval_gate = true, .non_interactive = true };
+        defer ps.deinit();
+        var plan = try plan_mod.Plan.init(alloc, "Task", 0xA107);
+        try plan.addStepWithDetails(alloc, 1, "A", &.{}, null);
+        plan.phase = .proposed;
+        ps.current_plan = plan;
+        // ACP turns auto-approve (execution.zig), so the gate behaves like
+        // auto-approve mode: reinject with budget, then honest stall.
+        try std.testing.expect(!ps.isAwaitingApproval());
+        try std.testing.expectEqual(FinalAnswerGate.reinject, ps.gateFinalAnswer());
+        try std.testing.expectEqual(FinalAnswerGate.reinject, ps.gateFinalAnswer());
+        try std.testing.expectEqual(FinalAnswerGate.stall, ps.gateFinalAnswer());
     }
 
     test "gateFinalAnswer #100: claimed terminal phase with pending steps still blocks" {

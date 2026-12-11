@@ -955,13 +955,20 @@ fn handleEndTurnStop(
             }
             return finalAnswerWatchdogTransition(.continue_loop);
         },
-        .stall => {
+        .stall, .park_awaiting_approval => {
             loop.last_agent_decision = .fail_stalled;
             loop.last_step_outcome = .protocol_failure;
             loop.last_turn_outcome = .stalled;
-            // Issue #100: a manual-approval `proposed` plan parks here as
-            // awaiting approval — surface it instead of a bare stall.
-            if (loop.plan.plan_approval_gate) {
+            // Issue #100 follow-up: a manual-approval `proposed` plan parks
+            // IMMEDIATELY as awaiting approval (no reinject budget burned on
+            // an execution order the approval gate itself forbids); the
+            // `.stall` case keeps its diagnostic directive for legacy paths.
+            if (loop.plan.isAwaitingApproval()) {
+                if (loop.plan.getAwaitingApprovalDirective(loop.alloc)) |directive| {
+                    defer loop.alloc.free(directive);
+                    try loop.history.addUser(directive);
+                }
+            } else if (loop.plan.plan_approval_gate) {
                 if (loop.plan.getAwaitingApprovalDirective(loop.alloc)) |directive| {
                     defer loop.alloc.free(directive);
                     try loop.history.addUser(directive);

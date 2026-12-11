@@ -46,6 +46,12 @@ pub const Kind = enum {
 };
 
 /// Exact built-in names; anything else reaching dispatch is an MCP tool.
+/// This list must mirror the names that can actually reach dispatch in
+/// `registry.executeToolInternalDetailed` (schema names + alias fallback
+/// arms). A defined name that is missing here silently falls through to
+/// the MCP default budget (300s) and the wrong env-var namespace
+/// (`MINI_TOOL_TIMEOUT_MCP_MS`) — the Lean miss-case census caught exactly
+/// that for `batch_invoke_subagents` and `artifact_write/read`.
 const INLINE_TOOLS = [_][]const u8{
     "file_read",     "file_write",     "file_edit",
     "glob",          "grep",           "memory_read",
@@ -53,15 +59,31 @@ const INLINE_TOOLS = [_][]const u8{
     "memory_forget", "save_skill",     "install_skill",
     "list_skills",   "compress_done",  "image_attach",
     "tool_search",   "skills",         "session_diagnostics",
-    "artifact_save", "artifact_list",
+    "artifact_save", "artifact_list",  "artifact_write",
+    "artifact_read",
 };
 
 pub fn classifyTool(name: []const u8) Kind {
     if (std.mem.eql(u8, name, "bash")) return .bash;
+    if (std.mem.eql(u8, name, "sh")) return .bash;
+    if (std.mem.eql(u8, name, "shell")) return .bash;
+    if (std.mem.eql(u8, name, "terminal")) return .bash;
     if (std.mem.eql(u8, name, "codeact")) return .codeact;
     if (std.mem.eql(u8, name, "http_request")) return .http;
     if (std.mem.eql(u8, name, "invoke_subagent")) return .subagent;
+    // Live schema + dispatch name (registry definitions / dispatch arm).
+    if (std.mem.eql(u8, name, "batch_invoke_subagents")) return .subagent;
+    // Legacy alias kept for any caller still using the old programmatic name.
     if (std.mem.eql(u8, name, "batch_subagent")) return .subagent;
+    // LLM file/shell aliases normalized in dispatch (`normalizeToolName`):
+    // classify on the RAW name so budget + env namespace match the handler
+    // that will actually run. Without this they fell through to .mcp (300s).
+    if (std.mem.eql(u8, name, "read")) return .inline_fast;
+    if (std.mem.eql(u8, name, "read_file")) return .inline_fast;
+    if (std.mem.eql(u8, name, "write")) return .inline_fast;
+    if (std.mem.eql(u8, name, "write_file")) return .inline_fast;
+    if (std.mem.eql(u8, name, "edit")) return .inline_fast;
+    if (std.mem.eql(u8, name, "edit_file")) return .inline_fast;
     for (INLINE_TOOLS) |t| {
         if (std.mem.eql(u8, name, t)) return .inline_fast;
     }
@@ -202,6 +224,36 @@ pub fn exitCall() void {
     Ctx.tool = "";
 }
 
+/// Push a nested call context (e.g. a CodeAct `mini.sh` operation inside an
+/// outer `codeact` dispatch) and return the previous context for restore.
+/// The nested budget is clamped to the outer deadline's remaining time so a
+/// model estimate can never extend beyond the enclosing tool budget.
+pub const SavedCtx = struct {
+    deadline: ?Deadline,
+    token: ?*CancelToken,
+    tool: []const u8,
+};
+
+pub fn enterNestedCall(tool_name: []const u8, budget_ms: u64, token: *CancelToken) SavedCtx {
+    const saved: SavedCtx = .{ .deadline = Ctx.deadline, .token = Ctx.token, .tool = Ctx.tool };
+    var eff_ms = budget_ms;
+    if (Ctx.deadline) |outer| {
+        const rem = outer.remainingMs();
+        const rem_u: u64 = if (rem <= 0) 0 else @intCast(rem);
+        eff_ms = @min(eff_ms, rem_u);
+        // Keep the outer end instant when nested budget is tighter/equal:
+        // installing eff_ms from now lands <= outer end either way.
+    }
+    _ = enterCall(tool_name, eff_ms, token);
+    return saved;
+}
+
+pub fn restoreCtx(saved: SavedCtx) void {
+    Ctx.deadline = saved.deadline;
+    Ctx.token = saved.token;
+    Ctx.tool = saved.tool;
+}
+
 pub fn currentDeadline() ?Deadline {
     return Ctx.deadline;
 }
@@ -239,6 +291,23 @@ test "classifyTool maps built-ins and falls back to mcp" {
     try std.testing.expectEqual(Kind.http, classifyTool("http_request"));
     try std.testing.expectEqual(Kind.subagent, classifyTool("invoke_subagent"));
     try std.testing.expectEqual(Kind.subagent, classifyTool("batch_subagent"));
+    // Live batch schema/dispatch name (was falling through to .mcp 300s).
+    try std.testing.expectEqual(Kind.subagent, classifyTool("batch_invoke_subagents"));
+    // LLM aliases dispatch to file/bash handlers; they must classify alike,
+    // not fall through to the MCP default (300s).
+    try std.testing.expectEqual(Kind.inline_fast, classifyTool("read"));
+    try std.testing.expectEqual(Kind.inline_fast, classifyTool("read_file"));
+    try std.testing.expectEqual(Kind.inline_fast, classifyTool("write"));
+    try std.testing.expectEqual(Kind.inline_fast, classifyTool("write_file"));
+    try std.testing.expectEqual(Kind.inline_fast, classifyTool("edit"));
+    try std.testing.expectEqual(Kind.inline_fast, classifyTool("edit_file"));
+    try std.testing.expectEqual(Kind.bash, classifyTool("sh"));
+    try std.testing.expectEqual(Kind.bash, classifyTool("shell"));
+    try std.testing.expectEqual(Kind.bash, classifyTool("terminal"));
+    // artifact tools are plain local file IO (like artifact_list): 30s class.
+    try std.testing.expectEqual(Kind.inline_fast, classifyTool("artifact_write"));
+    try std.testing.expectEqual(Kind.inline_fast, classifyTool("artifact_read"));
+    try std.testing.expectEqual(Kind.inline_fast, classifyTool("artifact_list"));
     try std.testing.expectEqual(Kind.inline_fast, classifyTool("file_read"));
     try std.testing.expectEqual(Kind.mcp, classifyTool("ocypode__save_news_markdown"));
     try std.testing.expectEqual(Kind.mcp, classifyTool("some_unknown_tool"));

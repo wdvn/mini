@@ -102,6 +102,10 @@ pub const ToolExecOutcome = struct {
     is_error: bool,
     /// True when this call was cut short by its per-tool deadline (RFC tool timeout).
     timed_out: bool = false,
+    /// Resolved per-tool budget in ms (0 = unknown / not resolved on this path).
+    /// Threaded into journal telemetry so live bench can prove the model-set
+    /// estimate (or the env/kind fallback) that actually governed the call.
+    budget_ms: u64 = 0,
 };
 
 fn okOutcome(output: []u8) ToolExecOutcome {
@@ -244,7 +248,7 @@ pub fn executeToolDetailed(alloc: Allocator, io: std.Io, name: []const u8, input
     _ = tool_timeout.enterCall(name, budget_ms, &cancel_token);
     defer tool_timeout.exitCall();
 
-    const outcome = executeToolInternalDetailed(alloc, io, name, input_json) catch |e| blk: {
+    var outcome = executeToolInternalDetailed(alloc, io, name, input_json) catch |e| blk: {
         if (e == error.Interrupted or signals.isInterrupted()) {
             return error.Interrupted;
         }
@@ -253,11 +257,13 @@ pub fn executeToolDetailed(alloc: Allocator, io: std.Io, name: []const u8, input
                 .output = try tool_timeout.formatTimeoutError(alloc, name, budget_ms),
                 .is_error = true,
                 .timed_out = true,
+                .budget_ms = budget_ms,
             };
         }
         break :blk ToolExecOutcome{
             .output = try std.fmt.allocPrint(alloc, "Tool error: {s}", .{@errorName(e)}),
             .is_error = true,
+            .budget_ms = budget_ms,
         };
     };
     if (tool_timeout.isCancelled()) {
@@ -267,6 +273,7 @@ pub fn executeToolDetailed(alloc: Allocator, io: std.Io, name: []const u8, input
             .output = try tool_timeout.formatTimeoutError(alloc, name, budget_ms),
             .is_error = true,
             .timed_out = true,
+            .budget_ms = budget_ms,
         };
     }
     if (signals.isInterrupted()) {
@@ -274,6 +281,7 @@ pub fn executeToolDetailed(alloc: Allocator, io: std.Io, name: []const u8, input
         return error.Interrupted;
     }
 
+    outcome.budget_ms = budget_ms;
     hooks.dispatch(alloc, io, .{
         .event = "post-tool-use",
         .tool_name = name,

@@ -32,6 +32,10 @@ const WorkerContext = struct {
     }
 };
 
+fn workerStop(c: *const WorkerContext) bool {
+    return c.expired();
+}
+
 fn drainPipe(io: std.Io, alloc: Allocator, pipe_opt: ?std.Io.File, buf: *std.ArrayListUnmanaged(u8)) void {
     // PSEUDOCODE: Read streaming chunks from pipe into unmanaged buffer.
     const pipe = pipe_opt orelse return;
@@ -43,7 +47,10 @@ fn drainPipeCtx(ctx: *WorkerContext, pipe_opt: ?std.Io.File, buf: *std.ArrayList
     while (true) {
         if (ctx.expired()) break;
         var chunk: [4096]u8 = undefined;
-        const n = pipe.readStreaming(ctx.io, &.{&chunk}) catch break;
+        // Bounded poll-wait (shared with subagent) so a silent worker child
+        // cannot block past the batch deadline: the kill after drain only
+        // helps if drain can actually exit while the child stays silent.
+        const n = subagent.readChunkBounded(pipe, ctx.io, &chunk, ctx, &workerStop);
         if (n == 0) break;
         buf.appendSlice(ctx.alloc, chunk[0..n]) catch break;
     }

@@ -447,7 +447,7 @@ fn handleCodeActSuccess(loop: *AgentLoop, res: ExecutionResult, dur_ms: u64) !St
         main.stderrPrint("\x1b[32m[ok]\x1b[0m\n", .{});
     }
     loop.js_retry_count = 0;
-    loop.plan.plan_watchdog_retries = 0;
+    loop.plan.plan_enforce_retries = 0;
     loop.last_act_failed = false;
     loop.last_act_kind = .none;
     loop.consecutive_mutations = 0;
@@ -889,11 +889,11 @@ fn handleResponseRecovery(
     return transition;
 }
 
-fn finalAnswerWatchdogTransition(watchdog_action: anytype) proto.ActTransition {
+fn finalAnswerEnforcementTransition(enforce_action: anytype) proto.ActTransition {
     // PSEUDOCODE:
-    // 1. Only a valid final-text candidate reaches the watchdog.
+    // 1. Only a valid final-text candidate reaches the enforcement.
     // 2. Continue-loop remains pending; exhaustion stalls; no-action completes.
-    return switch (watchdog_action) {
+    return switch (enforce_action) {
         .continue_loop => .{ .next_act = {} },
         .exit_loop => .{ .stall = .plan_stalled },
         .no_action => .{ .complete = {} },
@@ -901,13 +901,13 @@ fn finalAnswerWatchdogTransition(watchdog_action: anytype) proto.ActTransition {
     };
 }
 
-test "watchdog maps exhaustion to stall and no-action to completion" {
-    try std.testing.expect(finalAnswerWatchdogTransition(.continue_loop) == .next_act);
+test "plan enforcement maps exhaustion to stall and no-action to completion" {
+    try std.testing.expect(finalAnswerEnforcementTransition(.continue_loop) == .next_act);
     try std.testing.expectEqual(
         proto.StallReason.plan_stalled,
-        finalAnswerWatchdogTransition(.exit_loop).stall,
+        finalAnswerEnforcementTransition(.exit_loop).stall,
     );
-    try std.testing.expect(finalAnswerWatchdogTransition(.no_action) == .complete);
+    try std.testing.expect(finalAnswerEnforcementTransition(.no_action) == .complete);
 }
 
 fn handleEndTurnStop(
@@ -922,7 +922,7 @@ fn handleEndTurnStop(
     // Plan completion gate — a harness invariant, deliberately *outside* the
     // `prompt_enforcement_enabled` switch. The issue report's session closed
     // `task_completed` with 1/3 steps done because the only guard was the
-    // flag-gated watchdog below, which also yields to any "recent mutation".
+    // flag-gated enforcement below, which also yields to any "recent mutation".
     // A plan with committed-but-unfinished steps may never close a turn as a
     // completed task: reject the final answer, re-inject a directive, and keep
     // going (or stop truthfully as stalled once the block budget is spent).
@@ -953,7 +953,7 @@ fn handleEndTurnStop(
                 defer loop.alloc.free(directive);
                 try loop.history.addUser(directive);
             }
-            return finalAnswerWatchdogTransition(.continue_loop);
+            return finalAnswerEnforcementTransition(.continue_loop);
         },
         .stall, .park_awaiting_approval => {
             loop.last_agent_decision = .fail_stalled;
@@ -983,34 +983,34 @@ fn handleEndTurnStop(
                     .{plan_integration_mod.final_answer_block_cap},
                 );
             }
-            return finalAnswerWatchdogTransition(.exit_loop);
+            return finalAnswerEnforcementTransition(.exit_loop);
         },
         .allow => {},
     }
 
-    const watchdog_action = if (loop.config.prompt_enforcement_enabled)
-        loop.plan.handleEndTurnWatchdog(loop.current_user_request, loop.hasRecentVerifiedMutation())
+    const enforce_action = if (loop.config.prompt_enforcement_enabled)
+        loop.plan.handleEndTurnEnforcement(loop.current_user_request, loop.hasRecentVerifiedMutation())
     else
-        @as(@TypeOf(loop.plan.handleEndTurnWatchdog(loop.current_user_request, loop.hasRecentVerifiedMutation())), .no_action);
-    switch (watchdog_action) {
+        @as(@TypeOf(loop.plan.handleEndTurnEnforcement(loop.current_user_request, loop.hasRecentVerifiedMutation())), .no_action);
+    switch (enforce_action) {
         .continue_loop => {
             loop.last_agent_decision = .request_continuation;
             loop.last_step_outcome = .continuation_requested;
             if (main.ui_repl.current_renderer) |r| {
                 r.ensureNewline();
-                r.write(" \x1b[33m[Plan Watchdog: Plan declared without execution. Enforcing Step 1 execution]\x1b[0m\n");
+                r.write(" \x1b[33m[Plan Enforcement: Plan declared without execution. Enforcing Step 1 execution]\x1b[0m\n");
             }
-            if (loop.plan.getWatchdogDirective(loop.alloc)) |directive| {
+            if (loop.plan.getEnforcementDirective(loop.alloc)) |directive| {
                 defer loop.alloc.free(directive);
                 try loop.history.addUser(directive);
             }
-            return finalAnswerWatchdogTransition(.continue_loop);
+            return finalAnswerEnforcementTransition(.continue_loop);
         },
         .exit_loop => {
             loop.last_agent_decision = .fail_stalled;
             loop.last_step_outcome = .protocol_failure;
             loop.last_turn_outcome = .stalled;
-            return finalAnswerWatchdogTransition(.exit_loop);
+            return finalAnswerEnforcementTransition(.exit_loop);
         },
         .no_action => {
             loop.last_agent_decision = .deliver_final_answer;
@@ -1019,7 +1019,7 @@ fn handleEndTurnStop(
             if (main.ui_repl.current_renderer == null and !utils.isSubagent()) {
                 main.stderrPrint("\n\x1b[92m[agent] ✓ Completed after {d} loops.\x1b[0m\n", .{act_id});
             }
-            return finalAnswerWatchdogTransition(.no_action);
+            return finalAnswerEnforcementTransition(.no_action);
         },
     }
 }
@@ -1086,7 +1086,7 @@ fn handleStreamAbortedStop(
     loop.logActDebug(act_id, input_msgs_count, tool_defs, response, null, .{
         .exec_type = if (is_deadline) "stream_deadline_exceeded" else "stream_idle_timeout",
         .is_error = true,
-        .error_message = if (is_deadline) "stream aborted at wall-clock deadline" else "stream aborted by idle watchdog",
+        .error_message = if (is_deadline) "stream aborted at wall-clock deadline" else "stream aborted by idle detector",
     });
     var has_tool_use = false;
     for (response.content.items) |block| {
@@ -1242,7 +1242,7 @@ pub fn dispatchStopReason(
 }
 
 fn renderStepHeader(self: *AgentLoop, act_id: usize) !void {
-    if (signals.isInterrupted() or self.coordinator.isTimedOut()) return error.Interrupted;
+    if (signals.isInterrupted()) return error.Interrupted;
 
     self.coordinator.updateStatus(act_id, .calling_llm, "Calling LLM backend");
 
@@ -1412,7 +1412,7 @@ pub fn executeStep(
     }
 
     main.resetThinkState();
-    if (signals.isInterrupted() or self.coordinator.isTimedOut()) {
+    if (signals.isInterrupted()) {
         response.deinit();
         self.last_step_outcome = .cancelled;
         self.last_turn_outcome = .cancelled;

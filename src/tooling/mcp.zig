@@ -48,6 +48,7 @@ const utils = @import("../core/utils.zig");
 const main = @import("../main.zig");
 const hooks = @import("../core/hooks.zig");
 const signals = @import("../core/signals.zig");
+const tool_timeout = @import("../core/tool_timeout.zig");
 const process_manager = @import("../runtime/process_manager.zig");
 const builtin = @import("builtin");
 
@@ -150,7 +151,7 @@ pub const McpServer = struct {
     recv_buf: ArrayList(u8) = .empty,
     /// Per-server mutex. Serializes access to the child pipe fds and
     /// child.stdin/stdout between the agent worker thread (tools/call
-    /// reads, shutdown close) and the watchdog/SIGINT thread. The kill
+    /// reads, shutdown close) and the deadline/SIGINT thread. The kill
     /// path only signals the child process; every fd close and
     /// child.stdin/stdout mutation happens here, on the owning thread,
     /// so the worker can never race a cross-thread close.
@@ -166,6 +167,7 @@ pub const McpServer = struct {
         var loop_count: usize = 0;
         while (true) {
             if (signals.isInterrupted()) return error.Interrupted;
+            if (tool_timeout.isCancelled()) return error.Interrupted;
             loop_count += 1;
             if (loop_count % 50 == 0) {
                 std.Io.sleep(main.g_io, std.Io.Duration.fromMilliseconds(1), .awake) catch {};
@@ -290,10 +292,14 @@ pub const McpServer = struct {
         const url_esc = try json.escape(self.alloc, self.http_url);
         defer self.alloc.free(url_esc);
 
+        const eff_timeout_ms: i64 = if (tool_timeout.currentDeadline()) |d|
+            @min(self.http_timeout_ms, @max(0, d.remainingMs()))
+        else
+            self.http_timeout_ms;
         const code = try std.fmt.allocPrint(
             self.alloc,
             "globalThis.__mcp.call(\"{s}\", \"{s}\", {d}, \"{s}\", \"{s}\", {d})",
-            .{ url_esc, headers_esc, id, method_esc, params_esc, self.http_timeout_ms },
+            .{ url_esc, headers_esc, id, method_esc, params_esc, eff_timeout_ms },
         );
         defer self.alloc.free(code);
 
@@ -410,6 +416,27 @@ pub const McpServer = struct {
         return null;
     }
 
+
+/// Inject the model-estimated `timeout_ms` property into an MCP tool schema
+/// (object schemas only; already-declaring or invalid schemas pass through).
+pub fn injectTimeoutSchema(alloc: std.mem.Allocator, schema_json: []const u8) ![]u8 {
+    if (std.mem.indexOf(u8, schema_json, "\"timeout_ms\"") != null) {
+        return alloc.dupe(u8, schema_json);
+    }
+    const close = std.mem.lastIndexOfScalar(u8, schema_json, '}') orelse return alloc.dupe(u8, schema_json);
+    const tail = std.mem.trim(u8, schema_json[close + 1 ..], " \t\n\r");
+    if (tail.len != 0) return alloc.dupe(u8, schema_json);
+    const empty = std.mem.trim(u8, schema_json[1..close], " \t\n\r").len == 0;
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(alloc);
+    try out.appendSlice(alloc, schema_json[0..close]);
+    if (!empty) try out.append(alloc, ',');
+    try out.appendSlice(alloc, "\"timeout_ms\":\"integer milliseconds the MODEL estimates this call needs (always set it; clamped 1000..3600000)\"");
+    try out.append(alloc, '}');
+    defer out.deinit(alloc);
+    return alloc.dupe(u8, out.items);
+}
+
     fn registerDiscoveredTool(self: *McpServer, tool_json: []const u8) !void {
         // PSEUDOCODE: Extract tool name, description, schema, and append to server tools list.
         const name = json.findString(tool_json, "name") orelse return;
@@ -422,7 +449,7 @@ pub const McpServer = struct {
             .tool_name = try self.alloc.dupe(u8, name),
             .prefixed_name = prefixed,
             .description = try self.alloc.dupe(u8, desc),
-            .input_schema_json = try self.alloc.dupe(u8, schema),
+            .input_schema_json = injectTimeoutSchema(self.alloc, schema) catch try self.alloc.dupe(u8, schema),
         });
     }
 
@@ -485,7 +512,7 @@ pub const McpServer = struct {
     /// Close stdin/stdout pipes exactly once (idempotent, thread-safe).
     /// Guards the fd close and child.stdin/stdout nulling under the
     /// server mutex so concurrent paths (tool-call worker vs. shutdown /
-    /// watchdog escalation) can never double-close an fd — a second close
+    /// deadline escalation) can never double-close an fd — a second close
     /// of an already-closed fd hits std's BADF panic. Returns true if
     /// this call closed the pipes.
     pub fn closePipesOnce(self: *McpServer) bool {

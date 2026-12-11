@@ -22,6 +22,7 @@
 //!   - mini.workspaceRoot, mini.sessionId, mini.home
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const quickjs = @import("quickjs_engine.zig");
 const process_manager = @import("process_manager.zig");
@@ -43,6 +44,7 @@ const artifacts_mod = @import("../core/artifacts.zig");
 const utils = @import("../core/utils.zig");
 const json_mod = @import("../core/json.zig");
 const main = @import("../main.zig");
+const tool_timeout = @import("../core/tool_timeout.zig");
 const registry = @import("../tooling/registry.zig");
 const hooks = @import("../core/hooks.zig");
 const snapshot_mod = @import("../core/snapshot.zig");
@@ -437,7 +439,7 @@ fn makeShResult(ctx: ?*c.JSContext, ok: bool, exit_code: i32, stdout: []const u8
     return obj;
 }
 
-fn buildShCommandJson(alloc: Allocator, command: []const u8) ![]u8 {
+fn buildShCommandJson(alloc: Allocator, command: []const u8, timeout_ms: ?u64) ![]u8 {
     // PSEUDOCODE:
     // 1. Escape shell command string
     // 2. Format JSON payload {"command":"..."}
@@ -445,7 +447,11 @@ fn buildShCommandJson(alloc: Allocator, command: []const u8) ![]u8 {
     defer json_w.deinit();
     const cmd_escaped = try json_mod.escape(alloc, command);
     defer alloc.free(cmd_escaped);
-    try json_w.print("{{\"command\":\"{s}\"}}", .{cmd_escaped});
+    if (timeout_ms) |ms| {
+        try json_w.print("{{\"command\":\"{s}\",\"timeout_ms\":{d}}}", .{ cmd_escaped, ms });
+    } else {
+        try json_w.print("{{\"command\":\"{s}\"}}", .{cmd_escaped});
+    }
     return json_w.toOwnedSlice();
 }
 
@@ -465,13 +471,29 @@ fn jsMiniSh(ctx: ?*c.JSContext, this_val: c.JSValue, argc: c_int, argv: [*c]c.JS
     const command = jsStringSlice(ctx, argv[0], engine.alloc) orelse return c.JS_ThrowTypeError(ctx, "invalid command");
     defer engine.alloc.free(command);
 
-    const input_json = buildShCommandJson(engine.alloc, command) catch return JS_EXCEPTION;
+    var timeout_ms: ?u64 = null;
+    if (argc > 1 and c.JS_IsObject(argv[1]) != 0) {
+        if (jsOptInt(ctx, argv[1], "timeout_ms")) |v| {
+            if (v > 0) timeout_ms = @intCast(v);
+        }
+    }
+    const input_json = buildShCommandJson(engine.alloc, command, timeout_ms) catch return JS_EXCEPTION;
     defer engine.alloc.free(input_json);
 
     if (guardAndDispatchPre(engine, ctx, "bash", command, "Security Policy Error: mini.sh (bash) is blocked")) |v| return v;
 
     snapshotWritablePaths(engine.alloc, command);
 
+    // Honor the per-op estimate (previously serialized into the bash JSON
+    // but never read): install a nested deadline clamped to the outer
+    // codeact budget, run the op (bash drains against thread-local ctx),
+    // then restore the outer context. No estimate -> outer ctx as before.
+    var op_token = tool_timeout.CancelToken{};
+    var saved_ctx: ?tool_timeout.SavedCtx = null;
+    if (timeout_ms) |op_ms| {
+        saved_ctx = tool_timeout.enterNestedCall("bash", tool_timeout.clampMs(op_ms), &op_token);
+    }
+    defer if (saved_ctx) |sc| tool_timeout.restoreCtx(sc);
     const out = bash_tool.executeTool(engine.alloc, engine.io, input_json) catch |e| {
         return makeShResult(ctx, false, 1, "", @errorName(e));
     };
@@ -492,6 +514,62 @@ fn jsMiniSh(ctx: ?*c.JSContext, this_val: c.JSValue, argc: c_int, argv: [*c]c.JS
 // ---------------------------------------------------------------------------
 // mini.shStream(command, opts?)
 // ---------------------------------------------------------------------------
+/// Wait for a streamed child in slices, checking the active tool deadline
+/// (outer codeact budget / nested mini.sh budget) between slices. On expiry
+/// TERM then KILL the child's process group so a silent streamed command is
+/// actually preempted instead of blocking forever in `child.wait`.
+/// Non-blocking exit probe: waitpid(WNOHANG) via termios-free posix call;
+/// returns null while the child still runs.
+fn pollChildTerm(child: *std.process.Child) ?std.process.Child.Term {
+    if (builtin.os.tag == .windows) return null;
+    const pid_i = child.id orelse return null;
+    const pid: i32 = @intCast(pid_i);
+    var status: c_int = 0;
+    // Same probe process_manager/MCP already use: std.c.waitpid(WNOHANG).
+    // EINTR must retry instead of being mistaken for "still running" forever.
+    while (true) {
+        const rc = std.c.waitpid(pid, &status, std.c.W.NOHANG);
+        switch (std.c.errno(rc)) {
+            .INTR => continue,
+            .SUCCESS => {
+                if (rc == 0) return null;
+                break;
+            },
+            else => return null,
+        }
+    }
+    child.id = null;
+    const st: u32 = @intCast(status);
+    if (std.c.W.IFEXITED(st)) {
+        return .{ .exited = @intCast(std.c.W.EXITSTATUS(st)) };
+    }
+    if (std.c.W.IFSIGNALED(st)) {
+        const sig_num: u8 = @intCast(st & 0x7f);
+        return .{ .signal = @enumFromInt(sig_num) };
+    }
+    return .{ .exited = 1 };
+}
+
+fn waitStreamChild(io: std.Io, child: *std.process.Child) !std.process.Child.Term {
+    const managed_pid: i32 = if (child.id) |id| @intCast(id) else 0;
+    while (true) {
+        if (pollChildTerm(child)) |term| return term;
+        if (tool_timeout.isCancelled()) {
+            if (managed_pid > 0) {
+                _ = process_manager.signalProcessGroup(managed_pid, .TERM);
+                std.Io.sleep(io, std.Io.Duration.fromMilliseconds(200), .awake) catch {};
+                _ = process_manager.signalProcessGroup(managed_pid, .KILL);
+            }
+            // After KILL the direct child cannot keep running against the
+            // kernel; reap it with the normal blocking wait (bounded in
+            // practice by the kill above) and report the termination.
+            const term = child.wait(io) catch return @as(std.process.Child.Term, .{ .exited = 124 });
+            return term;
+        }
+        std.Io.sleep(io, std.Io.Duration.fromMilliseconds(100), .awake) catch {};
+    }
+}
+
 fn jsMiniShStream(ctx: ?*c.JSContext, this_val: c.JSValue, argc: c_int, argv: [*c]c.JSValue) callconv(.c) c.JSValue {
     _ = this_val;
     const engine = getEngine(ctx) orelse return JS_UNDEFINED;
@@ -518,8 +596,10 @@ fn jsMiniShStream(ctx: ?*c.JSContext, this_val: c.JSValue, argc: c_int, argv: [*
     var child_reaped = false;
     defer if (!child_reaped) process_manager.abortManaged(engine.io, &child);
 
-    // PSEUDOCODE: Wait for the managed command and translate its termination into the JS result.
-    const term = child.wait(engine.io) catch |e| {
+    // Wait in slices checking the active deadline: previously a bare
+    // child.wait blocked forever on a silent command, unreachable by the
+    // outer codeact budget. On expiry TERM+KILL the managed process group.
+    const term = waitStreamChild(engine.io, &child) catch |e| {
         return c.JS_ThrowInternalError(ctx, "shStream wait error: %s", @errorName(e).ptr);
     };
     child_reaped = true;
@@ -636,7 +716,7 @@ fn jsMiniJobKill(ctx: ?*c.JSContext, this_val: c.JSValue, argc: c_int, argv: [*c
 
 // ---------------------------------------------------------------------------
 // mini.http(method, url, opts?)
-//   opts: { body?: string, headers?: {k:v}, max_body_size?: int, timeout_s?: int }
+//   opts: { body?: string, headers?: {k:v}, max_body_size?: int, timeout_s?: int, timeout_ms?: int }
 //   Returns: { status: int, body: string, truncated: bool, headers: {k:v} }
 // ---------------------------------------------------------------------------
 /// Read string property from JS object. Returns null if property does not exist.
@@ -693,6 +773,9 @@ fn parseHttpJsOptions(ctx: ?*c.JSContext, opts_val: c.JSValue, alloc: Allocator)
     if (jsOptInt(ctx, opts_val, "timeout_s")) |v| {
         if (v > 0) opts.timeout_s_opt = @intCast(v);
     }
+    if (jsOptInt(ctx, opts_val, "timeout_ms")) |v| {
+        if (v > 0) opts.timeout_s_opt = @intCast(@max(@as(i64, 1), @divTrunc(v + 999, 1000)));
+    }
     return opts;
 }
 
@@ -719,13 +802,19 @@ fn makeHttpResult(ctx: ?*c.JSContext, res: *const http_lib.Response) c.JSValue {
 }
 
 fn executeHttpFetch(alloc: Allocator, io: std.Io, method: []const u8, url: []const u8, opts: *const HttpJsOptions) !http_lib.Response {
+    // Clamp to the enclosing tool call's remaining deadline (codeact budget).
+    const requested_s = opts.timeout_s_opt orelse http_lib.DEFAULT_TIMEOUT_S;
+    const eff_s: u32 = if (tool_timeout.currentDeadline()) |d|
+        @min(requested_s, d.remainingSecs())
+    else
+        requested_s;
     return http_lib.fetch(alloc, io, .{
         .url = url,
         .method = method,
         .body = opts.body_opt,
         .headers_json = opts.headers_json_opt,
         .max_body_size = opts.max_body_size_opt orelse http_lib.DEFAULT_MAX_BODY_SIZE,
-        .timeout_s = opts.timeout_s_opt orelse http_lib.DEFAULT_TIMEOUT_S,
+        .timeout_s = eff_s,
     });
 }
 

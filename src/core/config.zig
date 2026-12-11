@@ -69,8 +69,8 @@ pub const LoopAndExecutionSettings = resolvers.LoopAndExecutionSettings;
 pub const resolveLoopAndExecutionSettings = resolvers.resolveLoopAndExecutionSettings;
 pub const ReasoningAndMediaSettings = resolvers.ReasoningAndMediaSettings;
 pub const resolveReasoningAndMediaSettings = resolvers.resolveReasoningAndMediaSettings;
-pub const PlanningAndWatchdogSettings = resolvers.PlanningAndWatchdogSettings;
-pub const resolvePlanningAndWatchdogSettings = resolvers.resolvePlanningAndWatchdogSettings;
+pub const PlanningSettings = resolvers.PlanningSettings;
+pub const resolvePlanningSettings = resolvers.resolvePlanningSettings;
 pub const printConfigDiagnostics = resolvers.printConfigDiagnostics;
 
 test "JsonConfig parsing" {
@@ -124,11 +124,11 @@ test "Config prompt enforcement is disabled by default" {
     var env_map = std.process.Environ.Map.init(alloc);
     defer env_map.deinit();
 
-    const settings = Config.resolvePlanningAndWatchdogSettings(&env_map);
+    const settings = Config.resolvePlanningSettings(&env_map);
     try std.testing.expectEqual(false, settings.prompt_enforcement_enabled);
 
     try env_map.put("MINI_PROMPT_ENFORCEMENT_ENABLED", "1");
-    const enabled = Config.resolvePlanningAndWatchdogSettings(&env_map);
+    const enabled = Config.resolvePlanningSettings(&env_map);
     try std.testing.expectEqual(true, enabled.prompt_enforcement_enabled);
 }
 

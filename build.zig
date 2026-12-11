@@ -338,7 +338,7 @@ pub fn build(b: *std.Build) void {
         .{ .file = "test_skills_multitier.zig", .link_qjs = true, .build_info = true },
         .{ .file = "test_sse_tls.zig", .link_qjs = true, .build_info = true },
         .{ .file = "test_term.zig", .link_qjs = true, .build_info = true },
-        .{ .file = "test_three_threads_watchdog.zig", .link_qjs = true, .build_info = true },
+        .{ .file = "test_tool_call_timeout.zig", .link_qjs = true, .build_info = true, .step_name = "test-tool-timeout", .desc = "Run per-tool-call timeout tests only" },
         .{ .file = "test_time.zig", .link_qjs = true, .build_info = true },
         .{ .file = "test_ui_chat_stream.zig", .link_qjs = true, .build_info = true },
         .{ .file = "test_provider_profiles.zig", .link_qjs = true, .build_info = true, .step_name = "test-provider-profiles", .desc = "Run provider profile registry tests" },
@@ -413,7 +413,7 @@ pub fn build(b: *std.Build) void {
         .link_qjs = true,
         .inherit = true,
     });
-    const test_race_step = b.step("test-race", "Repro subagent watchdog-SIGKILL / child.wait BADF race");
+    const test_race_step = b.step("test-race", "Repro subagent force-kill / child.wait BADF race");
     test_race_step.dependOn(race_step);
 
     // test-unit step: run unit tests and testcases only

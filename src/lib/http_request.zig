@@ -939,7 +939,7 @@ const StreamWatchdogStatus = enum {
 /// which is reset whenever bytes are (re-)received.
 ///
 /// PSEUDOCODE:
-/// 1. No watch fd, or watchdog disabled → ready.
+/// 1. No watch fd, or idle detector disabled → ready.
 /// 2. Bytes already buffered → idle timer just refreshed; ready.
 /// 3. Else loop: interrupt → error.Interrupted; wall-clock deadline hit →
 ///    .deadline_exceeded; idle deadline hit → .idle_timeout; poll one slice;
@@ -1061,7 +1061,7 @@ pub fn postStream(
     // PSEUDOCODE:
     // 1. Setup client, TLS state, headers and POST request
     // 2. Send body and receive response head
-    // 3. Resolve socket fd for watchdog and compute deadline
+    // 3. Resolve socket fd for idle detector and compute deadline
     // 4. Stream response chunks via callback and return status code
     var client = std.http.Client{
         .allocator = alloc,
@@ -1760,7 +1760,7 @@ test "postStream: idle watchdog aborts silent stream with partial data" {
 
     const elapsed = testMilliTimestamp() - start_ms;
 
-    // Watchdog must fire: error returned, flag set, partial data preserved.
+    // Idle detector must fire: error returned, flag set, partial data preserved.
     try testing.expectError(error.StreamIdleTimeout, result);
     try testing.expect(idle_aborted);
     try testing.expectEqualStrings("data: partial\n\n", ctx.buf.items);

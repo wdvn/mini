@@ -1,11 +1,11 @@
 //! core/plan/integration.zig — Plan state & orchestration extracted from agent.zig
 //!
-//! Encapsulates all plan-related state (legacy watchdog + structured planning)
+//! Encapsulates all plan-related state (legacy enforcement + structured planning)
 //! and orchestration logic that was previously inlined in AgentLoop.
 //! This module owns:
 //!   - Plan lifecycle (set, clear, detect, restore)
 //!   - Progress tracking
-//!   - Plan watchdog enforcement (end_turn directive injection)
+//!   - Plan enforcement (end_turn directive injection)
 //!   - Plan detection in response text
 //!   - PlanStore initialization/deinitialization
 
@@ -22,11 +22,11 @@ const utils = @import("../utils.zig");
 const prompts_mod = @import("../prompts.zig");
 const main = @import("../../main.zig");
 
-/// Result of plan watchdog check at end_turn.
-pub const WatchdogAction = enum {
+/// Result of plan enforcement check at end_turn.
+pub const EnforcementAction = enum {
     /// Inject directive and continue loop.
     continue_loop,
-    /// Watchdog cap reached — clear plan and exit loop.
+    /// Enforcement cap reached — clear plan and exit loop.
     exit_loop,
     /// Plan not active or plan-only request — proceed normally.
     no_action,
@@ -41,7 +41,7 @@ pub const final_answer_block_cap: usize = 2;
 pub const PlanState = struct {
     alloc: Allocator,
 
-    // -- Legacy plan watchdog state --
+    // -- Legacy plan enforcement state --
 
     /// Whether a plan commitment has been detected in model output.
     plan_active: bool = false,
@@ -51,14 +51,14 @@ pub const PlanState = struct {
     plan_summary_len: usize = 0,
     /// How many consecutive acts the model emitted text without executing tools.
     plan_procrastination_count: usize = 0,
-    /// Maximum allowed procrastination acts before watchdog intervenes.
+    /// Maximum allowed procrastination acts before enforcement intervenes.
     plan_procrastination_cap: usize = 2,
     /// Flag indicating that a plan has been requested to break an action loop;
     /// if the model returns text without tool execution, prompts the model to execute step 1.
     plan_execution_pending: bool = false,
-    /// Consecutive watchdog directives injected while model keeps answering in text.
+    /// Consecutive enforcement directives injected while model keeps answering in text.
     /// Caps at 2 to prevent infinite looping.
-    plan_watchdog_retries: usize = 0,
+    plan_enforce_retries: usize = 0,
     /// Number of times the agent has prompted the model to formulate a plan
     /// and execute next step to recover from an action loop in the current turn.
     loop_plan_retries: usize = 0,
@@ -531,7 +531,7 @@ pub const PlanState = struct {
     pub fn resetTurn(self: *PlanState) void {
         self.loop_plan_retries = 0;
         self.plan_execution_pending = false;
-        self.plan_watchdog_retries = 0;
+        self.plan_enforce_retries = 0;
         if (self.current_plan == null) {
             self.clearPlan();
         }
@@ -667,15 +667,15 @@ pub const PlanState = struct {
     }
 
     // -----------------------------------------------------------------------
-    // Plan watchdog (end_turn enforcement)
+    // Plan enforcement (end_turn)
     // -----------------------------------------------------------------------
 
-    /// Check plan watchdog at end_turn. Returns the action the agent loop should take.
-    /// If continue_loop, the caller should inject `getWatchdogDirective()` into history.
+    /// Check plan enforcement at end_turn. Returns the action the agent loop should take.
+    /// If continue_loop, the caller should inject `getEnforcementDirective()` into history.
     /// `last_mutation_verified` — true when the most recent act was a
     /// successfully executed mutating tool (file write/edit), meaning a text-only
     /// turn is a legitimate Final Answer rather than plan stalling.
-    pub fn handleEndTurnWatchdog(self: *PlanState, current_user_request: ?[]const u8, last_mutation_verified: bool) WatchdogAction {
+    pub fn handleEndTurnEnforcement(self: *PlanState, current_user_request: ?[]const u8, last_mutation_verified: bool) EnforcementAction {
         // Gate 1 (provenance): only enforce plans with a verifiable origin —
         // a parsed structured plan, an explicit action-loop recovery request
         // (plan_execution_pending), or legacy mode (structured planning disabled).
@@ -688,21 +688,21 @@ pub const PlanState = struct {
         // Gate 2 (completion): a verified mutation in the last act means
         // the model just finished real work — allow the Final Answer through.
         if (enforceable and !last_mutation_verified and !isPlanOnlyRequest(current_user_request)) {
-            self.plan_watchdog_retries += 1;
-            const watchdog_max = 2;
-            if (self.plan_watchdog_retries >= watchdog_max) {
+            self.plan_enforce_retries += 1;
+            const enforce_max = 2;
+            if (self.plan_enforce_retries >= enforce_max) {
                 // Cap reached — clear plan and exit
                 main.stderrPrint(
-                    "\n\x1b[33m[watchdog] ⚠️ Plan Watchdog stopping after {d} consecutive directive injections without tool execution.\x1b[0m\n",
-                    .{watchdog_max},
+                    "\n\x1b[33m[plan enforcement] ⚠️ Plan enforcement stopping after {d} consecutive directive injections without tool execution.\x1b[0m\n",
+                    .{enforce_max},
                 );
                 self.clearPlan();
                 self.plan_execution_pending = false;
-                self.plan_watchdog_retries = 0;
+                self.plan_enforce_retries = 0;
                 return .exit_loop;
             }
             main.stderrPrint(
-                "\n\x1b[33m[watchdog] ⚠️ Model emitted text without tool execution while an implementation plan is active. Commanding immediate execution of Step 1...\x1b[0m\n",
+                "\n\x1b[33m[plan enforcement] ⚠️ Model emitted text without tool execution while an implementation plan is active. Commanding immediate execution of Step 1...\x1b[0m\n",
                 .{},
             );
             return .continue_loop;
@@ -710,7 +710,11 @@ pub const PlanState = struct {
         return .no_action;
     }
 
-    /// Build the watchdog directive text to inject into history when handleEndTurnWatchdog returns continue_loop.
+    /// Build the enforcement directive text to inject into history when handleEndTurnEnforcement returns continue_loop.
+    pub fn getEnforcementDirective(self: *PlanState, alloc: Allocator) ?[]u8 {
+        return self.buildEnforcementDirective(alloc);
+    }
+
     /// Awaiting-approval park directive (issue #100, manual gate only):
     /// injected/reported when a `proposed` plan under
     /// `plan_approval_gate` ends its turn stalled instead of completed.
@@ -724,10 +728,16 @@ pub const PlanState = struct {
         return dir_buf.toOwnedSlice() catch null;
     }
 
+    /// Legacy name kept for main-side callers/tests (issue #100): same
+    /// enforcement directive, watchdog naming retired with Thread-2.
     pub fn getWatchdogDirective(self: *PlanState, alloc: Allocator) ?[]u8 {
+        return self.buildEnforcementDirective(alloc);
+    }
+
+    fn buildEnforcementDirective(self: *PlanState, alloc: Allocator) ?[]u8 {
         var dir_buf = utils.BufWriter.init(alloc);
         dir_buf.print(
-            prompts_mod.plan_watchdog_directive_fmt,
+            prompts_mod.plan_enforcement_directive_fmt,
             .{self.getPlanSummary()},
         ) catch {
             dir_buf.deinit();
@@ -843,9 +853,9 @@ pub const PlanState = struct {
         return null;
     }
 
-    test "agent - plan watchdog false-positive guard" {
+    test "agent - plan enforcement false-positive guard" {
         // Heading merely mentioning "plan" without step markers must NOT activate
-        // the legacy plan watchdog (previously caused infinite directive loops).
+        // the legacy plan enforcement (previously caused infinite directive loops).
         const false_positive = detectPlanInText(
             "## Hoàn tất: Fix plan không hiển thị trong REPL\nĐã commit và push thay đổi.\n",
         );
@@ -881,7 +891,7 @@ pub const PlanState = struct {
     test "rfc022 - bare keyword plan is not enforceable in structured mode" {
         // Incident 1: a final answer that merely MENTIONS an
         // implementation plan may set plan_active via keyword detection,
-        // but Gate 1 (provenance) must prevent watchdog enforcement.
+        // but Gate 1 (provenance) must prevent enforcement.
         // (Detection remains benign by design; see detectPlanInText case 3.)
         const detected = detectPlanInText(
             "Implementation plan 4 tuan + success metrics da ghi vao RFC.\n" ++
@@ -890,7 +900,7 @@ pub const PlanState = struct {
         _ = detected; // may be non-null — enforcement is gated, not detection
     }
 
-    test "rfc022 - watchdog gates: provenance and completion" {
+    test "rfc022 - enforcement gates: provenance and completion" {
         // Gate 2: verified mutation in last act -> Final Answer allowed.
         {
             var ps = PlanState{
@@ -899,7 +909,7 @@ pub const PlanState = struct {
                 .plan_summary_len = 0,
             };
             defer ps.clearPlan();
-            try std.testing.expectEqual(WatchdogAction.no_action, ps.handleEndTurnWatchdog(null, true));
+            try std.testing.expectEqual(EnforcementAction.no_action, ps.handleEndTurnEnforcement(null, true));
         }
 
         // Gate 1: bare plan_active from keyword detection (structured mode on)
@@ -911,7 +921,7 @@ pub const PlanState = struct {
                 .plan_summary_len = 0,
             };
             defer ps.clearPlan();
-            try std.testing.expectEqual(WatchdogAction.no_action, ps.handleEndTurnWatchdog(null, false));
+            try std.testing.expectEqual(EnforcementAction.no_action, ps.handleEndTurnEnforcement(null, false));
         }
 
         // Enforceable origins still trigger: explicit action-loop recovery request.
@@ -923,7 +933,7 @@ pub const PlanState = struct {
                 .plan_execution_pending = true,
             };
             defer ps.clearPlan();
-            try std.testing.expectEqual(WatchdogAction.continue_loop, ps.handleEndTurnWatchdog(null, false));
+            try std.testing.expectEqual(EnforcementAction.continue_loop, ps.handleEndTurnEnforcement(null, false));
         }
 
         // Legacy mode (structured planning disabled) keeps enforcing keyword plans.
@@ -935,7 +945,7 @@ pub const PlanState = struct {
                 .enable_structured_planning = false,
             };
             defer ps.clearPlan();
-            try std.testing.expectEqual(WatchdogAction.continue_loop, ps.handleEndTurnWatchdog(null, false));
+            try std.testing.expectEqual(EnforcementAction.continue_loop, ps.handleEndTurnEnforcement(null, false));
         }
 
         // Plan-only requests are never enforced.
@@ -947,7 +957,7 @@ pub const PlanState = struct {
                 .plan_execution_pending = true,
             };
             defer ps.clearPlan();
-            try std.testing.expectEqual(WatchdogAction.no_action, ps.handleEndTurnWatchdog("plan only, khong sua", false));
+            try std.testing.expectEqual(EnforcementAction.no_action, ps.handleEndTurnEnforcement("plan only, khong sua", false));
         }
     }
 

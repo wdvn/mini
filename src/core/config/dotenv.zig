@@ -236,7 +236,7 @@ pub fn applyMediaJsonConfig(cfg: *const JsonConfig, env_map: *std.process.Enviro
     return count;
 }
 
-pub fn applyPlanningAndWatchdogJsonConfig(cfg: *const JsonConfig, env_map: *std.process.Environ.Map) usize {
+pub fn applyPlanningJsonConfig(cfg: *const JsonConfig, env_map: *std.process.Environ.Map) usize {
     var count: usize = 0;
     if (cfg.enable_structured_planning) |val| count += setEnvBool(env_map, "MINI_ENABLE_STRUCTURED_PLANNING", val);
     if (cfg.plan_drift_detection) |val| count += setEnvBool(env_map, "MINI_PLAN_DRIFT_DETECTION", val);
@@ -248,10 +248,7 @@ pub fn applyPlanningAndWatchdogJsonConfig(cfg: *const JsonConfig, env_map: *std.
     if (cfg.post_compact_reinject) |val| count += setEnvBool(env_map, "MINI_POST_COMPACT_REINJECT", val);
     if (cfg.plan_subagent_dispatch) |val| count += setEnvBool(env_map, "MINI_PLAN_SUBAGENT_DISPATCH", val);
     if (cfg.plan_review_gate) |val| count += setEnvBool(env_map, "MINI_PLAN_REVIEW_GATE", val);
-    if (cfg.act_timeout_secs) |val| count += setEnvInt(u32, env_map, "MINI_ACT_TIMEOUT_SECS", val);
-    if (cfg.watchdog_tracking_interval_s) |val| count += setEnvInt(u32, env_map, "MINI_WATCHDOG_TRACKING_S", val);
-    if (cfg.watchdog_recap_interval) |val| count += setEnvInt(usize, env_map, "MINI_WATCHDOG_RECAP_INTERVAL", val);
-    if (cfg.watchdog_interval_ms) |val| count += setEnvInt(u32, env_map, "MINI_WATCHDOG_INTERVAL_MS", val);
+    if (cfg.tool_timeout_default_ms) |val| count += setEnvInt(u32, env_map, "MINI_TOOL_TIMEOUT_DEFAULT_MS", val);
     return count;
 }
 
@@ -303,7 +300,7 @@ pub fn loadExplicitJsonConfig(alloc: Allocator, env_map: *std.process.Environ.Ma
     _ = applyGeneralAndModelJsonConfig(&cfg, &staged);
     _ = applyThinkingAndMemActJsonConfig(&cfg, &staged);
     _ = applyMediaJsonConfig(&cfg, &staged);
-    _ = applyPlanningAndWatchdogJsonConfig(&cfg, &staged);
+    _ = applyPlanningJsonConfig(&cfg, &staged);
 
     const keys = staged.keys();
     const values = staged.values();
@@ -339,7 +336,7 @@ pub fn tryLoadJsonConfig(alloc: Allocator, env_map: *std.process.Environ.Map, io
     count += applyGeneralAndModelJsonConfig(&cfg, env_map);
     count += applyThinkingAndMemActJsonConfig(&cfg, env_map);
     count += applyMediaJsonConfig(&cfg, env_map);
-    count += applyPlanningAndWatchdogJsonConfig(&cfg, env_map);
+    count += applyPlanningJsonConfig(&cfg, env_map);
 
     if (count > 0 and !utils.isSubagent()) {
         main.stderrPrint("[config] Loaded {d} settings from {s}\n", .{ count, path });

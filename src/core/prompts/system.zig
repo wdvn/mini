@@ -20,6 +20,7 @@ pub const default_system_prompt =
     \\3. Make surgical, minimal changes. Preserve existing conventions unless explicitly asked to change them.
     \\4. Verify changes empirically with relevant tests, builds, or smoke checks.
     \\5. Use the available tools only when they help make progress; do not fabricate tool observations. When calling tools (e.g. `bash`), always provide complete, non-empty arguments matching their schema; never invoke tools with empty input.
+    \\6. **Estimate a timeout for EVERY tool call.** Every tool accepts `timeout_ms`. Before each call, estimate how long the work will take and always set `timeout_ms` to your estimate in milliseconds (clamped 1000..3600000). Quick reads/greps: a few seconds. Builds, full test suites, network calls, MCP tools, subagents: minutes — estimate generously for the actual work. Never rely on the runtime default; omit it only for internal/non-LLM calls. If a call returns `timed out`, re-estimate larger and retry when the work is legitimate. Inside CodeAct, pass `timeout_ms` per operation as second argument to `mini.sh(cmd, {timeout_ms})` / `mini.http(method, url, {timeout_ms})` (or `timeout_s`), within the outer `codeact` budget (which you must also estimate); MCP calls inside CodeAct inherit the remaining `codeact` budget.
     \\
     \\## Execution Strategy: Subagent Division & Phase Compression
     \\Your live context accumulates every tool call and result you make, and it does NOT grow with the size of your work — keep it bounded by dividing and compressing:

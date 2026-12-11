@@ -235,10 +235,10 @@ Every key in `config.json` maps 1:1 to an environment variable. The **JSON Key**
 | `MINI_SESSION_FILE` | `session_file` | Path | — | Direct path to a specific session JSON file. |
 | `MINI_NO_HISTORY` | `history_enabled` | Boolean | `0` | Set via `history_enabled: false` in JSON; `1` for the env var means history persistence is disabled. |
 | `MINI_JOURNAL_KEEP` | — | Integer | `100` | Number of most recent sessions retained before automatic pruning. One `journal_<pid>.jsonl` file is one session, so this is the file cap as well. |
-| `MINI_ACT_TIMEOUT_SECS` | `act_timeout_secs` | Integer | `120` | Per-act LLM request timeout in seconds. |
-| `MINI_WATCHDOG_TRACKING_S` | `watchdog_tracking_interval_s` | Integer | `10` | Watchdog tracking interval in seconds. |
-| `MINI_WATCHDOG_RECAP_INTERVAL` | `watchdog_recap_interval` | Integer | `10` | Number of acts between watchdog recap summaries. |
-| `MINI_WATCHDOG_INTERVAL_MS` | `watchdog_interval_ms` | Integer | `200` | Watchdog poll interval in milliseconds. |
+| `MINI_TOOL_TIMEOUT_DEFAULT_MS` | `tool_timeout_default_ms` | Integer | `0` | Default per-tool-call timeout in ms (0 = per-kind defaults). |
+| `MINI_TOOL_TIMEOUT_BASH_MS` | — | Integer | `600000` | Bash per-call timeout in ms. |
+| `MINI_TOOL_TIMEOUT_HTTP_MS` | — | Integer | `120000` | http_request per-call timeout in ms. |
+| `MINI_TOOL_TIMEOUT_MCP_MS` | — | Integer | `300000` | MCP per-call timeout in ms. |
 
 ### 2.8. Vision Input (Image Attachments)
 

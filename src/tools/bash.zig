@@ -36,22 +36,23 @@ const main = @import("../main.zig");
 const hooks = @import("../core/hooks.zig");
 const signals = @import("../core/signals.zig");
 const process_manager = @import("../runtime/process_manager.zig");
+const tool_timeout = @import("../core/tool_timeout.zig");
 
 var g_active_pid: std.atomic.Value(std.process.Child.Id) = std.atomic.Value(std.process.Child.Id).init(0);
 
-// The watchdog/SIGINT thread calls these while the agent thread is blocked in
+// The deadline/SIGINT thread calls these while the agent thread is blocked in
 // a pipe read. Both go through `process_manager.signalProcessGroup`, whose
 // `isSafeSignalTarget` guard refuses anything that would signal mini itself
 // (`kill(-pid)` hitting mini's own group, or the `kill(pid)` fallback hitting
-// mini's own pid) — proven in docs/verification/WatchdogSelfKill.lean.
+// mini's own pid) — proven in docs/verification/WatchdogSelfKill.lean (kept as historical proof).
 
-/// SIGTERM the active shell's process group (watchdog timeout / Ctrl+C).
+/// SIGTERM the active shell's process group (per-tool deadline / Ctrl+C).
 pub fn interruptCurrent() void {
     const pid = g_active_pid.load(.acquire);
     if (pid > 0) _ = process_manager.signalProcessGroup(@intCast(pid), .TERM);
 }
 
-/// SIGKILL the active shell's process group (watchdog escalation).
+/// SIGKILL the active shell's process group (deadline escalation).
 pub fn forceKillCurrent() void {
     const pid = g_active_pid.load(.acquire);
     if (pid > 0) _ = process_manager.signalProcessGroup(@intCast(pid), .KILL);
@@ -139,7 +140,7 @@ fn drainPipe(io: std.Io, pipe: std.Io.File, buf: []u8) struct { len: usize, trun
     var stored: usize = 0;
     var truncated: bool = false;
     while (true) {
-        if (signals.isInterrupted()) break;
+        if (signals.isInterrupted() or tool_timeout.isCancelled()) break;
 
         if (comptime builtin.os.tag != .windows) {
             var pfd = [_]std.posix.pollfd{.{
@@ -152,7 +153,7 @@ fn drainPipe(io: std.Io, pipe: std.Io.File, buf: []u8) struct { len: usize, trun
                 break;
             };
             if (ready == 0) {
-                if (signals.isInterrupted()) break;
+                if (signals.isInterrupted() or tool_timeout.isCancelled()) break;
                 continue;
             }
             if ((pfd[0].revents & (std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0) {
@@ -177,6 +178,7 @@ fn drainPipe(io: std.Io, pipe: std.Io.File, buf: []u8) struct { len: usize, trun
             truncated = true;
             hooks.appendExecutionOutput(sink[0..n]);
         }
+        if (tool_timeout.isCancelled()) break;
     }
     return .{ .len = stored, .truncated = truncated };
 }
@@ -383,9 +385,24 @@ fn executeCommandWithStatus(alloc: Allocator, io: std.Io, command: []const u8, s
     var stderr_trunc: bool = false;
     drainChildPipesConcurrently(io, &child, stdout_buf, stderr_buf, &stdolen, &stdelen, &stdout_trunc, &stderr_trunc);
 
-    if (signals.isInterrupted()) forceKillCurrent();
+    const timed_out = tool_timeout.isCancelled() and !signals.isInterrupted();
+    if (timed_out) {
+        // Deadline hit while draining: TERM the group, brief grace, then KILL
+        // so child.wait below cannot hang on a TERM-ignoring process.
+        interruptCurrent();
+        std.Io.sleep(io, std.Io.Duration.fromMilliseconds(200), .awake) catch {};
+        forceKillCurrent();
+    } else if (signals.isInterrupted()) {
+        forceKillCurrent();
+    }
 
     const term = child.wait(io) catch |e| {
+        if (timed_out) {
+            return .{
+                .output = try tool_timeout.formatTimeoutError(alloc, "bash", tool_timeout.currentDeadline().?.budget_ms),
+                .is_error = true,
+            };
+        }
         if (signals.isInterrupted()) return error.Interrupted;
         return .{
             .output = try std.fmt.allocPrint(alloc, "Wait error: {s}", .{@errorName(e)}),
@@ -395,6 +412,12 @@ fn executeCommandWithStatus(alloc: Allocator, io: std.Io, command: []const u8, s
     child_reaped = true;
     process_manager.unregisterProcessGroup(managed_pid);
     _ = process_manager.reapOrphanZombies();
+    if (timed_out) {
+        return .{
+            .output = try tool_timeout.formatTimeoutError(alloc, "bash", tool_timeout.currentDeadline().?.budget_ms),
+            .is_error = true,
+        };
+    }
     if (signals.isInterrupted()) return error.Interrupted;
 
     const exit_code: u8 = switch (term) {

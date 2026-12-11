@@ -446,22 +446,6 @@ pub fn closeActIfDangling(self: *AgentLoop, act_id: usize) void {
     j.recordEvent(self.io, act_id, .act_cancelled, cancelEventDescription(signals.isTerminating())) catch {};
 }
 
-fn watchdogErrorName(cause: act_queue.WatchdogKillCause) []const u8 {
-    return switch (cause) {
-        .hard_timeout => "WatchdogTimeout",
-        .supervisor_kill => "SupervisorAbort",
-        .extension_limit => "WatchdogExtensionLimit",
-    };
-}
-
-fn watchdogEventDescription(cause: act_queue.WatchdogKillCause) []const u8 {
-    return switch (cause) {
-        .hard_timeout => "Act killed by Watchdog (timeout)",
-        .supervisor_kill => "Act killed by Watchdog supervisor decision",
-        .extension_limit => "Act killed by Watchdog (max extensions reached)",
-    };
-}
-
 /// Notice printed when an act is interrupted. SIGTERM/SIGHUP is a termination
 /// request, not an interactive cancel, so it must not say "Ctrl+C" (ISSUE-09).
 pub fn interruptNoticeMessage(is_terminating: bool) []const u8 {
@@ -470,58 +454,11 @@ pub fn interruptNoticeMessage(is_terminating: bool) []const u8 {
 }
 
 fn handleInterruptedActError(self: *AgentLoop, act_id: usize) !ActErrorResolution {
-    // PSEUDOCODE:
-    // 1. Both interrupt flavours (watchdog KILL, user Ctrl+C) must close the
-    //    act in the journal — otherwise `act_started` is left dangling (#30).
-    // 2. Watchdog path: distinguish hard timeout vs supervisor LLM KILL vs
-    //    extension cap in journal `error_name` (#73), feed reason to next act.
-    // 3. User path: stop the turn, printing a notice that reflects whether the
-    //    stop came from SIGTERM/SIGHUP or from an interactive Ctrl+C (ISSUE-09).
-    if (self.coordinator.isTimedOut()) {
-        const kill_cause = self.coordinator.popPendingTimeoutCause();
-        const timeout_ctx = self.coordinator.popPendingTimeoutContext();
-        defer if (timeout_ctx) |ctx| self.alloc.free(ctx);
-        const reason = if (timeout_ctx) |ctx| ctx else "Action timed out and was killed by Watchdog";
-
-        if (main.ui_repl.current_renderer) |r| {
-            r.stopWaiting();
-            if (r.is_thinking) r.endThinking();
-            r.clearInplaceLine();
-            r.ensureNewline();
-            r.write(switch (kill_cause) {
-                .supervisor_kill => " \x1b[31m[Watchdog: Action terminated by supervisor decision]\x1b[0m\n",
-                .extension_limit => " \x1b[31m[Watchdog Timeout: Max extensions reached]\x1b[0m\n",
-                .hard_timeout => " \x1b[31m[Watchdog Timeout: Action terminated]\x1b[0m\n",
-            });
-        } else {
-            main.stderrPrint("\n\x1b[31m[{s}: {s}]\x1b[0m\n", .{ watchdogEventDescription(kill_cause), reason });
-        }
-        signals.setInterrupted(false);
-        self.coordinator.setTimedOut(false);
-        self.last_act_failed = true;
-
-        // Close the act before the reason is consumed by the next act. Marked
-        // via `act_terminal` so the `.cancel` transition that follows
-        // does not write a second terminal event for the same act.
-        if (claimActTerminal(&self.act_terminal, act_id)) {
-            if (self.journal) |*j| {
-                j.recordError(self.io, act_id, .act_cancelled, watchdogEventDescription(kill_cause), .{
-                    .backend = self.backend.name(),
-                    .model = self.backend.model(),
-                    .error_name = watchdogErrorName(kill_cause),
-                    .attempt = self.current_act_attempt,
-                    .raw_snippet = reason,
-                }) catch {};
-            }
-        }
-
-        const err_msg = try std.fmt.allocPrint(self.alloc, prompts_mod.watchdog_timeout_fmt, .{reason});
-        defer self.alloc.free(err_msg);
-        try self.history.addSystemEventObservation(err_msg);
-        self.coordinator.finishAct(act_id, false);
-        return .next_act;
-    }
-
+    // A per-tool timeout never reaches here: it is a tool-level error and the
+    // turn continues. This handler serves user/termination interrupts only,
+    // which must close the act in the journal (otherwise `act_started` is
+    // left dangling, #30). The stop notice reflects SIGTERM/SIGHUP vs
+    // interactive Ctrl+C (ISSUE-09).
     const notice = interruptNoticeMessage(signals.isTerminating());
     if (main.ui_repl.current_renderer) |r| {
         r.stopWaiting();
@@ -927,13 +864,8 @@ fn runActRetryLoop(
     max_retries: usize,
 ) !proto.ActTransition {
     // PSEUDOCODE:
-    // 1. Drain pending recap advisory at the start of the Act before establishing checkpoint.
-    // 2. Record act_history_checkpoint as the pristine baseline before any retry attempts.
+    // Record act_history_checkpoint as the pristine baseline before any retry attempts.
     self.current_act_attempt = 0;
-    if (self.coordinator.popPendingRecapAdvisory()) |advisory| {
-        defer self.alloc.free(advisory);
-        try self.history.addUser(advisory);
-    }
     self.act_history_checkpoint = self.history.len();
 
     var try_count: usize = 0;
@@ -1003,12 +935,6 @@ test "terminal outcomes map to one truthful task event" {
     try std.testing.expectEqual(journal_mod.ActEventType.task_interrupted, terminalTaskEvent(.cancelled));
 }
 
-test "watchdogErrorName distinguishes supervisor KILL from genuine WatchdogTimeout (#73)" {
-    try std.testing.expectEqualStrings("WatchdogTimeout", watchdogErrorName(.hard_timeout));
-    try std.testing.expectEqualStrings("SupervisorAbort", watchdogErrorName(.supervisor_kill));
-    try std.testing.expectEqualStrings("WatchdogExtensionLimit", watchdogErrorName(.extension_limit));
-    try std.testing.expect(!std.mem.eql(u8, watchdogErrorName(.supervisor_kill), watchdogErrorName(.hard_timeout)));
-}
 
 /// Concrete act execution running on Thread 3 (Act Executor).
 pub fn executeTurnWorker(

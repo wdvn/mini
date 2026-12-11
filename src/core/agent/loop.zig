@@ -62,7 +62,6 @@ pub const task_manager_mod = @import("../task/manager.zig");
 pub const act_logger_mod = @import("../act_logger.zig");
 pub const signals = @import("../signals.zig");
 pub const act_queue = @import("../act_queue.zig");
-pub const watchdog_mod = @import("../watchdog.zig");
 const chat_stream = @import("../../ui/chat_stream.zig");
 const term = @import("../../ui/terminal.zig");
 const spinner_mod = @import("../../ui/spinner.zig");
@@ -277,42 +276,8 @@ pub fn activeAgent() ?*AgentLoop {
     return agent;
 }
 
-fn watchdogInterruptHandler() void {
-    while (!g_agent_mutex.tryLock()) {}
-    const agent = g_active_agent;
-    g_agent_mutex.unlock();
-    if (agent) |a| {
-        a.engine.requestInterrupt();
-    }
-    tools_mod.interruptActiveBash();
-    tools_mod.interruptActiveMcp();
-}
 
-fn watchdogForceKillHandler() void {
-    // PSEUDOCODE:
-    // 1. Interrupt the active CodeAct engine.
-    // 2. Force-kill bash, MCP, and every managed background process group.
-    while (!g_agent_mutex.tryLock()) {}
-    const agent = g_active_agent;
-    g_agent_mutex.unlock();
-    if (agent) |a| {
-        a.engine.requestInterrupt();
-    }
-    tools_mod.forceKillActiveBash();
-    tools_mod.forceKillActiveMcp();
-    _ = process_manager.killAllTrackedProcesses(9);
-    _ = process_manager.forceKillAllJobs("SIGKILL");
-}
 
-fn watchdogDecisionHandler(ctx: watchdog_mod.DecisionContext) watchdog_mod.TimeoutDecision {
-    while (!g_agent_mutex.tryLock()) {}
-    const agent = g_active_agent;
-    g_agent_mutex.unlock();
-    if (agent) |a| {
-        return a.consultLlmOnTimeout(ctx);
-    }
-    return .{ .should_kill = false, .extend_seconds = 60 };
-}
 
 /// Maximum retries on rate limit.
 const MAX_RATE_LIMIT_RETRIES = 12;
@@ -488,9 +453,6 @@ pub const AgentLoop = struct {
 
     /// 3-Thread Coordinator & State Monitor
     coordinator: *act_queue.ActCoordinator,
-    /// Thread 2 Watchdog Monitor
-    watchdog: ?*watchdog_mod.Watchdog = null,
-
     pub const ToolCallRecord = struct {
         name: []u8,
         args_hash: u64,
@@ -657,44 +619,12 @@ pub const AgentLoop = struct {
         }
     }
 
-    /// Initializes and starts Watchdog background monitoring thread.
-    fn watchdogNoticeSink(io: std.Io, msg: []const u8) void {
-    // PSEUDOCODE: Route terminal notices through the terminal writer queue
-    // (term.writeStdout enqueues a single FIFO item) so watchdog lines from the
-    // watchdog thread can never interleave the renderer's in-place sections.
-    _ = io;
-    term.writeStdout(msg);
-}
-
-fn initWatchdog(alloc: Allocator, io: std.Io, coordinator: *act_queue.ActCoordinator, config: *const config_mod.Config) ?*watchdog_mod.Watchdog {
-        // PSEUDOCODE: Create watchdog with signal handlers and start thread
-        const watchdog = watchdog_mod.Watchdog.init(alloc, io, coordinator, .{
-            .tracking_interval_s = config.watchdog_tracking_interval_s,
-            .act_timeout_secs = config.act_timeout_secs,
-            .recap_interval_acts = config.watchdog_recap_interval,
-            .poll_interval_ms = config.watchdog_interval_ms,
-            .verbose_stderr = true,
-            .prompt_enforcement_enabled = config.prompt_enforcement_enabled,
-        });
-        watchdog.interrupt_fn = &watchdogInterruptHandler;
-        watchdog.force_kill_fn = &watchdogForceKillHandler;
-        watchdog.decision_fn = &watchdogDecisionHandler;
-        // TTY only: ACP pipe / subagent / test stdout must keep the stderr path.
-        if (term.isStdoutTty()) {
-            watchdog.notice_fn = &watchdogNoticeSink;
-        }
-        watchdog.start() catch |e| {
-            if (!utils.isSubagent()) main.stderrPrint("[agent] Warning: Failed to start Watchdog thread: {s}\n", .{@errorName(e)});
-        };
-        return watchdog;
-    }
-
     /// Initializes AgentLoop from config.
     /// Selects backend based on config priority order.
     pub fn init(alloc: Allocator, io: std.Io, config: *const config_mod.Config) !AgentLoop {
         // PSEUDOCODE:
         // 1. Initialize CodeAct engine and backend
-        // 2. Configure tool policy, CAS, act logger, PGraph, coordinator, and watchdog
+        // 2. Configure tool policy, CAS, act logger, PGraph, and coordinator
         // 3. Assemble and return AgentLoop
         const engine = try quickjs.Engine.init(alloc, io);
         errdefer engine.deinit();
@@ -713,7 +643,6 @@ fn initWatchdog(alloc: Allocator, io: std.Io, coordinator: *act_queue.ActCoordin
         const pg_store_ptr = initPGraphStore(alloc, io, config, home_dir);
         const memory_store_ptr = initMemoryStore(alloc, io, config, home_dir);
         const coordinator = act_queue.ActCoordinator.init(alloc);
-        const watchdog = initWatchdog(alloc, io, coordinator, config);
 
         var history = history_mod.History.init(alloc);
         history.drop_thinking = config.drop_thinking_in_history;
@@ -739,7 +668,6 @@ fn initWatchdog(alloc: Allocator, io: std.Io, coordinator: *act_queue.ActCoordin
             .recent_tools = .empty,
             .read_skills = .empty,
             .coordinator = coordinator,
-            .watchdog = watchdog,
             .last_generation_stop = .missing_terminal_event,
             .last_response_validity = .empty,
             .last_agent_decision = .request_continuation,
@@ -804,10 +732,6 @@ fn initWatchdog(alloc: Allocator, io: std.Io, coordinator: *act_queue.ActCoordin
         if (self.extraction_thread) |t| {
             t.join();
             self.extraction_thread = null;
-        }
-        if (self.watchdog) |wd| {
-            wd.deinit();
-            self.watchdog = null;
         }
         self.coordinator.deinit();
         if (self.snapshot_tracker) |*t| {
@@ -1938,75 +1862,6 @@ fn recordSkillLoaded(self: *AgentLoop, tool_name: []const u8, input_json: ?[]con
         }
     }
 
-    /// 1-call LLM consultation invoked by Thread 2 Watchdog on timeout.
-    /// Builds supervisor decision prompt for watchdog timeout evaluation.
-    fn buildTimeoutSupervisorPrompt(alloc: Allocator, ctx: watchdog_mod.DecisionContext) ![]const u8 {
-        // PSEUDOCODE:
-        // 1. Format action description, elapsed time, and output log tail
-        // 2. Append the LLM stream status line (ISSUE-04) so the supervisor can
-        //    tell an actively streaming LLM apart from a silent hang
-        // 3. Return formatted prompt string
-        var prompt_buf = utils.BufWriter.init(alloc);
-        errdefer prompt_buf.deinit();
-        try prompt_buf.print(prompts_mod.watchdog_supervisor_decision_prompt_fmt, .{
-            ctx.act_id,
-            ctx.action_desc,
-            ctx.elapsed_s,
-            ctx.timeout_s,
-            ctx.log_tail.len,
-            ctx.log_tail,
-        });
-        const age_s: f64 = if (ctx.last_chunk_age_ms < 0)
-            0.0
-        else
-            @as(f64, @floatFromInt(@max(@as(i64, 0), ctx.last_chunk_age_ms))) / 1000.0;
-        try prompt_buf.print(
-            "LLM stream status: streaming_active={s}, last_chunk_age_s={d:.1}s, think_bytes={d}, text_bytes={d}, tool_bytes={d}\n",
-            .{
-                if (ctx.streaming_active) "true" else "false",
-                age_s,
-                ctx.stream_think_bytes,
-                ctx.stream_text_bytes,
-                ctx.stream_tool_bytes,
-            },
-        );
-        return prompt_buf.toOwnedSlice();
-    }
-
-    /// Evaluates whether the long-running action is making valid progress (WAIT) or stuck/hung (KILL).
-    pub fn consultLlmOnTimeout(self: *AgentLoop, ctx: watchdog_mod.DecisionContext) watchdog_mod.TimeoutDecision {
-        // PSEUDOCODE:
-        // 1. Initialize arena for prompt construction
-        // 2. Request supervisor evaluation from backend
-        // 3. Fall back to safety wait if request fails
-        // 4. Parse and return timeout decision
-        var arena = std.heap.ArenaAllocator.init(self.alloc);
-        defer arena.deinit();
-        const alloc = arena.allocator();
-
-        const system_prompt = prompts_mod.watchdog_supervisor_system_prompt;
-        const prompt_text = buildTimeoutSupervisorPrompt(alloc, ctx) catch {
-            return .{ .should_kill = false, .extend_seconds = 60 };
-        };
-
-        const blocks = [_]proto.ContentBlock{.{ .text = prompt_text }};
-        const msgs = [_]proto.Message{.{ .role = .user, .content = &blocks }};
-
-        var resp = self.backend.send(system_prompt, &msgs, &[_]proto.ToolDefinition{}, null, null) catch |e| {
-            var fallback = watchdog_mod.TimeoutDecision{ .should_kill = false, .extend_seconds = 30 };
-            const err_msg = std.fmt.bufPrint(&fallback.reason_buf, "LLM decision call failed: {s}, safety wait 30s", .{@errorName(e)}) catch "LLM decision failed";
-            fallback.reason_len = err_msg.len;
-            return fallback;
-        };
-        defer resp.deinit();
-
-        var full_text = utils.BufWriter.init(alloc);
-        for (resp.content.items) |block| {
-            if (block == .text) full_text.writeAll(block.text) catch {};
-        }
-        return parseTimeoutDecision(full_text.list.items);
-    }
-
     /// Requests context summary from LLM for a given prompt, appending conversation history.
     fn requestContextSummary(self: *AgentLoop, act_id: usize, prompt: []const u8) !?[]const u8 {
         // PSEUDOCODE:
@@ -2423,7 +2278,6 @@ const agent_parsing = @import("parsing.zig");
 pub const extractJsCodeBlock = agent_parsing.extractJsCodeBlock;
 pub const convertXmlToolTagsToJs = agent_parsing.convertXmlToolTagsToJs;
 pub const findJsCodeInResponse = agent_parsing.findJsCodeInResponse;
-pub const parseTimeoutDecision = agent_parsing.parseTimeoutDecision;
 pub const subagentRunner = @import("subagent.zig").subagentRunner;
 pub const batchSubagentRunner = @import("subagent.zig").batchSubagentRunner;
 
@@ -2462,7 +2316,7 @@ fn waitManagedChildForTest(
     }
 }
 
-test "watchdog force kill terminates managed foreground process groups" {
+test "force kill escalation terminates managed foreground process groups" {
     if (comptime @import("builtin").os.tag == .windows) return;
 
     defer signals.setInterrupted(false);
@@ -2479,23 +2333,23 @@ test "watchdog force kill terminates managed foreground process groups" {
         child_reaped = true;
     };
 
-    watchdogForceKillHandler();
+    tools_mod.forceKillActiveBash();
     for (0..100) |_| {
         if (completed.load(.acquire) or wait_failed.load(.acquire)) break;
         std.Io.sleep(io, std.Io.Duration.fromMilliseconds(10), .awake) catch {};
     }
-    const terminated_by_watchdog = completed.load(.acquire);
-    if (!terminated_by_watchdog and managed_pid > 0) {
+    const terminated_by_force_kill = completed.load(.acquire);
+    if (!terminated_by_force_kill and managed_pid > 0) {
         _ = process_manager.signalProcessGroup(managed_pid, .KILL);
     }
     waiter.join();
     child_reaped = true;
     process_manager.unregisterProcessGroup(managed_pid);
     try std.testing.expect(!wait_failed.load(.acquire));
-    try std.testing.expect(terminated_by_watchdog);
+    try std.testing.expect(terminated_by_force_kill);
 }
 
-test "watchdog force kill terminates managed background jobs" {
+test "force kill escalation terminates managed background jobs" {
     if (comptime @import("builtin").os.tag == .windows) return;
 
     defer signals.setInterrupted(false);
@@ -2505,7 +2359,7 @@ test "watchdog force kill terminates managed background jobs" {
     defer _ = process_manager.forceKillAllJobs("SIGKILL");
     defer process_manager.deinitGlobal();
 
-    watchdogForceKillHandler();
+    tools_mod.forceKillActiveBash();
 
     var running = true;
     for (0..100) |_| {
@@ -2533,7 +2387,7 @@ test "agent - convertXmlToolTagsToJs" {
     try std.testing.expect(std.mem.indexOf(u8, js.?, "mini.glob") != null);
 }
 
-test "agent - plan watchdog enforcement and procrastination intercept" {
+test "agent - plan enforcement and procrastination intercept" {
     const alloc = std.testing.allocator;
     var cfg: config_mod.Config = undefined;
 
@@ -2568,7 +2422,7 @@ test "agent - plan watchdog enforcement and procrastination intercept" {
     try std.testing.expectEqual(@as(usize, 1), agent.plan.plan_procrastination_count);
     try std.testing.expect(agent.plan.plan_procrastination_count < agent.plan.plan_procrastination_cap);
 
-    // 4. At cap, procrastination trips watchdog intercept
+    // 4. At cap, procrastination trips plan enforcement intercept
     agent.plan.plan_procrastination_count += 1;
     try std.testing.expectEqual(@as(usize, 2), agent.plan.plan_procrastination_count);
     try std.testing.expect(agent.plan.plan_procrastination_count >= agent.plan.plan_procrastination_cap);
@@ -2582,46 +2436,6 @@ test "agent - plan watchdog enforcement and procrastination intercept" {
     try std.testing.expect(plan_integration.PlanState.isPlanOnlyRequest("Lập kế hoạch, không sửa file"));
     try std.testing.expect(plan_integration.PlanState.isPlanOnlyRequest("please provide plan only"));
     try std.testing.expect(!plan_integration.PlanState.isPlanOnlyRequest("hãy sửa bug này và chạy test"));
-}
-
-test "agent - parseTimeoutDecision" {
-    // 1. Explicit WAIT with seconds and reason
-    const text1 =
-        \\DECISION: WAIT 120
-        \\REASON: Long compilation of Zig packages in progress.
-    ;
-    const d1 = parseTimeoutDecision(text1);
-    try std.testing.expect(!d1.should_kill);
-    try std.testing.expectEqual(@as(u32, 120), d1.extend_seconds);
-    try std.testing.expectEqualStrings("Long compilation of Zig packages in progress.", d1.reason());
-
-    // 2. Simple WAIT without explicit seconds (defaults to 60)
-    const text2 =
-        \\WAIT
-        \\REASON: npm install downloading tarballs.
-    ;
-    const d2 = parseTimeoutDecision(text2);
-    try std.testing.expect(!d2.should_kill);
-    try std.testing.expectEqual(@as(u32, 60), d2.extend_seconds);
-    try std.testing.expectEqualStrings("npm install downloading tarballs.", d2.reason());
-
-    // 3. Explicit KILL
-    const text3 =
-        \\DECISION: KILL
-        \\REASON: Process is hung waiting on stdin.
-    ;
-    const d3 = parseTimeoutDecision(text3);
-    try std.testing.expect(d3.should_kill);
-    try std.testing.expectEqualStrings("Process is hung waiting on stdin.", d3.reason());
-
-    // 4. Markdown formatted decision
-    const text4 =
-        \\**DECISION**: `KILL`
-        \\**REASON**: Deadlock detected in worker process.
-    ;
-    const d4 = parseTimeoutDecision(text4);
-    try std.testing.expect(d4.should_kill);
-    try std.testing.expect(std.mem.indexOf(u8, d4.reason(), "Deadlock detected") != null);
 }
 
 test "agent - skillNameFromSkillPath" {

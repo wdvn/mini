@@ -12,6 +12,8 @@ const json = @import("../core/json.zig");
 const main = @import("../main.zig");
 const signals_mod = @import("../core/signals.zig");
 const process_manager = @import("../runtime/process_manager.zig");
+const builtin = @import("builtin");
+const tool_timeout = @import("../core/tool_timeout.zig");
 
 /// Maximum default subagent depth allowed to prevent infinite recursion.
 pub const DEFAULT_MAX_SUBAGENT_DEPTH: usize = 2;
@@ -117,6 +119,58 @@ fn resolveSubagentTask(alloc: Allocator, input_json: []const u8) !?[]u8 {
         (try json.findStringOwned(alloc, input_json, "description"));
 }
 
+/// Read one chunk from `file` with a short bounded wait so a silent child
+/// cannot block the caller forever past the tool deadline. Unlike
+/// `File.readStreaming` (uncancellable on std.Io.Threaded), this polls
+/// the fd in short slices then reads only when ready: returns 0 on timeout
+/// slice expiry (caller re-checks cancel at loop top), `n>0` on data, and
+/// 0 on EOF/error only when the reader finished. `should_stop` is polled
+/// every slice so deadline/user-interrupt breaks the loop promptly.
+pub fn pollSlice(pipe: std.Io.File, timeout_ms: i32) !usize {
+    if (builtin.os.tag == .windows) return error.Unsupported;
+    var fds = [_]std.posix.pollfd{.{
+        .fd = pipe.handle,
+        .events = std.posix.POLL.IN,
+        .revents = 0,
+    }};
+    const n = try std.posix.poll(&fds, timeout_ms);
+    if (n == 0) return 0;
+    if ((fds[0].revents & std.posix.POLL.IN) != 0) return 1;
+    if ((fds[0].revents & (std.posix.POLL.HUP | std.posix.POLL.ERR)) != 0) return 1;
+    return 0;
+}
+
+/// Bounded-wait chunk read: polls `pipe` in 100ms slices until data is
+/// ready, EOF/error, or `should_stop()` reports true. `should_stop` is a
+/// comptime-known predicate type so callers can pass either the thread-local
+/// budget check (subagent) or the worker-context expiry check (batch).
+pub fn readChunkBounded(
+    pipe: std.Io.File,
+    io: std.Io,
+    buf: []u8,
+    ctx: anytype,
+    comptime shouldStop: *const fn (@TypeOf(ctx)) bool,
+) usize {
+    if (builtin.os.tag == .windows) {
+        // Windows: poll is unsupported; fall back to blocking read (deadline
+        // still enforced by the registry envelope after return).
+        return pipe.readStreaming(io, &.{buf}) catch 0;
+    }
+    while (!shouldStop(ctx)) {
+        const ready = pollSlice(pipe, 100) catch return 0;
+        if (ready == 0) continue;
+        return pipe.readStreaming(io, &.{buf}) catch 0;
+    }
+    return 0;
+}
+
+/// Thread-local budget predicate for the subagent drains (parent thread
+/// shares the registry-installed Ctx with the handler).
+pub const NoCtx = struct {};
+pub fn subagentStop(_: NoCtx) bool {
+    return tool_timeout.isCancelled() or signals_mod.isInterrupted();
+}
+
 fn drainChildPipes(io: std.Io, alloc: Allocator, child: *std.process.Child, stdout_buf: *std.ArrayListUnmanaged(u8), stderr_buf: *std.ArrayListUnmanaged(u8)) void {
     // PSEUDOCODE: Concurrently drain stderr in background thread while reading stdout in main thread.
     const stderr_thread = if (child.stderr) |err_pipe|
@@ -174,6 +228,12 @@ pub fn executeTool(alloc: Allocator, io: std.Io, input_json: []const u8) ![]u8 {
     defer stderr_buf.deinit(alloc);
 
     drainChildPipes(io, alloc, &child, &stdout_buf, &stderr_buf);
+    const timed_out = tool_timeout.isCancelled() and !signals_mod.isInterrupted();
+    if (timed_out and managed_pid > 0) {
+        _ = process_manager.signalProcessGroup(managed_pid, .TERM);
+        std.Io.sleep(io, std.Io.Duration.fromMilliseconds(200), .awake) catch {};
+        _ = process_manager.signalProcessGroup(managed_pid, .KILL);
+    }
     // Close the child's owned pipe fds on the owning thread BEFORE child.wait,
     // so the stdlib's childCleanupPosix will not re-close an already-released
     // fd (a double close trips std.Io.Threaded's use-after-free detector and
@@ -184,6 +244,10 @@ pub fn executeTool(alloc: Allocator, io: std.Io, input_json: []const u8) ![]u8 {
         return e;
     };
     process_manager.unregisterProcessGroup(managed_pid);
+    if (timed_out) {
+        const budget_ms: u64 = if (tool_timeout.currentDeadline()) |d| d.budget_ms else tool_timeout.Kind.subagent.defaultMs();
+        return tool_timeout.formatTimeoutError(alloc, "invoke_subagent", budget_ms);
+    }
     return formatSubagentResult(alloc, term, stdout_buf.items, stderr_buf.items);
 }
 
@@ -196,8 +260,9 @@ pub fn executeTool(alloc: Allocator, io: std.Io, input_json: []const u8) ![]u8 {
 pub fn drainInto(io: std.Io, alloc: Allocator, pipe: std.Io.File, buf: *std.ArrayListUnmanaged(u8), cap: usize) void {
     var stored: usize = 0;
     while (true) {
+        if (tool_timeout.isCancelled() or signals_mod.isInterrupted()) break;
         var chunk: [4096]u8 = undefined;
-        const n = pipe.readStreaming(io, &.{&chunk}) catch break;
+        const n = readChunkBounded(pipe, io, &chunk, NoCtx{}, &subagentStop);
         if (n == 0) break;
         const take = if (cap == 0) n else @min(cap - stored, n);
         if (take > 0) {
@@ -215,8 +280,9 @@ fn drainAndStream(io: std.Io, pipe: std.Io.File, buf: *std.ArrayListUnmanaged(u8
     var stored: usize = 0;
 
     while (true) {
+        if (tool_timeout.isCancelled() or signals_mod.isInterrupted()) break;
         var chunk: [4096]u8 = undefined;
-        const n = pipe.readStreaming(io, &.{&chunk}) catch break;
+        const n = readChunkBounded(pipe, io, &chunk, NoCtx{}, &subagentStop);
         if (n == 0) break;
 
         // Keep buffer bounded up to MAX_OUTPUT; remainder still drained so child doesn't block.

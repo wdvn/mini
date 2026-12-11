@@ -27,7 +27,7 @@ pub const ActEventType = enum {
     act_completed,
     act_failed,
     /// Act ended without a result: cancelled by the user (Ctrl+C) or killed by
-    /// the watchdog. Distinct from `act_failed` (an *error* was classified) and
+    /// an aborted act. Distinct from `act_failed` (an *error* was classified) and
     /// from `act_completed` (the act produced a result).
     ///
     /// Without this, every interrupted act left its `act_started` with no
@@ -179,6 +179,9 @@ pub const ToolCallRecord = struct {
     ok: bool,
     /// Wall-clock duration measured around the tool dispatch.
     dur_ms: u64,
+    /// Resolved per-tool timeout budget in ms (0 = unknown). Lets operators
+    /// prove which estimate/fallback governed a live call.
+    budget_ms: u64 = 0,
 };
 
 pub const ActEvent = struct {
@@ -982,7 +985,7 @@ test "recordToolCompleted stores name, ok, dur_ms and seq" {
     var j = try ActJournal.init(alloc, io, path);
     defer j.deinit();
 
-    j.recordToolCompleted(io, 3, .{ .seq = 0, .name = "bash", .ok = true, .dur_ms = 250 });
+    j.recordToolCompleted(io, 3, .{ .seq = 0, .name = "bash", .ok = true, .dur_ms = 250, .budget_ms = 600_000 });
     j.recordToolCompleted(io, 3, .{ .seq = 1, .name = "file_edit", .ok = false, .dur_ms = 7 });
 
     const content = try readWholeFile(alloc, io, path);
@@ -993,5 +996,6 @@ test "recordToolCompleted stores name, ok, dur_ms and seq" {
     try std.testing.expect(std.mem.indexOf(u8, content, "\"ok\":true") != null);
     try std.testing.expect(std.mem.indexOf(u8, content, "\"ok\":false") != null);
     try std.testing.expect(std.mem.indexOf(u8, content, "\"dur_ms\":250") != null);
+    try std.testing.expect(std.mem.indexOf(u8, content, "\"budget_ms\":600000") != null);
     try std.testing.expect(std.mem.indexOf(u8, content, "\"seq\":1") != null);
 }

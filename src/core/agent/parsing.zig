@@ -1,13 +1,12 @@
 //! Response/text parsing utilities for the agent loop.
 //! Extracted from agent.zig: JS code-block extraction, XML tool-tag
-//! conversion, and watchdog timeout decision parsing.
+//! conversion.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const proto = @import("../protocol.zig");
 const json_mod = @import("../json.zig");
 const utils = @import("../utils.zig");
-const watchdog_mod = @import("../watchdog.zig");
 
 pub fn extractJsCodeBlock(alloc: Allocator, text: []const u8) ?[]const u8 {
     var search_idx: usize = 0;
@@ -169,93 +168,4 @@ pub fn findJsCodeInResponse(alloc: Allocator, response: *const proto.Response) ?
         }
     }
     return null;
-}
-
-fn parseWaitSeconds(line: []const u8) ?u32 {
-    // PSEUDOCODE: Extract optional numeric seconds following "WAIT" in line.
-    var word_it = std.mem.tokenizeAny(u8, line, " :,\t*#_`");
-    while (word_it.next()) |w| {
-        if (!std.ascii.eqlIgnoreCase(w, "wait")) continue;
-        const num_str = word_it.next() orelse break;
-        const digits_end = for (num_str, 0..) |c, i| {
-            if (c < '0' or c > '9') break i;
-        } else num_str.len;
-        if (digits_end > 0) {
-            if (std.fmt.parseInt(u32, num_str[0..digits_end], 10)) |secs| {
-                return std.math.clamp(secs, 10, 300);
-            } else |_| {}
-        }
-        break;
-    }
-    return null;
-}
-
-fn extractReasonFromLine(line: []const u8, decision: *watchdog_mod.TimeoutDecision) bool {
-    // PSEUDOCODE: If line contains "REASON:" or decision reason is empty, store in reason_buf.
-    if (std.ascii.startsWithIgnoreCase(line, "REASON:") or std.ascii.startsWithIgnoreCase(line, "REASON :")) {
-        const colon_idx = std.mem.indexOfScalar(u8, line, ':') orelse 0;
-        const r = std.mem.trim(u8, line[colon_idx + 1 ..], " \t*#_`");
-        const copy_len = @min(r.len, decision.reason_buf.len);
-        @memcpy(decision.reason_buf[0..copy_len], r[0..copy_len]);
-        decision.reason_len = copy_len;
-        return true;
-    } else if (decision.reason_len == 0) {
-        const copy_len = @min(line.len, decision.reason_buf.len);
-        @memcpy(decision.reason_buf[0..copy_len], line[0..copy_len]);
-        decision.reason_len = copy_len;
-    }
-    return false;
-}
-
-fn parseDecisionLine(line: []const u8, decision: *watchdog_mod.TimeoutDecision) bool {
-    // PSEUDOCODE: Check for KILL or WAIT decisions in line. Return true if decision found.
-    if (std.ascii.indexOfIgnoreCase(line, "KILL") != null) {
-        if (std.ascii.indexOfIgnoreCase(line, "NOT KILL") == null and
-            std.ascii.indexOfIgnoreCase(line, "DON'T KILL") == null and
-            std.ascii.indexOfIgnoreCase(line, "DONT KILL") == null)
-        {
-            decision.should_kill = true;
-            return true;
-        }
-    }
-    if (std.ascii.indexOfIgnoreCase(line, "WAIT") != null) {
-        decision.should_kill = false;
-        if (parseWaitSeconds(line)) |secs| decision.extend_seconds = secs;
-        return true;
-    }
-    return false;
-}
-
-/// Parses LLM response into a structured TimeoutDecision.
-pub fn parseTimeoutDecision(text: []const u8) watchdog_mod.TimeoutDecision {
-    // PSEUDOCODE:
-    // 1. Iterate lines looking for decision (KILL/WAIT) then reason.
-    // 2. Fall back to default reason if none provided.
-    var decision = watchdog_mod.TimeoutDecision{
-        .should_kill = false,
-        .extend_seconds = 60,
-    };
-    var line_it = std.mem.splitScalar(u8, text, '\n');
-    var found_decision = false;
-
-    while (line_it.next()) |raw_line| {
-        const line = std.mem.trim(u8, raw_line, " \r\t*#_`");
-        if (line.len == 0) continue;
-
-        if (!found_decision) {
-            found_decision = parseDecisionLine(line, &decision);
-            if (found_decision) continue;
-        }
-
-        if (extractReasonFromLine(line, &decision)) break;
-    }
-
-    if (decision.reason_len == 0) {
-        const default_reason = if (decision.should_kill) "Action declared hung by LLM supervisor" else "Action granted extended execution time by LLM supervisor";
-        const copy_len = @min(default_reason.len, decision.reason_buf.len);
-        @memcpy(decision.reason_buf[0..copy_len], default_reason[0..copy_len]);
-        decision.reason_len = copy_len;
-    }
-
-    return decision;
 }

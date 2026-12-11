@@ -284,7 +284,7 @@ pub fn resolveReasoningAndMediaSettings(env_map: *const std.process.Environ.Map,
     };
 }
 
-pub const PlanningAndWatchdogSettings = struct {
+pub const PlanningSettings = struct {
     enable_structured_planning: bool,
     plan_drift_detection: bool,
     plan_max_steps: usize,
@@ -295,17 +295,11 @@ pub const PlanningAndWatchdogSettings = struct {
     post_compact_reinject: bool,
     plan_subagent_dispatch: bool,
     plan_review_gate: bool,
-    act_timeout_secs: u32,
-    watchdog_tracking_s: u32,
-    watchdog_recap_interval: usize,
-    watchdog_interval_ms: u32,
+    tool_timeout_default_ms: u32,
 };
 
-pub fn resolvePlanningAndWatchdogSettings(env_map: *const std.process.Environ.Map) PlanningAndWatchdogSettings {
-    const act_to: u32 = blk: {
-        const s = env_map.get("MINI_ACT_TIMEOUT_SECS") orelse env_map.get("MINI_ACT_TIMEOUT") orelse break :blk 120;
-        break :blk std.fmt.parseInt(u32, s, 10) catch 120;
-    };
+pub fn resolvePlanningSettings(env_map: *const std.process.Environ.Map) PlanningSettings {
+    const tool_to: u32 = if (env_map.get("MINI_TOOL_TIMEOUT_DEFAULT_MS")) |s| std.fmt.parseInt(u32, s, 10) catch 0 else 0;
     return .{
         .enable_structured_planning = if (env_map.get("MINI_ENABLE_STRUCTURED_PLANNING")) |v| std.mem.eql(u8, v, "1") or std.mem.eql(u8, v, "true") else true,
         .plan_drift_detection = if (env_map.get("MINI_PLAN_DRIFT_DETECTION")) |v| std.mem.eql(u8, v, "1") or std.mem.eql(u8, v, "true") else true,
@@ -317,10 +311,7 @@ pub fn resolvePlanningAndWatchdogSettings(env_map: *const std.process.Environ.Ma
         .post_compact_reinject = if (env_map.get("MINI_POST_COMPACT_REINJECT")) |v| std.mem.eql(u8, v, "1") or std.mem.eql(u8, v, "true") else true,
         .plan_subagent_dispatch = if (env_map.get("MINI_PLAN_SUBAGENT_DISPATCH")) |v| std.mem.eql(u8, v, "1") or std.mem.eql(u8, v, "true") else false,
         .plan_review_gate = if (env_map.get("MINI_PLAN_REVIEW_GATE")) |v| std.mem.eql(u8, v, "1") or std.mem.eql(u8, v, "true") else false,
-        .act_timeout_secs = act_to,
-        .watchdog_tracking_s = if (env_map.get("MINI_WATCHDOG_TRACKING_S")) |s| std.fmt.parseInt(u32, s, 10) catch 10 else 10,
-        .watchdog_recap_interval = if (env_map.get("MINI_WATCHDOG_RECAP_INTERVAL")) |s| std.fmt.parseInt(usize, s, 10) catch 10 else 10,
-        .watchdog_interval_ms = if (env_map.get("MINI_WATCHDOG_INTERVAL_MS")) |s| std.fmt.parseInt(u32, s, 10) catch 200 else 200,
+        .tool_timeout_default_ms = tool_to,
     };
 }
 
@@ -440,7 +431,7 @@ pub fn applyLoopAndSessionToConfig(
 pub fn applyReasoningMediaPlanningToConfig(
     cfg: *Config,
     r: *const ReasoningAndMediaSettings,
-    p: *const PlanningAndWatchdogSettings,
+    p: *const PlanningSettings,
 ) void {
     cfg.reasoning_effort = r.reasoning_effort;
     cfg.reasoning_max_effort = r.reasoning_max_effort;
@@ -455,10 +446,7 @@ pub fn applyReasoningMediaPlanningToConfig(
     cfg.image_input_enabled = r.image_input_enabled;
     cfg.image_input_max_per_turn = r.image_input_max_per_turn;
     cfg.image_input_max_bytes = r.image_input_max_bytes;
-    cfg.act_timeout_secs = p.act_timeout_secs;
-    cfg.watchdog_tracking_interval_s = p.watchdog_tracking_s;
-    cfg.watchdog_recap_interval = p.watchdog_recap_interval;
-    cfg.watchdog_interval_ms = p.watchdog_interval_ms;
+    cfg.tool_timeout_default_ms = p.tool_timeout_default_ms;
     cfg.enable_structured_planning = p.enable_structured_planning;
     cfg.plan_drift_detection = p.plan_drift_detection;
     cfg.plan_max_steps = p.plan_max_steps;
@@ -476,14 +464,14 @@ pub fn applyReasoningMediaPlanningToConfig(
 pub fn load(alloc: Allocator, env_map: *const std.process.Environ.Map, io: std.Io) !Config {
     // PSEUDOCODE:
     // 1. Resolve backend settings
-    // 2. Resolve MemAct, loop, reasoning/media, and planning/watchdog settings
+    // 2. Resolve MemAct, loop, reasoning/media, and planning settings
     // 3. Load system prompt with workspace and rules
     // 4. Print diagnostics and populate Config via modular setters
     const b = try resolveBackendSettings(env_map);
     const m = resolveMemActSettings(env_map, b.openai_url, b.anthropic_key);
     const l = resolveLoopAndExecutionSettings(env_map);
     const r = resolveReasoningAndMediaSettings(env_map, b.openai_provider_key);
-    const p = resolvePlanningAndWatchdogSettings(env_map);
+    const p = resolvePlanningSettings(env_map);
     const sp_result = workspace.loadSystemPrompt(alloc, env_map, io);
 
     printConfigDiagnostics(env_map, &b, &m, &r);

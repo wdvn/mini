@@ -2,7 +2,7 @@
 //!
 //! Manages in-process CodeAct JavaScript virtual machine:
 //!   - Sandbox Isolation & Resource Limits (128MB RAM, 1MB Stack)
-//!   - Heartbeat Activity Watchdog (catches CPU Infinite Loops > 5s burst time, automatically extended on I/O)
+//!   - Per-tool-call timeout: interrupt handler also fires when the enclosing tool deadline expires (plus a 5s CPU-burst guard, extended on I/O)
 //!   - Output Buffer Capture (console.log redirected to 64KB buffer with head-truncation)
 //!   - Stack Trace & Detailed Error Extraction for Self-Correction Loops
 
@@ -11,6 +11,7 @@ const Allocator = std.mem.Allocator;
 const utils = @import("../core/utils.zig");
 const main = @import("../main.zig");
 const hooks = @import("../core/hooks.zig");
+const tool_timeout = @import("../core/tool_timeout.zig");
 
 pub const c = @cImport({
     @cInclude("quickjs.h");
@@ -152,18 +153,18 @@ pub const Engine = struct {
         self.alloc.destroy(self);
     }
 
-    /// Extend watchdog on I/O or output activity
+    /// Extend the CPU-burst guard on I/O or output activity
     pub fn renewActivity(self: *Engine) void {
         self.last_activity_time = utils.milliTimestamp();
     }
 
-    /// Pause watchdog while awaiting interactive user prompt
-    pub fn pauseWatchdog(self: *Engine) void {
+    /// Pause the CPU-burst guard while awaiting interactive user prompt
+    pub fn pauseBurstGuard(self: *Engine) void {
         self.is_paused = true;
     }
 
-    /// Resume watchdog after user completes input
-    pub fn resumeWatchdog(self: *Engine) void {
+    /// Resume the CPU-burst guard after user completes input
+    pub fn resumeBurstGuard(self: *Engine) void {
         self.renewActivity();
         self.is_paused = false;
     }
@@ -194,6 +195,9 @@ pub const Engine = struct {
         _ = rt;
         const self: *Engine = @ptrCast(@alignCast(opaque_ptr orelse return 0));
         if (self.is_interrupted) return 1;
+        // Per-tool-call wall-clock deadline (registry/codeact budget): stop
+        // even I/O-active scripts once the call budget is exhausted.
+        if (tool_timeout.isCancelled()) return 1;
         if (self.is_paused) return 0;
 
         const now = utils.milliTimestamp();

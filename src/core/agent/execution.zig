@@ -294,7 +294,7 @@ fn postProcessToolResult(
     if (!is_err) {
         self.plan.loop_plan_retries = 0;
         self.plan.plan_execution_pending = false;
-        self.plan.plan_watchdog_retries = 0;
+        self.plan.plan_enforce_retries = 0;
         if (!loop_monitor.isExploratoryToolCall(tu.name, tu.input_json)) {
             if (try trackPlanToolExecution(self, act_id, tu)) |adv| {
                 try allocated_strings.append(self.alloc, adv);
@@ -336,6 +336,7 @@ pub fn executeSingleTool(
     }
 
     var is_err = false;
+    var budget_ms: u64 = 0;
     // Promoting the invoked tool keeps its schema visible for the
     // following acts even when the model calls a deferred tool directly
     // (no tool_search round-trip). Grow-only, so the cache prefix is safe.
@@ -347,6 +348,7 @@ pub fn executeSingleTool(
             any_tool_err.* = true;
             break :blk try std.fmt.allocPrint(self.alloc, "Tool error: {s}", .{@errorName(e)});
         };
+        budget_ms = exec_out.budget_ms;
         is_err = exec_out.is_error;
         if (is_err) any_tool_err.* = true;
         break :blk exec_out.output;
@@ -373,6 +375,7 @@ pub fn executeSingleTool(
             .name = tu.name,
             .ok = !is_err,
             .dur_ms = dur_ms,
+            .budget_ms = budget_ms,
         });
     }
     return dur_ms;

@@ -1,12 +1,8 @@
-//! act_queue.zig — 3-Thread Act Coordinator & State Monitor.
+//! act_queue.zig — Act Coordinator & State Monitor.
 //!
-//! Provides thread-safe coordination and state observation between:
-//! - Thread 1: REPL Chat (Main Thread)
-//! - Thread 2: Watchdog Monitor (Timeout Guardian & 3-Act Trajectory Recap)
-//! - Thread 3: Act Executor (Worker Thread)
-//!
-//! Replaces legacy multi-worker/priority queue bloat with a lean,
-//! thread-safe coordinator tailored for single-turn code-centric execution.
+//! Thread-safe status/log/stream observation shared by the REPL (main
+//! thread) and the act executor (worker thread). Per-tool-call timeouts
+//! live in `tool_timeout.zig`; this coordinator only records state.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -43,7 +39,7 @@ pub const ActStatus = enum {
     }
 };
 
-/// Snapshot of the running act's status, inspected by Thread 2 (Watchdog).
+/// Snapshot of the running act's status (UI/journal observation).
 pub const ActMonitorState = struct {
     act_id: usize = 0,
     status: ActStatus = .idle,
@@ -51,11 +47,9 @@ pub const ActMonitorState = struct {
     action_desc_len: usize = 0,
     act_start_ms: i64 = 0,
     last_heartbeat_ms: i64 = 0,
-    last_reported_10s: u32 = 0,
     completed_acts: usize = 0,
-    is_timed_out: bool = false,
     /// Monotonic byte counter of execution output appended this act.
-    /// Used by Watchdog to detect whether the act is still producing output.
+    /// (diagnostics only)
     act_log_total: usize = 0,
 
     pub fn getActionDesc(self: *const ActMonitorState) []const u8 {
@@ -91,17 +85,8 @@ pub const ToolRecord = struct {
 // Act Coordinator
 // ---------------------------------------------------------------------------
 
-/// Who decided to terminate an act on the watchdog timeout path (#73).
-pub const WatchdogKillCause = enum {
-    /// Hard infrastructure/wall-clock timeout with no supervisor LLM consultation.
-    hard_timeout,
-    /// Supervisor LLM explicitly evaluated the act and returned KILL.
-    supervisor_kill,
-    /// Supervisor LLM requested WAIT, but the per-act extension cap was exhausted.
-    extension_limit,
-};
 
-/// Coordinates turn lifecycle and shared state across the 3 threads.
+/// Coordinates turn lifecycle and shared state across threads.
 pub const ActCoordinator = struct {
     pub const MAX_TRAJECTORY: usize = 32;
     /// Capacity of the bounded per-act execution log tail (8 KB).
@@ -118,22 +103,13 @@ pub const ActCoordinator = struct {
     trajectory_len: usize = 0,
     trajectory_head: usize = 0,
 
-    // Watchdog recap advisory queue
-    pending_recap_advisory: ?[]u8 = null,
-
-    // Bounded per-act execution log ring buffer (Thread 3 writes, Thread 2 reads on timeout).
+    // Bounded per-act execution log ring buffer (executor writes, UI reads).
     act_log: [ACT_LOG_CAP]u8 = undefined,
     act_log_len: usize = 0,
     act_log_truncated: bool = false,
 
-    // Timeout intervention context (populated by Watchdog on timeout,
-    // consumed by Thread 3 to ask the model how to proceed).
-    pending_timeout_context: ?[]u8 = null,
-    /// Typed cause of the pending watchdog termination (#73).
-    pending_timeout_cause: WatchdogKillCause = .hard_timeout,
-
     // LLM streaming progress (ISSUE-04). Written lock-free by the streaming
-    // thread, read by Thread 2 (Watchdog) to distinguish "zero output" from
+    // thread; observed for status/diagnostics.
     // "actively streaming".
     last_stream_chunk_ms: std.atomic.Value(i64) = std.atomic.Value(i64).init(0),
     stream_think_bytes: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
@@ -153,17 +129,6 @@ pub const ActCoordinator = struct {
     }
 
     pub fn deinit(self: *ActCoordinator) void {
-        self.lock();
-        if (self.pending_recap_advisory) |adv| {
-            self.alloc.free(adv);
-            self.pending_recap_advisory = null;
-        }
-        if (self.pending_timeout_context) |ctx| {
-            self.alloc.free(ctx);
-            self.pending_timeout_context = null;
-        }
-        self.pending_timeout_cause = .hard_timeout;
-        self.unlock();
         self.alloc.destroy(self);
     }
 
@@ -187,9 +152,7 @@ pub const ActCoordinator = struct {
         self.state.action_desc_len = 0;
         self.state.act_start_ms = utils.milliTimestamp();
         self.state.last_heartbeat_ms = self.state.act_start_ms;
-        self.state.last_reported_10s = 0;
         self.state.completed_acts = 0;
-        self.state.is_timed_out = false;
         self.state.act_log_total = 0;
 
         // Reset LLM streaming progress for the new act (ISSUE-04).
@@ -203,25 +166,8 @@ pub const ActCoordinator = struct {
         self.act_log_len = 0;
         self.act_log_truncated = false;
 
-        if (self.pending_recap_advisory) |adv| {
-            self.alloc.free(adv);
-            self.pending_recap_advisory = null;
-        }
-
-        // Drain watchdog state left over from an aborted previous turn (#30).
-        //
-        // A watchdog KILL sets `pending_timeout_context` and `signals.interrupted`
-        // and expects `handleInterruptedActError` to consume them. When the turn
-        // dies *before* reaching that handler (crash, hard kill, an error path
-        // that unwinds straight out of the act loop), both survive into the next
-        // turn: the reason string is then injected as a `[System Event]` on top
-        // of an act the new turn never took, and the stale interrupt flag aborts
-        // the new act immediately (observed 26x across 5 session files).
-        if (self.pending_timeout_context) |ctx| {
-            self.alloc.free(ctx);
-            self.pending_timeout_context = null;
-        }
-        self.pending_timeout_cause = .hard_timeout;
+        // Drain a stale interrupt flag left over from an aborted previous turn (#30):
+        // if it survived, the new act would die immediately.
         signals.setInterrupted(false);
 
         self.turn_active.store(true, .seq_cst);
@@ -237,7 +183,6 @@ pub const ActCoordinator = struct {
         if (self.state.act_id != act_id) {
             self.state.act_id = act_id;
             self.state.act_start_ms = now;
-            self.state.last_reported_10s = 0;
             // Stream progress belongs to the previous act — reset it (ISSUE-04).
             self.last_stream_chunk_ms.store(0, .seq_cst);
             self.stream_think_bytes.store(0, .seq_cst);
@@ -292,10 +237,10 @@ pub const ActCoordinator = struct {
 
     /// Record an LLM stream delta (think/text/tool_call) for the active act.
     /// Called from the streaming decode path (Thread 3 / backend) so the
-    /// Watchdog can tell an actively streaming LLM apart from a silent hang.
+    /// Record that an LLM stream chunk arrived (status/diagnostics).
     pub fn recordStreamProgress(self: *ActCoordinator, kind: StreamKind, bytes: usize, snippet: []const u8) void {
         // PSEUDOCODE (ISSUE-04):
-        // 1. Timestamp the chunk (release-store) so the Watchdog sees a fresh
+        // 1. Timestamp the chunk (release-store) so observers see a fresh
         //    last_chunk_ms as soon as the byte counter becomes visible.
         // 2. Bump the matching per-kind byte counter (monotonic add).
         // 3. Forward a bounded snippet to the act log tail (or renew the
@@ -318,7 +263,7 @@ pub const ActCoordinator = struct {
     pub fn getStreamProgress(self: *const ActCoordinator) StreamProgress {
         // PSEUDOCODE (ISSUE-04):
         // 1. Acquire-load each atomic counter independently.
-        // 2. Return as a plain struct so the Watchdog can reason without locks.
+        // 2. Return as a plain struct for lock-free observation.
         return .{
             .last_chunk_ms = self.last_stream_chunk_ms.load(.acquire),
             .think_bytes = self.stream_think_bytes.load(.monotonic),
@@ -327,7 +272,7 @@ pub const ActCoordinator = struct {
         };
     }
 
-    /// Copy the per-act log tail into `out` (Thread 2 Watchdog reads on timeout).
+    /// Copy the per-act log tail into `out`.
     /// Returns the copied slice and whether the log was truncated.
     pub fn getActLogTail(self: *ActCoordinator, out: []u8) struct { data: []u8, truncated: bool } {
         self.lock();
@@ -382,87 +327,8 @@ pub const ActCoordinator = struct {
         self.turn_completed.store(true, .seq_cst);
     }
 
-    /// Flag timeout intervention by Watchdog (Thread 2).
-    pub fn setTimedOut(self: *ActCoordinator, timed_out: bool) void {
-        self.lock();
-        defer self.unlock();
-        self.state.is_timed_out = timed_out;
-    }
 
-    /// Check if current act timed out.
-    pub fn isTimedOut(self: *ActCoordinator) bool {
-        self.lock();
-        defer self.unlock();
-        return self.state.is_timed_out;
-    }
-
-    /// Thread 2 (Watchdog) updates the 10s reporting milestone.
-    pub fn updateLastReported10s(self: *ActCoordinator, bucket: u32) void {
-        self.lock();
-        defer self.unlock();
-        self.state.last_reported_10s = bucket;
-    }
-
-    /// Store a Watchdog 3-act recap advisory to be injected into the next act.
-    pub fn setPendingRecapAdvisory(self: *ActCoordinator, advisory: []const u8) !void {
-        self.lock();
-        defer self.unlock();
-
-        if (self.pending_recap_advisory) |old| {
-            self.alloc.free(old);
-        }
-        self.pending_recap_advisory = try self.alloc.dupe(u8, advisory);
-    }
-
-    /// Thread 3 (Act Executor) consumes any pending recap advisory before starting an act.
-    pub fn popPendingRecapAdvisory(self: *ActCoordinator) ?[]u8 {
-        self.lock();
-        defer self.unlock();
-
-        const adv = self.pending_recap_advisory;
-        self.pending_recap_advisory = null;
-        return adv;
-    }
-
-    /// Store the timeout intervention context (Watchdog -> Thread 3).
-    pub fn setPendingTimeoutContext(self: *ActCoordinator, context: []const u8) !void {
-        self.lock();
-        defer self.unlock();
-
-        if (self.pending_timeout_context) |old| {
-            self.alloc.free(old);
-        }
-        self.pending_timeout_context = try self.alloc.dupe(u8, context);
-    }
-
-    /// Thread 3 consumes the timeout context to consult the model about
-    /// whether the act has finished or should be force-stopped.
-    pub fn popPendingTimeoutContext(self: *ActCoordinator) ?[]u8 {
-        self.lock();
-        defer self.unlock();
-
-        const ctx = self.pending_timeout_context;
-        self.pending_timeout_context = null;
-        return ctx;
-    }
-
-    /// Record the typed actor/cause behind a watchdog kill (#73).
-    pub fn setPendingTimeoutCause(self: *ActCoordinator, cause: WatchdogKillCause) void {
-        self.lock();
-        defer self.unlock();
-        self.pending_timeout_cause = cause;
-    }
-
-    /// Consume and reset the pending watchdog kill cause (#73).
-    pub fn popPendingTimeoutCause(self: *ActCoordinator) WatchdogKillCause {
-        self.lock();
-        defer self.unlock();
-        const cause = self.pending_timeout_cause;
-        self.pending_timeout_cause = .hard_timeout;
-        return cause;
-    }
-
-    /// Get current monitor state snapshot (Thread 2 Watchdog reads this).
+    /// Get current monitor state snapshot.
     pub fn getMonitorState(self: *ActCoordinator) ActMonitorState {
         self.lock();
         defer self.unlock();
@@ -520,45 +386,9 @@ test "ActCoordinator: turn lifecycle and state updates" {
     try std.testing.expectEqualStrings("grep", tools[1].toolName());
 }
 
-test "ActCoordinator: pending recap advisory queue" {
-    const alloc = std.testing.allocator;
-    var coord = ActCoordinator.init(alloc);
-    defer coord.deinit();
-
-    try coord.setPendingRecapAdvisory("[Watchdog Recap]: Checkpoint triggered");
-    const adv_opt = coord.popPendingRecapAdvisory();
-    try std.testing.expect(adv_opt != null);
-    defer alloc.free(adv_opt.?);
-    try std.testing.expectEqualStrings("[Watchdog Recap]: Checkpoint triggered", adv_opt.?);
-
-    // Popping again should yield null
-    try std.testing.expect(coord.popPendingRecapAdvisory() == null);
-}
-
-test "issue30: resetTurn drains a leftover watchdog timeout reason" {
-    // A watchdog KILL stores the reason and expects handleInterruptedActError to
-    // consume it. When the turn dies before reaching that handler, the stale
-    // string used to survive into the next turn and get injected as a
-    // `[System Event]` describing an action the new turn never took.
-    const alloc = std.testing.allocator;
-    var coord = ActCoordinator.init(alloc);
-    defer coord.deinit();
-
-    try coord.setPendingTimeoutContext("The action identifier is empty and produced zero bytes for 120s");
-    // Sanity: the setter works and the value round-trips (pop returns an owned
-    // slice, so it must be freed).
-    const sanity = coord.popPendingTimeoutContext();
-    try std.testing.expect(sanity != null);
-    alloc.free(sanity.?);
-
-    // Re-arm, then simulate the next turn starting without anyone draining it.
-    try coord.setPendingTimeoutContext("stale reason from the previous turn");
-    coord.resetTurn();
-    try std.testing.expect(coord.popPendingTimeoutContext() == null);
-}
 
 test "issue30: resetTurn clears a stale interrupt flag" {
-    // Same failure mode, other half: a watchdog KILL also sets the global
+    // Same failure mode, other half: an aborted act also sets the global
     // interrupt flag. If it survives into the next turn, `renderStepHeader()`
     // returns error.Interrupted immediately and the new act dies before doing
     // anything (observed as "the agent stops mid-turn for no reason").
@@ -577,26 +407,20 @@ test "issue30: resetTurn clears a stale interrupt flag" {
 }
 
 test "issue30: resetTurn still resets the monitoring state it always did" {
-    // Guard against the drain logic accidentally replacing the original resets.
     const alloc = std.testing.allocator;
     var coord = ActCoordinator.init(alloc);
     defer coord.deinit();
 
-    coord.setTimedOut(true);
-    try coord.setPendingTimeoutContext("boom");
-
+    coord.updateStatus(7, .calling_llm, "x");
     coord.resetTurn();
 
     const state = coord.getMonitorState();
     try std.testing.expectEqual(@as(usize, 0), state.completed_acts);
     try std.testing.expectEqual(@as(usize, 0), state.act_id);
-    try std.testing.expect(!state.is_timed_out);
-    try std.testing.expect(coord.popPendingTimeoutContext() == null);
 }
 
 test "ActCoordinator: recordStreamProgress tracks think/text/tool bytes and resets per act" {
-    // ISSUE-04: LLM stream deltas must be observable so the Watchdog never
-    // kills an act that is actively streaming.
+    // ISSUE-04: LLM stream deltas are recorded for status/diagnostics.
     const alloc = std.testing.allocator;
     var coord = ActCoordinator.init(alloc);
     defer coord.deinit();

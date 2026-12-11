@@ -252,7 +252,7 @@ pub const Sink = struct {
             },
             // Plan-methodology events. Three distinct types share `plan_event`;
             // `event_type` is what keeps their counts separable (2.A.6).
-            .plan_phase_changed, .plan_step_verified, .plan_review_outcome, .plan_verification_result, .plan_commit_outcome => {
+            .plan_phase_changed, .plan_step_verified, .plan_review_outcome, .plan_verification_result, .plan_commit_outcome, .plan_looper_decision => {
                 self.writer.planEvent(.{
                     .session_uid = session_uid,
                     .ts_ms = event.timestamp,

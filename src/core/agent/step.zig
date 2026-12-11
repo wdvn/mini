@@ -447,7 +447,6 @@ fn handleCodeActSuccess(loop: *AgentLoop, res: ExecutionResult, dur_ms: u64) !St
         main.stderrPrint("\x1b[32m[ok]\x1b[0m\n", .{});
     }
     loop.js_retry_count = 0;
-    loop.plan.plan_enforce_retries = 0;
     loop.last_act_failed = false;
     loop.last_act_kind = .none;
     loop.consecutive_mutations = 0;
@@ -892,27 +891,6 @@ fn handleResponseRecovery(
     return transition;
 }
 
-fn finalAnswerEnforcementTransition(enforce_action: anytype) proto.ActTransition {
-    // PSEUDOCODE:
-    // 1. Only a valid final-text candidate reaches the enforcement.
-    // 2. Continue-loop remains pending; exhaustion stalls; no-action completes.
-    return switch (enforce_action) {
-        .continue_loop => .{ .next_act = {} },
-        .exit_loop => .{ .stall = .plan_stalled },
-        .no_action => .{ .complete = {} },
-        else => unreachable,
-    };
-}
-
-test "plan enforcement maps exhaustion to stall and no-action to completion" {
-    try std.testing.expect(finalAnswerEnforcementTransition(.continue_loop) == .next_act);
-    try std.testing.expectEqual(
-        proto.StallReason.plan_stalled,
-        finalAnswerEnforcementTransition(.exit_loop).stall,
-    );
-    try std.testing.expect(finalAnswerEnforcementTransition(.no_action) == .complete);
-}
-
 fn handleEndTurnStop(
     loop: *AgentLoop,
     act_id: usize,
@@ -922,99 +900,102 @@ fn handleEndTurnStop(
 ) !StepResult {
     loop.logActDebug(act_id, input_msgs_count, tool_defs, response, null, .{ .exec_type = "none" });
 
-    // Plan completion gate — a harness invariant (only the master
-    // `enable_structured_planning` switch gates it). The session closed
-    // `task_completed` with 1/3 steps done because the only guard was the
-    // flag-gated enforcement below, which also yields to any "recent mutation".
-    // A plan with committed-but-unfinished steps may never close a turn as a
-    // completed task: reject the final answer, re-inject a directive, and keep
-    // going (or stop truthfully as stalled once the block budget is spent).
-    switch (loop.plan.gateFinalAnswer()) {
-        .reinject => {
-            loop.last_agent_decision = .request_continuation;
-            loop.last_step_outcome = .continuation_requested;
+    // End-turn Looper (single authority): ONE decision per text-only turn,
+    // taken from the committed plan snapshot via decideEndTurn ->
+    // looperDecision. There is no second enforcement pass after the gate,
+    // no tool-name mutation heuristic, and no counter a successful tool
+    // call can reset: reinject budget is spent only here, on reinjects.
+    switch (loop.plan.decideEndTurn()) {
+        .allow_final => {
+            loop.last_agent_decision = .deliver_final_answer;
+            loop.last_step_outcome = .final_answer;
+            loop.last_turn_outcome = .completed;
             if (loop.journal) |*j| {
-                var desc_buf: [160]u8 = undefined;
+                var desc_buf: [128]u8 = undefined;
                 const desc = if (loop.plan.current_plan) |*p|
-                    std.fmt.bufPrint(&desc_buf, "plan_id={d} steps={d}/{d} reason=plan_incomplete", .{
-                        p.id, p.completedCount(), p.stepCount(),
-                    }) catch "reason=plan_incomplete"
+                    std.fmt.bufPrint(&desc_buf, "decision=allow_final steps={d}/{d}", .{ p.completedCount(), p.stepCount() }) catch "decision=allow_final"
                 else
-                    "reason=plan_incomplete";
-                j.recordEvent(loop.io, act_id, .plan_final_answer_blocked, desc) catch {};
+                    "decision=allow_final";
+                j.recordEvent(loop.io, act_id, .plan_looper_decision, desc) catch {};
             }
-            if (main.ui_repl.current_renderer) |r| {
-                r.ensureNewline();
-                r.write(" \x1b[33m[plan gate: final answer rejected — plan still has unfinished steps]\x1b[0m\n");
-            } else if (!utils.isSubagent()) {
-                main.stderrPrint(
-                    "\n\x1b[33m[plan gate] ⚠️ Final answer rejected: plan has unfinished steps. Commanding execution of the remaining steps...\x1b[0m\n",
-                    .{},
-                );
+            if (main.ui_repl.current_renderer == null and !utils.isSubagent()) {
+                main.stderrPrint("\n\x1b[92m[agent] ✓ Completed after {d} loops.\x1b[0m\n", .{act_id});
             }
-            if (loop.plan.getFinalAnswerBlockDirective(loop.alloc)) |directive| {
-                defer loop.alloc.free(directive);
-                try loop.history.addUser(directive);
-            }
-            return finalAnswerEnforcementTransition(.continue_loop);
+            return .{ .complete = {} };
         },
-        .stall, .park_awaiting_approval => {
+        .park_awaiting_approval => {
             loop.last_agent_decision = .fail_stalled;
             loop.last_step_outcome = .protocol_failure;
             loop.last_turn_outcome = .stalled;
             // Issue #100 follow-up: a manual-approval `proposed` plan parks
             // IMMEDIATELY as awaiting approval (no reinject budget burned on
-            // an execution order the approval gate itself forbids); the
-            // `.stall` case keeps its diagnostic directive for legacy paths.
-            if (loop.plan.isAwaitingApproval()) {
-                if (loop.plan.getAwaitingApprovalDirective(loop.alloc)) |directive| {
-                    defer loop.alloc.free(directive);
-                    try loop.history.addUser(directive);
-                }
-            }
-            if (loop.journal) |*j| {
-                j.recordEvent(loop.io, act_id, .plan_final_answer_blocked, "reason=action_loop_stalled") catch {};
-            }
-            if (!utils.isSubagent()) {
-                main.stderrPrint(
-                    "\n\x1b[31m[plan gate] ⛔ Plan still incomplete after {d} reinjections — stopping as STALLED, not completed.\x1b[0m\n",
-                    .{plan_integration_mod.final_answer_block_cap},
-                );
-            }
-            return finalAnswerEnforcementTransition(.exit_loop);
-        },
-        .allow => {},
-    }
-
-    const enforce_action = loop.plan.handleEndTurnEnforcement(loop.current_user_request, loop.hasRecentVerifiedMutation());
-    switch (enforce_action) {
-        .continue_loop => {
-            loop.last_agent_decision = .request_continuation;
-            loop.last_step_outcome = .continuation_requested;
-            if (main.ui_repl.current_renderer) |r| {
-                r.ensureNewline();
-                r.write(" \x1b[33m[Plan Enforcement: Plan declared without execution. Enforcing Step 1 execution]\x1b[0m\n");
-            }
-            if (loop.plan.getEnforcementDirective(loop.alloc)) |directive| {
+            // an execution order the approval gate itself forbids).
+            if (loop.plan.getAwaitingApprovalDirective(loop.alloc)) |directive| {
                 defer loop.alloc.free(directive);
                 try loop.history.addUser(directive);
             }
-            return finalAnswerEnforcementTransition(.continue_loop);
+            if (loop.journal) |*j| {
+                j.recordEvent(loop.io, act_id, .plan_final_answer_blocked, "reason=awaiting_approval") catch {};
+            }
+            return .{ .stall = .plan_stalled };
         },
-        .exit_loop => {
+        .stall => |st| {
             loop.last_agent_decision = .fail_stalled;
             loop.last_step_outcome = .protocol_failure;
             loop.last_turn_outcome = .stalled;
-            return finalAnswerEnforcementTransition(.exit_loop);
-        },
-        .no_action => {
-            loop.last_agent_decision = .deliver_final_answer;
-            loop.last_step_outcome = .final_answer;
-            loop.last_turn_outcome = .completed;
-            if (main.ui_repl.current_renderer == null and !utils.isSubagent()) {
-                main.stderrPrint("\n\x1b[92m[agent] ✓ Completed after {d} loops.\x1b[0m\n", .{act_id});
+            if (loop.journal) |*j| {
+                var desc_buf: [128]u8 = undefined;
+                const desc = std.fmt.bufPrint(&desc_buf, "decision=stall steps={d}/{d} reason=reinject_budget_exhausted", .{ st.done, st.total }) catch "decision=stall";
+                j.recordEvent(loop.io, act_id, .plan_looper_decision, desc) catch {};
+                j.recordEvent(loop.io, act_id, .plan_final_answer_blocked, desc) catch {};
             }
-            return finalAnswerEnforcementTransition(.no_action);
+            if (!utils.isSubagent()) {
+                main.stderrPrint("\n\x1b[31m[plan looper] ⛔ Plan incomplete (steps {d}/{d}) after {d} reinjections — stopping as STALLED, not completed.\x1b[0m\n", .{ st.done, st.total, plan_integration_mod.final_answer_block_cap });
+            }
+            return .{ .stall = .plan_stalled };
+        },
+        .none_ready => |nr| {
+            loop.last_agent_decision = .fail_stalled;
+            loop.last_step_outcome = .protocol_failure;
+            loop.last_turn_outcome = .stalled;
+            if (loop.journal) |*j| {
+                var desc_buf: [128]u8 = undefined;
+                const desc = std.fmt.bufPrint(&desc_buf, "decision=none_ready pending={d} steps={d}/{d}", .{ nr.pending, nr.done, nr.total }) catch "decision=none_ready";
+                j.recordEvent(loop.io, act_id, .plan_looper_decision, desc) catch {};
+            }
+            if (!utils.isSubagent()) {
+                main.stderrPrint("\n\x1b[31m[plan looper] ⛔ No ready step (pending={d}, steps {d}/{d}) — dependencies blocked, stopping as STALLED, not completed.\x1b[0m\n", .{ nr.pending, nr.done, nr.total });
+            }
+            return .{ .stall = .plan_stalled };
+        },
+        .reinject => |rj| {
+            loop.last_agent_decision = .request_continuation;
+            loop.last_step_outcome = .continuation_requested;
+            if (loop.journal) |*j| {
+                var desc_buf: [192]u8 = undefined;
+                const desc = if (rj.step_id) |sid|
+                    std.fmt.bufPrint(&desc_buf, "decision=reinject step_id={d} steps={d}/{d} reason=plan_incomplete", .{ sid, rj.done, rj.total }) catch "decision=reinject"
+                else
+                    std.fmt.bufPrint(&desc_buf, "decision=reinject steps={d}/{d} reason=plan_incomplete", .{ rj.done, rj.total }) catch "decision=reinject";
+                j.recordEvent(loop.io, act_id, .plan_looper_decision, desc) catch {};
+                var bbuf: [160]u8 = undefined;
+                const bdesc = if (loop.plan.current_plan) |*p|
+                    std.fmt.bufPrint(&bbuf, "plan_id={d} steps={d}/{d} reason=plan_incomplete", .{ p.id, p.completedCount(), p.stepCount() }) catch "reason=plan_incomplete"
+                else
+                    "reason=plan_incomplete";
+                j.recordEvent(loop.io, act_id, .plan_final_answer_blocked, bdesc) catch {};
+            }
+            if (main.ui_repl.current_renderer) |r| {
+                r.ensureNewline();
+                r.write(" \x1b[33m[plan looper: final answer rejected — continue with the next routed step]\x1b[0m\n");
+            } else if (!utils.isSubagent()) {
+                main.stderrPrint("\n\x1b[33m[plan looper] ⚠️ Final answer rejected: plan has unfinished steps. Continuing with the next routed step...\x1b[0m\n", .{});
+            }
+            if (loop.plan.getFinalAnswerBlockDirective(loop.alloc)) |directive| {
+                defer loop.alloc.free(directive);
+                try loop.history.addUser(directive);
+            }
+            return .{ .next_act = {} };
         },
     }
 }

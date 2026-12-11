@@ -15,7 +15,11 @@
 //!     -> Commit (THE ONLY WRITER of `steps[].status` and `phase`; persists
 //!        via PlanStore; enforces `phase == .complete <=> isFullyDone()`
 //!        at write time)
-//!     -> FinalAnswerGate (in integration.zig; reads the persisted store)
+//!     -> Looper (decideEndTurn in integration.zig delegates here): the ONE
+//!        end-turn authority. It reads the committed snapshot and returns
+//!        allow_final / reinject(routed step) / none_ready / stall / park.
+//!        There is no second end-turn decider after it (the legacy
+//!        enforcement pass and its tool-name mutation heuristic are gone).
 //!
 //! Three invariants:
 //!   1. Complete <=> FullyDone, checked here, not at call sites.
@@ -117,36 +121,74 @@ pub const StepCompletionCandidate = struct {
     evidence_tool: []const u8,
 };
 
-/// Translate a finished tool call into a completion candidate. The routed
-/// active step wins; the legacy current-step index is the fallback so
-/// sequential plans behave as before. A tool that matches no hint is a
-/// journaled no-op (`null`), never a commit.
+/// Translate a finished tool call into a completion candidate. ONLY the
+/// routed active step may be proposed, and only when the tool matches its
+/// declared hint. There is deliberately no legacy `current_step_idx`
+/// fallback: the routed snapshot is the single source of "which step is
+/// running" (the fallback reintroduced the second source of truth the
+/// pipeline exists to remove). A tool matching nothing is a journaled
+/// no-op (`null`), never a commit.
 pub fn proposalFromTool(
     plan: *const Plan,
-    ctx: *const ExecutionContext,
     route: RoutingResult,
     tool_name: []const u8,
 ) ?StepCompletionCandidate {
-    if (switch (route) { .active_step => true, else => false }) {
-        const idx = route.active_step.idx;
-        const step = &plan.steps.items[idx];
-        if (step.tool_hint) |hint| {
-            if (std.mem.eql(u8, tool_name, hint)) {
-                return .{ .step_idx = idx, .step_id = step.id, .evidence_tool = tool_name };
-            }
-        }
-    }
-    if (ctx.current_step_idx < plan.stepCount()) {
-        const step = &plan.steps.items[ctx.current_step_idx];
-        if (step.status != .completed and step.status != .skipped) {
-            if (step.tool_hint) |hint| {
-                if (std.mem.eql(u8, tool_name, hint)) {
-                    return .{ .step_idx = ctx.current_step_idx, .step_id = step.id, .evidence_tool = tool_name };
-                }
-            }
-        }
-    }
-    return null;
+    const idx = switch (route) {
+        .active_step => |a| a.idx,
+        else => return null,
+    };
+    const step = &plan.steps.items[idx];
+    const hint = step.tool_hint orelse return null;
+    if (!std.mem.eql(u8, tool_name, hint)) return null;
+    return .{ .step_idx = idx, .step_id = step.id, .evidence_tool = tool_name };
+}
+
+// ---------------------------------------------------------------------------
+// Looper (the single end-turn authority)
+// ---------------------------------------------------------------------------
+
+/// What the agent loop may do when the model emits a text-only (final)
+/// answer. A pure function of the COMMITTED plan snapshot plus the reinject
+/// budget: no tool-name heuristics, no stale turn records, no second
+/// enforcement pass after it. `none_ready` is reported explicitly so the
+/// caller stalls honestly instead of commanding an impossible execution.
+pub const LooperDecision = union(enum) {
+    /// No open work in the committed snapshot: the final answer may close
+    /// the turn (Settle then owns closing/clearing).
+    allow_final,
+    /// Manual-approval `proposed` plan with a human present: park.
+    park_awaiting_approval,
+    /// Committed steps remain and routing found a ready step: reject the
+    /// final answer and continue with that step. `step_idx`/`step_id` are
+    /// null only for legacy committed signals carrying no structured plan.
+    reinject: struct { step_idx: ?usize, step_id: ?u64, done: usize, total: usize },
+    /// Pending work exists but routing found no ready step (blocked deps).
+    none_ready: struct { pending: usize, done: usize, total: usize },
+    /// Reinjection budget spent: stop truthfully as stalled.
+    stall: struct { done: usize, total: usize },
+};
+
+pub fn looperDecision(
+    plan: *const Plan,
+    final_answer_blocks: usize,
+    cap: usize,
+    awaiting_approval: bool,
+) LooperDecision {
+    const total = plan.stepCount();
+    const done = plan.completedCount();
+    if (total == 0 or !plan.hasPendingWork()) return .allow_final;
+    if (awaiting_approval) return .park_awaiting_approval;
+    if (final_answer_blocks >= cap) return .{ .stall = .{ .done = done, .total = total } };
+    return switch (routingChoose(plan)) {
+        .active_step => |a| .{ .reinject = .{
+            .step_idx = a.idx,
+            .step_id = a.step_id,
+            .done = done,
+            .total = total,
+        } },
+        .none_ready => |nr| .{ .none_ready = .{ .pending = nr.pending, .done = done, .total = total } },
+        .all_done => .allow_final,
+    };
 }
 
 // ---------------------------------------------------------------------------
@@ -504,4 +546,42 @@ test "middleware commitPhase: cannot claim complete for unfinished plan" {
     try std.testing.expect(!commitPhase(&plan, &ctx, .complete, null));
     try std.testing.expect(plan.phase != .complete);
     try std.testing.expect(!ctx.is_complete);
+}
+
+test "looper decision: reinject names routed step, none_ready explicit, done allows" {
+    const alloc = std.testing.allocator;
+    var plan = try Plan.init(alloc, "Task", 0x10);
+    defer plan.deinit(alloc);
+    try plan.addStepWithDetails(alloc, 1, "A", &.{}, null);
+    try plan.addStepWithDetails(alloc, 2, "B", &.{1}, null);
+
+    // Step 2 is not ready while step 1 is pending: routed step is step 1.
+    const d0 = looperDecision(&plan, 0, 2, false);
+    try std.testing.expect(d0 == .reinject);
+    try std.testing.expectEqual(@as(?usize, 0), d0.reinject.step_idx);
+    try std.testing.expectEqual(@as(u64, 1), d0.reinject.step_id.?);
+    try std.testing.expectEqual(@as(usize, 0), d0.reinject.done);
+    try std.testing.expectEqual(@as(usize, 2), d0.reinject.total);
+
+    plan.steps.items[0].status = .completed;
+    const d1 = looperDecision(&plan, 0, 2, false);
+    try std.testing.expect(d1 == .reinject);
+    try std.testing.expectEqual(@as(?usize, 1), d1.reinject.step_idx);
+    try std.testing.expectEqual(@as(u64, 2), d1.reinject.step_id.?);
+
+    // Budget exhausted -> honest stall; awaiting approval -> park.
+    try std.testing.expect(looperDecision(&plan, 2, 2, false) == .stall);
+    try std.testing.expect(looperDecision(&plan, 0, 2, true) == .park_awaiting_approval);
+
+    plan.steps.items[1].status = .completed;
+    try std.testing.expect(looperDecision(&plan, 0, 2, false) == .allow_final);
+
+    // Dependency cycle: pending work, no ready step — explicit none_ready.
+    var cyc = try Plan.init(alloc, "Cyc", 0x11);
+    defer cyc.deinit(alloc);
+    try cyc.addStepWithDetails(alloc, 1, "A", &.{2}, null);
+    try cyc.addStepWithDetails(alloc, 2, "B", &.{1}, null);
+    const dc = looperDecision(&cyc, 0, 2, false);
+    try std.testing.expect(dc == .none_ready);
+    try std.testing.expectEqual(@as(usize, 2), dc.none_ready.pending);
 }

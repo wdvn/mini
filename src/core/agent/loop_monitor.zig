@@ -237,21 +237,6 @@ fn segmentIsExploratory(seg: []const u8) bool {
     return stage_idx > 0 or s.len > 0;
 }
 
-/// Gate 2: true when the most recent tool call this turn was a
-/// mutating tool (file write/edit) and the act did not fail — indicating
-/// the last mutation was verified successful, so a text-only turn is a
-/// legitimate Final Answer rather than plan stalling.
-pub fn hasRecentVerifiedMutation(self: *AgentLoop) bool {
-    if (self.last_act_failed) return false;
-    const recs = self.turn_tool_records.items;
-    if (recs.len == 0) return false;
-    const last = recs[recs.len - 1].name;
-    return std.mem.startsWith(u8, last, "file_write") or
-        std.mem.startsWith(u8, last, "file_edit") or
-        std.mem.startsWith(u8, last, "edit") or
-        std.mem.startsWith(u8, last, "write");
-}
-
 /// Records tool invocation into turn records and trajectory history.
 fn recordToolCallHistory(self: *AgentLoop, tool_name: []const u8, input_json: []const u8, args_hash: u64) !void {
     // PSEUDOCODE:

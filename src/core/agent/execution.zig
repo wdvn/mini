@@ -160,7 +160,7 @@ pub fn trackPlanToolExecution(self: *AgentLoop, act_id: usize, tu: proto.ToolUse
     // Snapshot + Routing + Proposal (proposal writes nothing).
     const snap = plan_mw.PlanSnapshot.fromCommitted(plan);
     const route = plan_mw.routingChoose(snap.plan);
-    const cand = plan_mw.proposalFromTool(plan, &self.plan.plan_ctx, route, tu.name);
+    const cand = plan_mw.proposalFromTool(plan, route, tu.name);
 
     if (cand) |candidate| {
         const step_desc = plan.steps.items[candidate.step_idx].description;
@@ -289,7 +289,6 @@ fn postProcessToolResult(
     if (!is_err) {
         self.plan.loop_plan_retries = 0;
         self.plan.plan_execution_pending = false;
-        self.plan.plan_enforce_retries = 0;
         if (!loop_monitor.isExploratoryToolCall(tu.name, tu.input_json)) {
             if (try trackPlanToolExecution(self, act_id, tu)) |adv| {
                 try allocated_strings.append(self.alloc, adv);

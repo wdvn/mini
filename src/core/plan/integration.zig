@@ -1,11 +1,11 @@
 //! core/plan/integration.zig — Plan state & orchestration extracted from agent.zig
 //!
-//! Encapsulates all plan-related state (legacy enforcement + structured planning)
+//! Encapsulates all plan-related state (structured planning + end-turn looper)
 //! and orchestration logic that was previously inlined in AgentLoop.
 //! This module owns:
 //!   - Plan lifecycle (set, clear, detect, restore)
 //!   - Progress tracking
-//!   - Plan enforcement (end_turn directive injection)
+//!   - End-turn looper decision (decideEndTurn over the committed snapshot)
 //!   - Plan detection in response text
 //!   - PlanStore initialization/deinitialization
 
@@ -22,16 +22,6 @@ const plan_outcome_mod = @import("../protocol.zig");
 const utils = @import("../utils.zig");
 const prompts_mod = @import("../prompts.zig");
 const main = @import("../../main.zig");
-
-/// Result of plan enforcement check at end_turn.
-pub const EnforcementAction = enum {
-    /// Inject directive and continue loop.
-    continue_loop,
-    /// Enforcement cap reached — clear plan and exit loop.
-    exit_loop,
-    /// Plan not active or plan-only request — proceed normally.
-    no_action,
-};
 
 /// How many times the harness may reject a final answer and re-inject a
 /// "finish the plan" directive before it stops pushing and ends the turn in an
@@ -57,9 +47,6 @@ pub const PlanState = struct {
     /// Flag indicating that a plan has been requested to break an action loop;
     /// if the model returns text without tool execution, prompts the model to execute step 1.
     plan_execution_pending: bool = false,
-    /// Consecutive enforcement directives injected while model keeps answering in text.
-    /// Caps at 2 to prevent infinite looping.
-    plan_enforce_retries: usize = 0,
     /// Number of times the agent has prompted the model to formulate a plan
     /// and execute next step to recover from an action loop in the current turn.
     loop_plan_retries: usize = 0,
@@ -396,23 +383,16 @@ pub const PlanState = struct {
         return plan.phase == .proposed and plan.hasPendingWork();
     }
 
-    pub fn gateFinalAnswer(self: *PlanState) FinalAnswerGate {
-        // Plan Middleware Pipeline — FinalAnswerGate (layer 8):
-        //   1. structured planning explicitly off -> allow (opt-out).
-        //   2. The decision READS THE PERSISTED COMMITTED STORE (the newest
-        //      snapshot Commit wrote), not in-memory act state. Only when no
-        //      store/hash/snapshot exists does it fall back to the live plan
-        //      (the committed plan Commit persists after every write). A
-        //      corrupted/uncommitted in-memory mutation therefore cannot
-        //      change the gate decision.
-        //   3. fully done + verified in the committed snapshot -> allow.
-        //   4. ANY other committed signal with pending work -> reinject/stall
-        //      (409-style while budget remains, honest stall at cap).
-        //   5. otherwise (pure chat, no signal) -> allow.
-        // The Gate itself writes only `final_answer_blocks`; it never writes
-        // step status/phase and never disables any write-path layer. Settle
-        // (after allow) is the only place that closes/clears the plan.
-        if (!self.enable_structured_planning) return .allow;
+    /// The ONE end-turn decision (Looper). Reads the persisted committed
+    /// snapshot (the newest write Commit made), falling back to the live
+    /// plan only when no store/hash/snapshot exists, then to legacy
+    /// committed signals (`plan_execution_pending` / `plan_active`+summary)
+    /// that carry no structured plan. Writes nothing except the reinject
+    /// budget counter on a `reinject` decision; step status/phase remain
+    /// Commit's alone and closing/clearing stays with Settle after
+    /// `allow_final`. No tool-name heuristic, no second enforcement pass.
+    pub fn decideEndTurn(self: *PlanState) plan_mw.LooperDecision {
+        if (!self.enable_structured_planning) return .allow_final;
 
         var committed_store: ?plan_mod.Plan = plan_mw.loadCommittedSnapshot(self.plan_store, self.request_hash);
         defer if (committed_store) |*cp| cp.deinit(self.alloc);
@@ -421,16 +401,40 @@ pub const PlanState = struct {
             // Keep derived ctx fields honest with the committed truth.
             _ = plan_mw.enforceCompleteInvariant(cp);
             plan_mw.syncDerived(cp, &self.plan_ctx);
-            if (!cp.hasPendingWork()) return .allow;
-        } else if (self.current_plan) |*p| {
-            if (!p.hasPendingWork()) return .allow;
-        } else if (!self.hasCommittedPlanSignal()) {
-            return .allow;
+            const d = plan_mw.looperDecision(cp, self.final_answer_blocks, final_answer_block_cap, self.isAwaitingApproval());
+            switch (d) {
+                .reinject => self.final_answer_blocks += 1,
+                else => {},
+            }
+            return d;
         }
-        if (self.isAwaitingApproval()) return .park_awaiting_approval;
-        if (self.final_answer_blocks >= final_answer_block_cap) return .stall;
+        if (self.current_plan) |*p| {
+            const d = plan_mw.looperDecision(p, self.final_answer_blocks, final_answer_block_cap, self.isAwaitingApproval());
+            switch (d) {
+                .reinject => self.final_answer_blocks += 1,
+                else => {},
+            }
+            return d;
+        }
+        if (!self.hasCommittedPlanSignal()) return .allow_final;
+        if (self.final_answer_blocks >= final_answer_block_cap) {
+            return .{ .stall = .{ .done = 0, .total = 0 } };
+        }
         self.final_answer_blocks += 1;
-        return .reinject;
+        return .{ .reinject = .{ .step_idx = null, .step_id = null, .done = 0, .total = 0 } };
+    }
+
+    /// Legacy shim over `decideEndTurn` for existing callers/tests. The
+    /// agent loop no longer calls this: step.zig switches on the
+    /// LooperDecision directly so `none_ready` stalls honestly instead of
+    /// being flattened into another reinject.
+    pub fn gateFinalAnswer(self: *PlanState) FinalAnswerGate {
+        return switch (self.decideEndTurn()) {
+            .allow_final => .allow,
+            .park_awaiting_approval => .park_awaiting_approval,
+            .reinject, .none_ready => .reinject,
+            .stall => .stall,
+        };
     }
 
     /// Directive injected when `gateFinalAnswer` rejects a premature final answer.
@@ -549,7 +553,6 @@ pub const PlanState = struct {
     pub fn resetTurn(self: *PlanState) void {
         self.loop_plan_retries = 0;
         self.plan_execution_pending = false;
-        self.plan_enforce_retries = 0;
         if (self.current_plan == null) {
             self.clearPlan();
         }
@@ -685,62 +688,6 @@ pub const PlanState = struct {
     }
 
     // -----------------------------------------------------------------------
-    // Plan enforcement (end_turn)
-    // -----------------------------------------------------------------------
-
-    /// Check plan enforcement at end_turn. Returns the action the agent loop should take.
-    /// If continue_loop, the caller should inject `getEnforcementDirective()` into history.
-    /// `last_mutation_verified` — true when the most recent act was a
-    /// successfully executed mutating tool (file write/edit), meaning a text-only
-    /// turn is a legitimate Final Answer rather than plan stalling.
-    pub fn handleEndTurnEnforcement(self: *PlanState, current_user_request: ?[]const u8, last_mutation_verified: bool) EnforcementAction {
-        // Gate 1 (provenance): only enforce plans with a verifiable origin —
-        // a parsed structured plan, an explicit action-loop recovery request
-        // (plan_execution_pending), or legacy mode (structured planning disabled).
-        // A bare plan_active flag from keyword-only text detection in structured
-        // mode is descriptive text, not an enforceable plan commitment.
-        // A fully-done structured plan is never enforceable: Commit already
-        // closed its steps and the Gate already allowed the final answer,
-        // so this legacy path must not command re-execution forever
-        // (rcbench1: passed -> committed -> complete, then 80+ acts of
-        // "Enforcing Step 1 execution" on already-written files).
-        if (self.current_plan) |*plan| {
-            if (plan.isFullyDone()) return .no_action;
-        }
-        const enforceable = self.plan_execution_pending or
-            self.current_plan != null or
-            (self.plan_active and self.plan_summary_len > 0) or
-            (!self.enable_structured_planning and self.plan_active);
-        // Gate 2 (completion): a verified mutation in the last act means
-        // the model just finished real work — allow the Final Answer through.
-        if (enforceable and !last_mutation_verified and !isPlanOnlyRequest(current_user_request)) {
-            self.plan_enforce_retries += 1;
-            const enforce_max = 2;
-            if (self.plan_enforce_retries >= enforce_max) {
-                // Cap reached — clear plan and exit
-                main.stderrPrint(
-                    "\n\x1b[33m[plan enforcement] ⚠️ Plan enforcement stopping after {d} consecutive directive injections without tool execution.\x1b[0m\n",
-                    .{enforce_max},
-                );
-                self.clearPlan();
-                self.plan_execution_pending = false;
-                self.plan_enforce_retries = 0;
-                return .exit_loop;
-            }
-            main.stderrPrint(
-                "\n\x1b[33m[plan enforcement] ⚠️ Model emitted text without tool execution while an implementation plan is active. Commanding immediate execution of Step 1...\x1b[0m\n",
-                .{},
-            );
-            return .continue_loop;
-        }
-        return .no_action;
-    }
-
-    /// Build the enforcement directive text to inject into history when handleEndTurnEnforcement returns continue_loop.
-    pub fn getEnforcementDirective(self: *PlanState, alloc: Allocator) ?[]u8 {
-        return self.buildEnforcementDirective(alloc);
-    }
-
     /// Awaiting-approval park directive (legacy issue #100 path): with no
     /// approval-gate config a `proposed` plan is auto-approved to
     /// `executing`, so `isAwaitingApproval()` never reports true.
@@ -754,40 +701,9 @@ pub const PlanState = struct {
         return dir_buf.toOwnedSlice() catch null;
     }
 
-    /// Legacy name kept for main-side callers/tests (issue #100): same
-    /// enforcement directive, watchdog naming retired with Thread-2.
-    pub fn getWatchdogDirective(self: *PlanState, alloc: Allocator) ?[]u8 {
-        return self.buildEnforcementDirective(alloc);
-    }
-
-    fn buildEnforcementDirective(self: *PlanState, alloc: Allocator) ?[]u8 {
-        var dir_buf = utils.BufWriter.init(alloc);
-        dir_buf.print(
-            prompts_mod.plan_enforcement_directive_fmt,
-            .{self.getPlanSummary()},
-        ) catch {
-            dir_buf.deinit();
-            return null;
-        };
-        self.plan_execution_pending = false;
-        return dir_buf.toOwnedSlice() catch null;
-    }
-
     // -----------------------------------------------------------------------
     // CodeAct plan completion check
     // -----------------------------------------------------------------------
-
-    /// Check if a mutating CodeAct script indicates plan completion.
-    pub fn checkCodeActPlanCompletion(self: *PlanState, js_code: []const u8, current_user_request: ?[]const u8) void {
-        if (self.plan_active and !isPlanOnlyRequest(current_user_request)) {
-            if (std.mem.indexOf(u8, js_code, "file_edit") != null or
-                std.mem.indexOf(u8, js_code, "file_write") != null or
-                std.mem.indexOf(u8, js_code, "write") != null)
-            {
-                self.clearPlan();
-            }
-        }
-    }
 
     // -----------------------------------------------------------------------
     // Static helper functions (migrated from AgentLoop)
@@ -926,82 +842,106 @@ pub const PlanState = struct {
         _ = detected; // may be non-null — enforcement is gated, not detection
     }
 
-    test "rfc022 - enforcement gates: provenance and completion" {
-        // Gate 2: verified mutation in last act -> Final Answer allowed.
-        {
-            var ps = PlanState{
-                .alloc = std.testing.allocator,
-                .plan_active = true,
-                .plan_summary_len = 0,
-            };
-            defer ps.clearPlan();
-            try std.testing.expectEqual(EnforcementAction.no_action, ps.handleEndTurnEnforcement(null, true));
-        }
+    test "looper: fully-done plan allows final answer even with a pending signal" {
+        // rcbench1 regression: Commit+Gate already closed this plan; a stale
+        // plan_execution_pending flag must not resurrect end-turn work. (The
+        // legacy enforcement pass that looped 86 acts on this shape is gone.)
+        const alloc = std.testing.allocator;
+        var ps = PlanState{
+            .alloc = alloc,
+            .enable_structured_planning = true,
+            .plan_execution_pending = true,
+        };
+        defer ps.deinit();
+        var plan = try plan_mod.Plan.init(alloc, "Task", 0x5152);
+        try plan.addStepWithDetails(alloc, 1, "A", &.{}, null);
+        plan.phase = .executing;
+        plan.steps.items[0].status = .completed;
+        try std.testing.expect(plan.isFullyDone());
+        ps.current_plan = plan;
+        try std.testing.expect(ps.decideEndTurn() == .allow_final);
+    }
 
-        // Gate 1: bare plan_active from keyword detection (structured mode on)
-        // is descriptive text, NOT an enforceable plan.
-        {
-            var ps = PlanState{
-                .alloc = std.testing.allocator,
-                .plan_active = true,
-                .plan_summary_len = 0,
-            };
-            defer ps.clearPlan();
-            try std.testing.expectEqual(EnforcementAction.no_action, ps.handleEndTurnEnforcement(null, false));
-        }
+    test "looper: pending ready step reinjects the routed step, then stalls at cap" {
+        const alloc = std.testing.allocator;
+        var ps = PlanState{ .alloc = alloc, .enable_structured_planning = true };
+        defer ps.deinit();
+        var plan = try plan_mod.Plan.init(alloc, "Task", 0x5153);
+        try plan.addStepWithDetails(alloc, 1, "A", &.{}, null);
+        try plan.addStepWithDetails(alloc, 2, "B", &.{1}, null);
+        try plan.addStepWithDetails(alloc, 3, "C", &.{2}, null);
+        plan.phase = .executing;
+        plan.steps.items[0].status = .completed;
+        ps.current_plan = plan;
 
-        // Enforceable origins still trigger: explicit action-loop recovery request.
-        {
-            var ps = PlanState{
-                .alloc = std.testing.allocator,
-                .plan_active = true,
-                .plan_summary_len = 0,
-                .plan_execution_pending = true,
-            };
-            defer ps.clearPlan();
-            try std.testing.expectEqual(EnforcementAction.continue_loop, ps.handleEndTurnEnforcement(null, false));
-        }
+        const d1 = ps.decideEndTurn();
+        try std.testing.expect(d1 == .reinject);
+        try std.testing.expectEqual(@as(?usize, 1), d1.reinject.step_idx);
+        try std.testing.expectEqual(@as(u64, 2), d1.reinject.step_id.?);
+        try std.testing.expectEqual(@as(usize, 1), d1.reinject.done);
+        try std.testing.expectEqual(@as(usize, 3), d1.reinject.total);
+        try std.testing.expectEqual(@as(usize, 1), ps.final_answer_blocks);
 
-        // Legacy mode (structured planning disabled) keeps enforcing keyword plans.
-        {
-            var ps = PlanState{
-                .alloc = std.testing.allocator,
-                .plan_active = true,
-                .plan_summary_len = 0,
-                .enable_structured_planning = false,
-            };
-            defer ps.clearPlan();
-            try std.testing.expectEqual(EnforcementAction.continue_loop, ps.handleEndTurnEnforcement(null, false));
-        }
+        try std.testing.expect(ps.decideEndTurn() == .reinject);
+        const d3 = ps.decideEndTurn();
+        try std.testing.expect(d3 == .stall);
+        try std.testing.expectEqual(@as(usize, 1), d3.stall.done);
+        try std.testing.expectEqual(@as(usize, 3), d3.stall.total);
+    }
 
-        // A fully-done structured plan is never enforceable even with a
-        // pending-execution recovery flag: Commit+Gate already closed it.
+    test "looper: dependency-cycle plan is none_ready, never complete" {
+        const alloc = std.testing.allocator;
+        var ps = PlanState{ .alloc = alloc, .enable_structured_planning = true };
+        defer ps.deinit();
+        var plan = try plan_mod.Plan.init(alloc, "Task", 0x5154);
+        try plan.addStepWithDetails(alloc, 1, "A", &.{2}, null);
+        try plan.addStepWithDetails(alloc, 2, "B", &.{1}, null);
+        plan.phase = .executing;
+        ps.current_plan = plan;
+        const d = ps.decideEndTurn();
+        try std.testing.expect(d == .none_ready);
+        try std.testing.expectEqual(@as(usize, 2), d.none_ready.pending);
+        try std.testing.expectEqual(@as(usize, 0), ps.final_answer_blocks);
+    }
+
+    test "looper: pure chat allows; legacy committed signal reinjects then stalls" {
+        const alloc = std.testing.allocator;
         {
-            var ps = PlanState{
-                .alloc = std.testing.allocator,
-                .plan_active = true,
-                .plan_execution_pending = true,
-                .enable_structured_planning = true,
-            };
-            defer ps.clearPlan();
-            var plan = try plan_mod.Plan.init(std.testing.allocator, "Task", 0x5151);
-            try plan.addStepWithDetails(std.testing.allocator, 1, "A", &.{}, null);
-            plan.steps.items[0].status = .completed;
-            try std.testing.expect(plan.isFullyDone());
+            var ps = PlanState{ .alloc = alloc, .enable_structured_planning = true };
+            defer ps.deinit();
+            try std.testing.expect(ps.decideEndTurn() == .allow_final);
+        }
+        {
+            var ps = PlanState{ .alloc = alloc, .enable_structured_planning = true, .plan_execution_pending = true };
+            defer ps.deinit();
+            const d = ps.decideEndTurn();
+            try std.testing.expect(d == .reinject);
+            try std.testing.expectEqual(@as(?usize, null), d.reinject.step_idx);
+            try std.testing.expect(ps.decideEndTurn() == .reinject);
+            try std.testing.expect(ps.decideEndTurn() == .stall);
+        }
+    }
+
+    test "looper: proposed plan parks interactive, reinjects non-interactive" {
+        const alloc = std.testing.allocator;
+        {
+            var ps = PlanState{ .alloc = alloc, .enable_structured_planning = true };
+            defer ps.deinit();
+            var plan = try plan_mod.Plan.init(alloc, "Task", 0x5155);
+            try plan.addStepWithDetails(alloc, 1, "A", &.{}, null);
+            plan.phase = .proposed;
             ps.current_plan = plan;
-            try std.testing.expectEqual(EnforcementAction.no_action, ps.handleEndTurnEnforcement(null, false));
+            try std.testing.expect(ps.decideEndTurn() == .park_awaiting_approval);
+            try std.testing.expectEqual(@as(usize, 0), ps.final_answer_blocks);
         }
-
-        // Plan-only requests are never enforced.
         {
-            var ps = PlanState{
-                .alloc = std.testing.allocator,
-                .plan_active = true,
-                .plan_summary_len = 0,
-                .plan_execution_pending = true,
-            };
-            defer ps.clearPlan();
-            try std.testing.expectEqual(EnforcementAction.no_action, ps.handleEndTurnEnforcement("plan only, khong sua", false));
+            var ps = PlanState{ .alloc = alloc, .enable_structured_planning = true, .non_interactive = true };
+            defer ps.deinit();
+            var plan = try plan_mod.Plan.init(alloc, "Task", 0x5156);
+            try plan.addStepWithDetails(alloc, 1, "A", &.{}, null);
+            plan.phase = .proposed;
+            ps.current_plan = plan;
+            try std.testing.expect(ps.decideEndTurn() == .reinject);
         }
     }
 

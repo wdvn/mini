@@ -55,7 +55,6 @@ pub const clearToolCache = loop_monitor.clearToolCache;
 pub const fuzzyArgsHash = loop_monitor.fuzzyArgsHash;
 pub const lookupToolCache = loop_monitor.lookupToolCache;
 pub const storeToolCache = loop_monitor.storeToolCache;
-pub const hasRecentVerifiedMutation = loop_monitor.hasRecentVerifiedMutation;
 
 // Step & Turn helpers
 pub const StepResult = step.StepResult;

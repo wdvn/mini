@@ -796,7 +796,6 @@ pub const AgentLoop = struct {
     pub const fuzzyArgsHash = agent_loop_monitor.fuzzyArgsHash;
     pub const lookupToolCache = agent_loop_monitor.lookupToolCache;
     pub const storeToolCache = agent_loop_monitor.storeToolCache;
-    pub const hasRecentVerifiedMutation = agent_loop_monitor.hasRecentVerifiedMutation;
 
     pub fn detectPlanInText(text: []const u8) ?[]const u8 {
         return plan_integration.PlanState.detectPlanInText(text);

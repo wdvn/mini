@@ -153,6 +153,9 @@ pub fn trackPlanToolExecution(self: *AgentLoop, act_id: usize, tu: proto.ToolUse
                 const c = try plan_monitor.generateReplanSuggestion(plan, self.plan.plan_ctx.steps_completed, self.plan.plan_drift_score, self.alloc);
                 defer self.alloc.free(c);
                 drift_advisory = try std.fmt.allocPrint(self.alloc, prompts_mod.plan_drift_advisory_prefix, .{c});
+                // Reset after surfacing advisory so it does not spam every subsequent
+                // tool call forever; continued drift will accumulate past threshold again.
+                self.plan.plan_drift_score = 0.0;
             }
         }
     }
@@ -163,7 +166,9 @@ pub fn trackPlanToolExecution(self: *AgentLoop, act_id: usize, tu: proto.ToolUse
     const cand = plan_mw.proposalFromTool(plan, route, tu.name);
 
     if (cand) |candidate| {
-        const step_desc = plan.steps.items[candidate.step_idx].description;
+        const step_ref = &plan.steps.items[candidate.step_idx];
+        const step_desc = step_ref.description;
+        const step_id = step_ref.id;
 
         // VerificationMiddleware: mandatory iff the step declares one.
         // Writes only verification_status; undeclared is journaled skipped.
@@ -171,10 +176,10 @@ pub fn trackPlanToolExecution(self: *AgentLoop, act_id: usize, tu: proto.ToolUse
             self.io, self.alloc, plan, candidate.step_idx,
             &plan_executor.defaultVerificationRunner,
         );
+        var vbuf: [64]u8 = undefined;
+        const vtext = plan_mw.verdictJournalText(verdict, &vbuf);
         {
-            var vbuf: [64]u8 = undefined;
-            const vtext = plan_mw.verdictJournalText(verdict, &vbuf);
-            const desc = std.fmt.allocPrint(self.alloc, "step {s} -> {s}", .{ step_desc, vtext }) catch "";
+            const desc = std.fmt.allocPrint(self.alloc, "step #{d} -> {s}", .{ step_id, vtext }) catch "";
             defer if (desc.len > 0) self.alloc.free(desc);
             if (self.journal) |*j| j.recordEvent(self.io, act_id, .plan_verification_result, desc) catch {};
         }
@@ -185,23 +190,39 @@ pub fn trackPlanToolExecution(self: *AgentLoop, act_id: usize, tu: proto.ToolUse
         // did not pass is refused here even if every upstream layer misbehaved.
         const res = plan_mw.commitCandidate(plan, &self.plan.plan_ctx, candidate, verdict, store_ptr);
         {
-            const desc = std.fmt.allocPrint(self.alloc, "step {s} -> {s}", .{ step_desc, @tagName(res) }) catch "";
+            const desc = std.fmt.allocPrint(self.alloc, "step #{d} -> {s}", .{ step_id, @tagName(res) }) catch "";
             defer if (desc.len > 0) self.alloc.free(desc);
             if (self.journal) |*j| j.recordEvent(self.io, act_id, .plan_commit_outcome, desc) catch {};
         }
         switch (res) {
             .committed => {
+                self.plan.plan_drift_score = 0.0;
+                self.plan.clearVerificationError();
                 if (!utils.isSubagent()) main.stderrPrint("[agent] Plan step completed: {s}\n", .{step_desc});
             },
             .rejected_verification => {
-                drift_advisory = try std.fmt.allocPrint(self.alloc,
-                    "[plan] Verification for {s} did not pass (422) - the step is NOT complete. Fix and re-run verification.",
-                    .{step_desc});
+                if (drift_advisory) |old| self.alloc.free(old);
+                const verif_cmd = if (plan.steps.items[candidate.step_idx].verification) |v| v.value else "";
+                const msg = if (verif_cmd.len > 0)
+                    try std.fmt.allocPrint(
+                        self.alloc,
+                        "[plan] Verification for step #{d} (check: `{s}`) did not pass (422: {s}) — the step is NOT complete. Fix and re-run, or emit an updated fenced ```json plan to replan.",
+                        .{ step_id, verif_cmd, vtext },
+                    )
+                else
+                    try std.fmt.allocPrint(
+                        self.alloc,
+                        "[plan] Verification for step #{d} did not pass (422: {s}) — the step is NOT complete. Fix and re-run verification.",
+                        .{ step_id, vtext },
+                    );
+                self.plan.setVerificationError(msg);
+                drift_advisory = msg;
             },
             .invariant_violation => {
+                if (drift_advisory) |old| self.alloc.free(old);
                 drift_advisory = try std.fmt.allocPrint(self.alloc,
-                    "[plan] Completion of {s} refused by commit invariant (complete requires all steps done and required verifications passed).",
-                    .{step_desc});
+                    "[plan] Completion of step #{d} refused by commit invariant (complete requires all steps done and required verifications passed).",
+                    .{step_id});
             },
             else => {},
         }

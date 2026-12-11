@@ -77,6 +77,8 @@ test "plan_store: save and restore by request_hash" {
     defer restored.deinit(alloc);
 
     try std.testing.expectEqualStrings("Refactor database queries", restored.task_description);
+    // Gap 8 regression: high-bit u64 request_hash (>= 2^63) must roundtrip intact via Plan.fromJson.
+    try std.testing.expectEqual(request_hash, restored.request_hash);
     try std.testing.expectEqual(@as(usize, 2), restored.stepCount());
     try std.testing.expectEqual(StepStatus.completed, restored.steps.items[0].status);
     try std.testing.expectEqual(StepStatus.pending, restored.steps.items[1].status);

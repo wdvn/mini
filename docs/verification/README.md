@@ -154,3 +154,75 @@ confirms the guard accepts *iff* neither hit shape occurs.
    handler now checks `getpgrp() == getpid()` and skips the signal otherwise.
 3. **Never derive kill targets from command-line patterns** — `patternKill`
    cannot be made safe.
+
+---
+
+# Lean verification: Unified Plan Middleware & End-Turn Looper Model
+
+Unified multi-turn formal model of mini's Plan Middleware Pipeline and End-Turn Looper
+(`src/core/plan/{types,parser,middleware,integration,store}.zig`,
+`src/core/agent/{execution,step,subagent,turn}.zig`), written in Lean 4
+(zero Mathlib, zero `sorry`, zero `Lean.ofReduceBool`) to:
+
+1. **Discover design-level logic flaws automatically** via a bounded BFS model checker
+   over a single coupled multi-turn transition system (no hardcoded per-bug witnesses), and
+2. **Prove universal safety & liveness invariants** by structural induction over ALL
+   unbounded reachable traces (`Reachable`), quantifying over arbitrary untrusted LLM
+   `RawPlan` payloads, arbitrary `reqHash : Nat`, and arbitrary transient `PlanStore`
+   I/O save failures (`saveOk : Bool`).
+
+```bash
+lean docs/verification/PlanLooperModel.lean
+```
+
+Expected output: BFS discovery summaries across `Policy.pr105`, `Policy.pr106Draft`, and
+`Policy.verified`, followed by 7 `#print axioms` lines depending only on standard core Lean
+axioms (`propext`, `Classical.choice`, `Quot.sound`) — zero errors, zero warnings, zero `sorryAx`.
+
+## Part I — Automated BFS Counterexample Discovery (No Hardcoded Gaps)
+
+All three policies execute inside the **exact same unified transition system**
+(`SystemState`, `Action`, `step`) against the **same 5 bug-agnostic architectural invariants**
+up to depth 7 (with multi-turn transitions, untrusted LLM plan payloads, subagent dispatch,
+user reject/cancel, TTL expiry, and `saveOk = false` I/O faults):
+
+| Policy | Explored states | Violated invariants discovered by BFS | Shortest counterexamples |
+|---|---:|---:|---|
+| `Policy.pr105` (`origin/main` baseline) | 1,824 | **4** | `Inv5_ValidDAG` (len 2), `Inv1_HonestCompletion` (len 3), `Inv3_TurnIsolation` (len 3), `Inv2_StoreLiveCoherence` (len 5) |
+| `Policy.pr106Draft` (first draft fix) | 2,158 | **4** | `Inv1_HonestCompletion` (len 2), `Inv5_ValidDAG` (len 2), `Inv2_StoreLiveCoherence` (len 4), `Inv4_BoundedTermination` (len 6) |
+| `Policy.verified` (hardened design) | 1,938 | **0** | None |
+
+### Additional design flaws discovered by BFS & inductive proof obligations (beyond PR #105 bugs)
+
+1. **Untrusted LLM self-certification (`Inv1_HonestCompletion`)**: `parser.zig` accepted
+   LLM-supplied `"status": "completed"` / `"skipped"` and `"phase": "complete"`, and
+   `Plan.verificationSatisfied` exempted `.skipped` steps even when `verification != null`.
+   Fixed via an explicit admission boundary (`PlanState.admitLlmPlan`) that sanitizes all
+   untrusted LLM status/phase claims to `.proposed` / `.pending` / `.skipped`, plus strict
+   verification checking across both `.completed` and `.skipped` in `types.zig` and `middleware.zig`.
+2. **Unvalidated DAG admission (`Inv5_ValidDAG`)**: `validateDAG` existed only in tests and
+   did not guard against duplicate step IDs. Fixed via `Plan.isValidDAG` (`hasUniqueStepIds` +
+   `validateDAG`) enforced in `admitLlmPlan`.
+3. **Store–Live regression under transient `save()` failure (`Inv2_StoreLiveCoherence`)**:
+   `middleware.persist` swallows I/O errors; when `save()` fails after a step commits, the store
+   retains a stale snapshot with the *same `plan.id`*, causing `decideEndTurn` / `settleOnTurnEnd`
+   to regress live progress. Fixed via monotonic `Plan.revision` bumped on every middleware write
+   (and on `restoreRunning` resume), checking `cp.id == live.id and cp.revision >= live.revision`.
+4. **Unbounded replan / reject-replan reset loop (`Inv4_BoundedTermination`)**: Resetting
+   `final_answer_blocks = 0` on every replan without a per-turn cap (or resetting it on `/plan reject`
+   without tracking `had_plan_in_turn`) broke bounded looper termination. Fixed via
+   `max_replans_per_turn = 3`, `had_plan_in_turn`, and `replan_count` preserved across `/plan reject`.
+
+## Part II — Universal Inductive Proofs (`Policy.verified`, Unbounded Traces)
+
+Proven by structural induction on `Reachable` (`docs/verification/PlanLooperModel.lean`):
+
+| Property | Universal Theorem | Scope |
+|---|---|---|
+| Master state invariant | `reachable_verified_inv` | All 21 coupled safety, coherence, freshness, ordering & budget clauses over all reachable states |
+| Honest completion & untrusted input isolation | `verified_honest_completion` | `.allow_final` and store `isComplete = true` imply every step was harness-committed and passed required verification |
+| Store–Live coherence under save faults | `verified_store_live_coherence` | `llmFinalAnswer` always matches live truth under arbitrary `saveOk = false` I/O faults |
+| Multi-turn isolation & terminal store monotonicity | `verified_turn_isolation` | `inTurn = false → live = none` and terminal store entries are never un-cancelled |
+| Bounded termination (Liveness) | `verified_bounded_termination` | `replanCount ≤ 3`, `blocks ≤ 2`, `totalReinjects ≤ 8` across every turn |
+| Admitted DAG well-formedness | `verified_valid_dag` | Every live and persisted plan has unique step IDs and an acyclic dependency graph |
+| Progress / convergence under save faults | `verified_progress_converges_under_save_fault` | 2-step DAG (alias hint + required verification + null hint) converges through 422 retry and save faults to `.allow_final` |

@@ -426,23 +426,36 @@ pub fn parsePlanMarkdown(text: []const u8, alloc: Allocator) !?Plan {
 // Main Entry Point
 // ---------------------------------------------------------------------------
 
-/// Extract structured plan from LLM output text.
-/// Tries JSON first, falls back to Markdown parsing.
-/// Returns null if no plan found.
-pub fn extractStructuredPlan(text: []const u8, alloc: Allocator) !?Plan {
-    // 1. Try fenced JSON first
+/// Extract an explicit structured JSON plan (fenced ```json or raw JSON object)
+/// without falling back to Markdown heuristics. Used when replanning an already
+/// active plan so prose headings / numbered summaries cannot falsely replace it.
+pub fn extractJsonPlan(text: []const u8, alloc: Allocator) !?Plan {
+    // PSEUDOCODE:
+    // 1. Try fenced ```json block first
+    // 2. Try raw JSON object if entire trimmed text is `{...}`
+    // 3. Return null if neither yields a valid plan (no Markdown fallback)
     if (std.mem.indexOf(u8, text, "```json") != null) {
         if (parsePlanJson(text, alloc)) |plan| {
             return plan;
         } else |_| {}
     }
 
-    // 2. Try raw JSON object
     const trimmed = std.mem.trim(u8, text, " \t\r\n");
     if (std.mem.startsWith(u8, trimmed, "{") and std.mem.endsWith(u8, trimmed, "}")) {
         if (parsePlanJson(trimmed, alloc)) |plan| {
             return plan;
         } else |_| {}
+    }
+
+    return null;
+}
+
+/// Extract structured plan from LLM output text.
+/// Tries JSON first, falls back to Markdown parsing.
+/// Returns null if no plan found.
+pub fn extractStructuredPlan(text: []const u8, alloc: Allocator) !?Plan {
+    if (try extractJsonPlan(text, alloc)) |plan| {
+        return plan;
     }
 
     // 3. Fallback to Markdown

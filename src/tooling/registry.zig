@@ -308,7 +308,6 @@ pub fn withModelTimeoutSchema(alloc: Allocator, schema_json: []const u8) ![]u8 {
     if (tail.len != 0) return alloc.dupe(u8, schema_json);
     const empty = std.mem.trim(u8, schema_json[1..close], " \t\n\r").len == 0;
     var out = std.ArrayList(u8).empty;
-    errdefer out.deinit(alloc);
     try out.appendSlice(alloc, schema_json[0..close]);
     if (!empty) try out.append(alloc, ',');
     try out.appendSlice(alloc, "\"timeout_ms\":\"integer milliseconds the MODEL estimates this call needs (always set it; clamped 1000..3600000)\"");
@@ -319,13 +318,45 @@ pub fn withModelTimeoutSchema(alloc: Allocator, schema_json: []const u8) ![]u8 {
 
 
 /// One-time injection of `timeout_ms` into every advertised built-in schema.
-/// Called by main once (alloc lives for the process). Later calls are no-ops
-/// because the schema then already contains `timeout_ms`. Safe to call from
-/// tests with a scratch allocator only via `injectForTest` — production
-/// callers must pass the process-lifetime gpa.
+/// Called by main once with the process-lifetime GPA. Idempotent: later
+/// calls are no-ops (guarded by `g_schema_injected`, NOT by re-scanning —
+/// re-scanning would dupe the already-injected schemas again and leak the
+/// previous owned copies). Schemas that already declare `timeout_ms`
+/// (bash/codeact) are left pointing at their static literals, untouched.
+/// Every schema this function replaces is remembered in
+/// `g_injected_schemas` (with its static original in `g_original_schemas`)
+/// so `deinitSchemaInjection` can free the owned copies and restore the
+/// literals — without that pair, DebugAllocator reported every injected
+/// schema as leaked at process exit (16 leaks at registry.zig:328).
+var g_schema_injected: bool = false;
+var g_injected_schemas: [definitions.len]?[]u8 = @splat(null);
+var g_original_schemas: [definitions.len][]const u8 = @splat("");
+
 pub fn initSchemaInjection(alloc: Allocator) void {
-    for (&definitions) |*td| {
-        td.input_schema_json = withModelTimeoutSchema(alloc, td.input_schema_json) catch td.input_schema_json;
+    if (g_schema_injected) return;
+    g_schema_injected = true;
+    for (&definitions, 0..) |*td, i| {
+        if (std.mem.indexOf(u8, td.input_schema_json, "\"timeout_ms\"") != null) continue;
+        const injected = withModelTimeoutSchema(alloc, td.input_schema_json) catch continue;
+        g_original_schemas[i] = td.input_schema_json;
+        g_injected_schemas[i] = injected;
+        td.input_schema_json = injected;
+    }
+}
+
+/// Undo `initSchemaInjection`: free every owned injected schema (using the
+/// allocator passed here, which must be the one passed to init) and restore
+/// the static literals. Safe to call when injection never ran. Must run
+/// before the allocator itself is deinitialized.
+pub fn deinitSchemaInjection(alloc: Allocator) void {
+    if (!g_schema_injected) return;
+    g_schema_injected = false;
+    for (&definitions, 0..) |*td, i| {
+        if (g_injected_schemas[i]) |owned| {
+            alloc.free(owned);
+            g_injected_schemas[i] = null;
+            td.input_schema_json = g_original_schemas[i];
+        }
     }
 }
 
@@ -1329,10 +1360,12 @@ fn executeSkillDetail(alloc: Allocator, io: std.Io, input_json: []const u8) ![]u
 
     for (&definitions) |*td| {
         if (std.mem.eql(u8, td.name, name)) {
+            const schema = withModelTimeoutSchema(alloc, td.input_schema_json) catch td.input_schema_json;
+            defer if (schema.ptr != td.input_schema_json.ptr) alloc.free(schema);
             return std.fmt.allocPrint(
                 alloc,
                 "## Tool: {s}\n\n{s}\n\n**Schema:**\n```json\n{s}\n```",
-                .{ td.name, td.description, withModelTimeoutSchema(alloc, td.input_schema_json) catch td.input_schema_json },
+                .{ td.name, td.description, schema },
             );
         }
     }
@@ -1668,3 +1701,34 @@ test "registry: executeToolDetailed reports bash exit!=0 and unknown tool as err
     try std.testing.expect(unknown.is_error);
 }
 
+test "registry: schema injection is idempotent and deinit frees/restores (no leak)" {
+    const alloc = std.testing.allocator;
+
+    var originals: [definitions.len][]const u8 = undefined;
+    for (&definitions, 0..) |*td, i| originals[i] = td.input_schema_json;
+
+    initSchemaInjection(alloc);
+    for (definitions) |td| {
+        try std.testing.expect(std.mem.indexOf(u8, td.input_schema_json, "\"timeout_ms\"") != null);
+    }
+    // Schemas that already declared timeout_ms (bash/codeact) stay static.
+    for (&definitions, 0..) |*td, i| {
+        if (std.mem.indexOf(u8, originals[i], "\"timeout_ms\"") != null) {
+            try std.testing.expectEqual(originals[i].ptr, td.input_schema_json.ptr);
+        }
+    }
+
+    // Second call must be a no-op: same pointers, no second owned copy to leak.
+    var after_first: [definitions.len][]const u8 = undefined;
+    for (&definitions, 0..) |*td, i| after_first[i] = td.input_schema_json;
+    initSchemaInjection(alloc);
+    for (&definitions, 0..) |*td, i| {
+        try std.testing.expectEqual(after_first[i].ptr, td.input_schema_json.ptr);
+    }
+
+    deinitSchemaInjection(alloc);
+    for (&definitions, 0..) |*td, i| {
+        try std.testing.expectEqual(originals[i].ptr, td.input_schema_json.ptr);
+    }
+    // std.testing.allocator fails the test if any injected copy leaked.
+}

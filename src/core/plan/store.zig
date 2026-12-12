@@ -190,7 +190,10 @@ pub const PlanStore = struct {
             // approved/executing) would refuse to make progress on a plan the
             // harness itself marked `incomplete` when the previous turn stopped.
             switch (plan.phase) {
-                .incomplete, .stalled => plan.phase = .executing,
+                .incomplete, .stalled => {
+                    plan.phase = .executing;
+                    plan.revision +|= 1;
+                },
                 else => {},
             }
             return plan;

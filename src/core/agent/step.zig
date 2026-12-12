@@ -364,7 +364,7 @@ pub fn modulateReasoningEffort(loop: *AgentLoop, act_id: usize) void {
 }
 
 /// Scans the backend response content, updates token counts, detects plans, and checks for tool blocks.
-pub fn scanResponseContent(loop: *AgentLoop, response: *const proto.Response, was_added: bool) bool {
+pub fn scanResponseContent(loop: *AgentLoop, act_id: usize, response: *const proto.Response, was_added: bool) bool {
     var has_tool_use_blocks = false;
     for (response.content.items) |block| {
         if (block == .tool_use) {
@@ -391,6 +391,16 @@ pub fn scanResponseContent(loop: *AgentLoop, response: *const proto.Response, wa
             .text => |t| {
                 loop.last_turn_completion_tokens += loop.token_estimator.estimate(t);
                 loop.plan.tryDetectPlanInResponse(t);
+                if (loop.plan.takePhaseTransition()) |tr| {
+                    if (loop.journal) |*j| {
+                        var desc_buf: [80]u8 = undefined;
+                        const desc = if (tr.is_replan)
+                            std.fmt.bufPrint(&desc_buf, "replan: {s} -> {s}", .{ @tagName(tr.from), @tagName(tr.to) }) catch "replan -> executing"
+                        else
+                            std.fmt.bufPrint(&desc_buf, "{s} -> {s}", .{ @tagName(tr.from), @tagName(tr.to) }) catch "proposed -> executing";
+                        j.recordEvent(loop.io, act_id, .plan_phase_changed, desc) catch {};
+                    }
+                }
             },
             .thinking => |th| {
                 loop.last_turn_completion_tokens += loop.token_estimator.estimate(th.thinking);
@@ -1474,7 +1484,7 @@ pub fn executeStep(
         },
         .execute_native_tools => {
             const was_added = try self.history.addAssistantResponse(&response);
-            _ = scanResponseContent(self, &response, was_added);
+            _ = scanResponseContent(self, act_id, &response, was_added);
             self.last_recovery_class = null;
             self.last_step_outcome = .actions_executed;
             markValidActionProgress(self);
@@ -1482,7 +1492,7 @@ pub fn executeStep(
         },
         .execute_codeact => {
             const was_added = try self.history.addAssistantResponse(&response);
-            _ = scanResponseContent(self, &response, was_added);
+            _ = scanResponseContent(self, act_id, &response, was_added);
             self.last_recovery_class = null;
             self.last_step_outcome = .actions_executed;
             markValidActionProgress(self);
@@ -1497,7 +1507,7 @@ pub fn executeStep(
             }
 
             const was_added = try self.history.addAssistantResponse(&response);
-            _ = scanResponseContent(self, &response, was_added);
+            _ = scanResponseContent(self, act_id, &response, was_added);
             // PSEUDOCODE:
             // 1. Interrupted partial responses are committed for safe continuation.
             // 2. Close every orphaned tool call without executing it.
@@ -1528,7 +1538,7 @@ pub fn executeStep(
         },
         .deliver_final_answer => {
             const was_added = try self.history.addAssistantResponse(&response);
-            _ = scanResponseContent(self, &response, was_added);
+            _ = scanResponseContent(self, act_id, &response, was_added);
             self.response_recovery_budget = .{};
             self.last_recovery_class = null;
             if (extractAssistantText(self.alloc, &response)) |text| {

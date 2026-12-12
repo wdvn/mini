@@ -226,3 +226,48 @@ Proven by structural induction on `Reachable` (`docs/verification/PlanLooperMode
 | Bounded termination (Liveness) | `verified_bounded_termination` | `replanCount ≤ 3`, `blocks ≤ 2`, `totalReinjects ≤ 8` across every turn |
 | Admitted DAG well-formedness | `verified_valid_dag` | Every live and persisted plan has unique step IDs and an acyclic dependency graph |
 | Progress / convergence under save faults | `verified_progress_converges_under_save_fault` | 2-step DAG (alias hint + required verification + null hint) converges through 422 retry and save faults to `.allow_final` |
+
+---
+
+# Known scope limitation: replanning across turns (mini#108)
+
+Reality check on `verified_bounded_termination`: the bound is **per turn**, not per
+session. `step .verified (.startTurn h)` resets `replanCount := 0` and
+`hadPlanInTurn := false` (`PlanLooperModel.lean:466-483`), and the BFS universe only
+contains two `startTurn` hashes at depth 7 (`PlanLooperModel.lean:763-775`). An
+N-turn session therefore admits up to `4·N` replans by construction — which is
+exactly the reported symptom (after 1–2 days of use a high-effort thinking model
+replans many times per task).
+
+Four model-level gaps made this invisible:
+
+1. **No session-scoped counter.** `replanCount` is turn-local; there is no
+   `replanTotal` and no invariant about it.
+2. **No aborted-turn action.** The code can leave the turn without
+   `settleOnTurnEnd` (`executeTurnWorker`'s `try runActRetryLoop`, `turn.zig`);
+   the model has no `turnAborted`/`restart`, so the state it produces
+   (`live ≠ none ∧ hadPlanInTurn = false`) is unrepresentable.
+3. **No progress-monotonicity invariant.** `buildPlanFromRaw` rebuilds every step
+   as `.pending`; nothing forbids a replan from discarding finished work.
+4. **Attempts are not modelled.** A rejected/invalid plan leaves the state
+   unchanged, so "invalid plan on every act" is an unobservable self-loop.
+
+The production fixes for these live in `PlanState` (`src/core/plan/integration.zig`)
+and are regression-tested there under `mini#108`:
+
+| Fix | Code |
+|---|---|
+| Live-plan turn start counts as a replan (aborted turn cannot grant a free one) | `PlanState.resetTurn` sets `had_plan_in_turn = current_plan != null` |
+| Every abnormal turn exit settles the open plan | `defer` in `AgentLoop.executeTurnWorker` (`turn.zig`) |
+| Attempt budget (`max_replan_attempts_per_turn`) + explicit rejection notice injected before the next act | `PlanState.tryDetectPlanInResponse`, `takeReplanNotice`, `GuidanceProgressContext.inject` |
+| Per-lineage replan budget persisted in the plan (`replan_count`), survives restore/restart | `Plan.replan_count`, `admitLlmPlan`, `max_replans_per_lineage` |
+| Progress monotonicity: carry finished steps, refuse a replan that loses them unless `/plan replan` authorises it | `Plan.mergeCommittedFrom`, `finishedCount` |
+| Identical re-emission is a no-op that still consumes budget | `Plan.sameContentAs` |
+| Resume cap: stop re-arming the same unfinished plan forever | `Plan.resume_count`, `max_resumes`, `tryRestoreFromStore` |
+| Drift/verification nudges no longer invite a replan on a single mismatch | `execution.zig` drift streak, `prompts/plan.zig` |
+
+Re-proving the bound at session scope requires adding
+`replanTotal`/`replanStreak`/committed-progress evidence to `SystemState`, the
+actions `turnAborted` and `restart` (store kept, in-memory counters lost), an
+`llmEmitInvalidPlan` action that counts attempts, and BFS over ≥4 `startTurn`
+transitions interleaved with aborts at depth ≥12.

@@ -294,6 +294,14 @@ pub const Plan = struct {
     revision: u64 = 0,
     /// Lifecycle phase; `proposed` for freshly parsed plans.
     phase: PlanPhase = .proposed,
+    /// Replans admitted in this plan's lineage (parent → child). Persisted with
+    /// the plan so the budget survives turn restore and process restart
+    /// (mini#108: replanning used to be bounded per turn only, so a multi-day
+    /// session could replan without limit).
+    replan_count: u32 = 0,
+    /// Times this plan was resumed from the store across turns. Caps how often
+    /// the harness re-arms the same unfinished plan (mini#108).
+    resume_count: u32 = 0,
 
     /// Initialize a new empty plan.
     pub fn init(alloc: Allocator, task_description: []const u8, request_hash: u64) !Plan {
@@ -324,6 +332,8 @@ pub const Plan = struct {
         copy.parent_plan_id = self.parent_plan_id;
         copy.revision = self.revision;
         copy.phase = self.phase;
+        copy.replan_count = self.replan_count;
+        copy.resume_count = self.resume_count;
 
         for (self.steps.items) |step| {
             try copy.addStep(alloc, step);
@@ -499,6 +509,83 @@ pub const Plan = struct {
         return count;
     }
 
+    /// Number of steps that are finished (completed or skipped). Used by the
+    /// progress-monotonicity check that refuses a replan which throws away
+    /// finished work (mini#108).
+    pub fn finishedCount(self: *const Plan) usize {
+        var count: usize = 0;
+        for (self.steps.items) |s| {
+            if (s.status == .completed or s.status == .skipped) count += 1;
+        }
+        return count;
+    }
+
+    /// True when two plans describe the same work: same task text and the same
+    /// ordered step list (id, description, dependencies, hint, verification
+    /// spec). Status/phase/revision/telemetry are ignored — this compares
+    /// *content*, so an unchanged re-emission can be rejected as a no-op that
+    /// still consumes replan budget (mini#108).
+    pub fn sameContentAs(self: *const Plan, other: *const Plan) bool {
+        if (!std.mem.eql(u8, self.task_description, other.task_description)) return false;
+        if (self.steps.items.len != other.steps.items.len) return false;
+        for (self.steps.items, other.steps.items) |a, b| {
+            if (a.id != b.id) return false;
+            if (!std.mem.eql(u8, a.description, b.description)) return false;
+            if (a.dependencies.len != b.dependencies.len) return false;
+            for (a.dependencies, b.dependencies) |da, db| {
+                if (da != db) return false;
+            }
+            const ah = a.tool_hint orelse "";
+            const bh = b.tool_hint orelse "";
+            if (!std.mem.eql(u8, ah, bh)) return false;
+            if (!verificationSpecEqual(a.verification, b.verification)) return false;
+        }
+        return true;
+    }
+
+    /// Carry finished work from `previous` into `self` in place (no allocation).
+    ///
+    /// A replan parses as all-pending, so without this a revision that keeps the
+    /// same step IDs would silently reset `steps_completed` to 0 and launder
+    /// progress (mini#108). A step is carried over only when its acceptance
+    /// check is *identical* — a changed verification target must be re-verified,
+    /// otherwise an old `passed` would legitimise a new check nobody ran.
+    /// Matching is by step id first, then by description (models often renumber).
+    pub fn mergeCommittedFrom(self: *Plan, previous: *const Plan) void {
+        for (self.steps.items) |*dst| {
+            if (dst.status == .completed or dst.status == .skipped) continue;
+            const src = previous.findStepLike(dst) orelse continue;
+            if (src.status != .completed and src.status != .skipped) continue;
+            if (!verificationSpecEqual(src.verification, dst.verification)) continue;
+            dst.status = src.status;
+            dst.verification_status = src.verification_status;
+            dst.completed_at = src.completed_at;
+            dst.actual_acts = src.actual_acts;
+        }
+    }
+
+    /// Find the step in this plan that corresponds to `like`: same id, else the
+    /// unique step with the same description.
+    fn findStepLike(self: *const Plan, like: *const PlanStep) ?*const PlanStep {
+        for (self.steps.items) |*s| {
+            if (s.id == like.id) return s;
+        }
+        var found: ?*const PlanStep = null;
+        for (self.steps.items) |*s| {
+            if (!std.mem.eql(u8, s.description, like.description)) continue;
+            if (found != null) return null; // ambiguous description match
+            found = s;
+        }
+        return found;
+    }
+
+    fn verificationSpecEqual(a: ?StepVerification, b: ?StepVerification) bool {
+        if (a == null and b == null) return true;
+        const va = a orelse return false;
+        const vb = b orelse return false;
+        return va.kind == vb.kind and std.mem.eql(u8, va.value, vb.value);
+    }
+
     fn appendStepMetricsJson(step: PlanStep, alloc: Allocator, buf: *std.ArrayListUnmanaged(u8)) !void {
         var num_buf: [32]u8 = undefined;
         try buf.appendSlice(alloc, ",\"estimated_acts\":");
@@ -614,6 +701,13 @@ pub const Plan = struct {
         try buf.appendSlice(alloc, @tagName(self.phase));
         try buf.append(alloc, '"');
 
+        // Replan/resume telemetry travels with the plan so restore and process
+        // restart keep the same budget instead of resetting it (mini#108).
+        try buf.appendSlice(alloc, ",\"replan_count\":");
+        try buf.appendSlice(alloc, try std.fmt.bufPrint(&num_buf, "{d}", .{self.replan_count}));
+        try buf.appendSlice(alloc, ",\"resume_count\":");
+        try buf.appendSlice(alloc, try std.fmt.bufPrint(&num_buf, "{d}", .{self.resume_count}));
+
         try buf.appendSlice(alloc, ",\"steps\":[");
     }
 
@@ -674,6 +768,16 @@ pub const Plan = struct {
         }
         if (root_obj.get("phase")) |ph_val| {
             if (ph_val == .string) plan.phase = parsePlanPhase(ph_val.string);
+        }
+        if (root_obj.get("replan_count")) |rc_val| {
+            if (rc_val == .integer and rc_val.integer >= 0) {
+                plan.replan_count = @intCast(@min(rc_val.integer, std.math.maxInt(u32)));
+            }
+        }
+        if (root_obj.get("resume_count")) |rs_val| {
+            if (rs_val == .integer and rs_val.integer >= 0) {
+                plan.resume_count = @intCast(@min(rs_val.integer, std.math.maxInt(u32)));
+            }
         }
     }
 
@@ -1083,6 +1187,10 @@ test "verification + executor_mode + phase JSON round-trip" {
     var plan = try Plan.init(alloc, "Plan with verification", 0xabcd);
     defer plan.deinit(alloc);
     plan.phase = .approved;
+    // Replan/resume telemetry must survive serialization: the budget is carried
+    // inside the plan so restores and restarts cannot reset it (mini#108 H6).
+    plan.replan_count = 5;
+    plan.resume_count = 2;
 
     const ver_value = try alloc.dupe(u8, "zig build test");
     // NOTE: ver_value is now owned by step1.verification and freed by
@@ -1105,6 +1213,8 @@ test "verification + executor_mode + phase JSON round-trip" {
     try std.testing.expectEqual(VerificationKind.shell, s.verification.?.kind);
     try std.testing.expectEqualStrings("zig build test", s.verification.?.value);
     try std.testing.expectEqualStrings("inline", s.executor_mode.?);
+    try std.testing.expectEqual(@as(u32, 5), restored.replan_count);
+    try std.testing.expectEqual(@as(u32, 2), restored.resume_count);
 }
 
 test "string-shorthand verification parses as shell" {

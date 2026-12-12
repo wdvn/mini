@@ -968,6 +968,20 @@ pub fn executeTurnWorker(
 
     const tool_defs = try prepareTurnState(self, turn_alloc, user_text, images);
 
+    // Mini#108 H2: EVERY way out of this function must settle the open plan.
+    // The normal path below settles with the real outcome; this defer covers the
+    // abnormal exits (interrupt, provider error, act/tool timeout) that used to
+    // skip `settleOnTurnEnd`, leaving `current_plan` alive so the next turn got a
+    // free, uncapped replan of a live plan.
+    defer if (self.plan.current_plan != null) {
+        const aborted: proto.TurnOutcome = if (signals.isInterrupted()) .cancelled else .failed;
+        self.last_turn_outcome = aborted;
+        self.plan.settleOnTurnEnd(aborted);
+        if (!utils.isSubagent()) {
+            main.stderrPrint("[plan] Open plan settled as {s} after an abnormal turn exit.\n", .{@tagName(aborted)});
+        }
+    };
+
     // In deferred mode the tool list is re-resolved at the start of
     // every act, so tools promoted by earlier acts (tool_search hits, actual
     // invocations, plan hints) become visible. The list only ever grows, so

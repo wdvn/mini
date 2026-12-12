@@ -104,6 +104,8 @@ test "plan_monitor: step enforcement and replan suggestion" {
     const replan = try plan_monitor.generateReplanSuggestion(&plan, 0, 0.8, alloc);
     defer alloc.free(replan);
 
-    try std.testing.expect(std.mem.indexOf(u8, replan, "[Re-plan Required]") != null);
-    try std.testing.expect(std.mem.indexOf(u8, replan, "deviated from the active plan") != null);
+    try std.testing.expect(std.mem.indexOf(u8, replan, "[Realign Required]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, replan, "repeatedly diverged from the active plan") != null);
+    // No replan option in a drift advisory (mini#108 H5).
+    try std.testing.expect(std.mem.indexOf(u8, replan, "REPLAN") == null);
 }

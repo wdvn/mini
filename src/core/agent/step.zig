@@ -34,6 +34,8 @@ pub const GuidanceProgressContext = struct {
     ephemeral_blocks: ?[]proto.ContentBlock = null,
     progress_text: ?[]u8 = null,
     progress_blocks: ?[]proto.ContentBlock = null,
+    replan_notice_text: ?[]u8 = null,
+    replan_notice_blocks: ?[]proto.ContentBlock = null,
 
     pub fn init() GuidanceProgressContext {
         return .{};
@@ -44,6 +46,8 @@ pub const GuidanceProgressContext = struct {
         if (self.ephemeral_blocks) |b| alloc.free(b);
         if (self.progress_text) |t| alloc.free(t);
         if (self.progress_blocks) |b| alloc.free(b);
+        if (self.replan_notice_text) |t| alloc.free(t);
+        if (self.replan_notice_blocks) |b| alloc.free(b);
         self.* = .{};
     }
 
@@ -91,6 +95,20 @@ pub const GuidanceProgressContext = struct {
             const blocks = try loop.alloc.alloc(proto.ContentBlock, 1);
             blocks[0] = .{ .text = self.progress_text.? };
             self.progress_blocks = blocks;
+            try temp_input_msgs.append(loop.alloc, .{
+                .role = .user,
+                .content = blocks,
+            });
+        }
+
+        // Mini#108: harness correction for a rejected plan emission. Without it the
+        // model kept believing its new plan was live and re-emitted it every act
+        // (an unbounded, unaccounted replan loop).
+        if (loop.plan.takeReplanNotice(loop.alloc)) |notice| {
+            self.replan_notice_text = notice;
+            const blocks = try loop.alloc.alloc(proto.ContentBlock, 1);
+            blocks[0] = .{ .text = notice };
+            self.replan_notice_blocks = blocks;
             try temp_input_msgs.append(loop.alloc, .{
                 .role = .user,
                 .content = blocks,

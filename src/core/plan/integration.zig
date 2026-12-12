@@ -58,6 +58,28 @@ pub const PlanState = struct {
     had_plan_in_turn: bool = false,
     /// Number of replans admitted in the current turn (bounded by `max_replans_per_turn`).
     replan_count: usize = 0,
+    /// Plan emissions in the current turn, admitted OR rejected. A rejected plan
+    /// used to be free, so an LLM emitting a slightly-invalid plan on every act
+    /// could loop without consuming any budget (mini#108 H3).
+    replan_attempts: usize = 0,
+    /// One-shot notice explaining why the last emitted plan was rejected
+    /// (budget exhausted / invalid / no-op / progress loss). Injected before the
+    /// next act so the model's belief and the committed plan converge instead of
+    /// diverging into yet another replan (mini#108 H3).
+    replan_notice_buf: [512]u8 = undefined,
+    replan_notice_len: usize = 0,
+    /// Consecutive mismatches on the SAME step. One cross-category tool call is
+    /// not drift; a repeated mismatch on one step is (mini#108 H5).
+    drift_streak: usize = 0,
+    drift_streak_step: u64 = 0,
+    /// Consecutive verification failures on `verification_fail_step`. A replan
+    /// hint is only offered after a repeat failure on the same step (mini#108 H5).
+    verification_fail_count: usize = 0,
+    verification_fail_step: u64 = 0,
+    /// Set by `/plan replan`: allow ONE replan that discards finished steps.
+    /// Without this, progress-monotonicity would block a legitimate rewrite
+    /// forever (mini#108 H4).
+    from_scratch_authorized: bool = false,
     /// Highest plan ID allocated/seen in this session to guarantee strictly unique IDs.
     last_plan_id: u64 = 0,
 
@@ -98,6 +120,15 @@ pub const PlanState = struct {
 
     /// Maximum replans permitted within a single turn (PlanLooperModel.lean: verified_bounded_termination).
     pub const max_replans_per_turn: usize = 3;
+    /// Maximum plan emissions per turn, admitted or rejected. Bounds the
+    /// "invalid plan every act" loop that the per-admission cap cannot see.
+    pub const max_replan_attempts_per_turn: usize = 6;
+    /// Maximum replans in one plan lineage (parent -> child -> ...). Persisted
+    /// inside the plan, so it also bounds replanning across restores and process
+    /// restarts, not just per turn (mini#108 H6).
+    pub const max_replans_per_lineage: u32 = 8;
+    /// Maximum times the same unfinished plan may be resumed from the store.
+    pub const max_resumes: u32 = 2;
 
     pub const PhaseTransition = struct {
         from: plan_mod.PlanPhase,
@@ -200,6 +231,9 @@ pub const PlanState = struct {
         }
         if (is_restored) {
             new_plan.revision +|= 1;
+            // Count the resume in the plan itself so the budget survives further
+            // turns/restarts instead of resetting every time (mini#108 H6).
+            new_plan.resume_count +|= 1;
             self.last_plan_id = @max(self.last_plan_id, new_plan.id);
         } else {
             if (self.last_plan_id > 0 and new_plan.id <= self.last_plan_id) {
@@ -230,6 +264,10 @@ pub const PlanState = struct {
         if (self.request_hash != 0) self.current_plan.?.request_hash = self.request_hash;
         self.plan_ctx = .{};
         self.plan_drift_score = 0.0;
+        self.drift_streak = 0;
+        self.drift_streak_step = 0;
+        self.verification_fail_count = 0;
+        self.verification_fail_step = 0;
         self.final_answer_blocks = 0;
         self.last_verification_error_len = 0;
         self.had_plan_in_turn = true;
@@ -534,9 +572,18 @@ pub const PlanState = struct {
             return null;
         };
         if (self.last_verification_error_len > 0) {
-            buf.print("\nLast verification failure: {s}\nIf the declared verification target itself is broken/unrelated, emit an updated fenced ```json plan to replan with an accurate verification check.", .{
+            buf.print("\nLast verification failure: {s}\n", .{
                 self.last_verification_error_buf[0..self.last_verification_error_len],
             }) catch {};
+            // Only a REPEAT failure on the same step justifies rewriting the plan:
+            // one failed check usually means the code is not done yet, not that the
+            // approach is wrong. Offering a replan on every failure is what turned
+            // a high-effort model into a replan machine (mini#108 H5).
+            if (self.verification_fail_count >= 2) {
+                buf.writeAll("This acceptance check failed more than once on the same step. If the declared verification target itself is broken/unrelated, emit an updated fenced ```json plan that keeps every finished step and only corrects that check; otherwise fix the work and re-run the same check.") catch {};
+            } else {
+                buf.writeAll("Fix the remaining work and re-run the same verification check. Do not replan for a single failure.") catch {};
+            }
         }
         return buf.toOwnedSlice() catch null;
     }
@@ -594,10 +641,12 @@ pub const PlanState = struct {
         // If structured planning is enabled, attempt to parse structured plan from summary
         if (self.enable_structured_planning and self.current_plan == null) {
             if (self.tryExtractPlan(summary, "plan summary")) |raw_plan| {
+                self.replan_attempts +|= 1;
                 const is_subsequent = self.had_plan_in_turn;
-                if (is_subsequent and self.replan_count >= max_replans_per_turn) {
+                if (self.replan_attempts > max_replan_attempts_per_turn or self.replanBudgetExceeded(is_subsequent)) {
                     var mut_p = raw_plan;
                     mut_p.deinit(self.alloc);
+                    self.setReplanNotice("Plan rejected: replan budget exhausted. Keep executing the active plan.", .{});
                     return;
                 }
                 if (self.admitLlmPlan(raw_plan)) |admitted| {
@@ -645,12 +694,96 @@ pub const PlanState = struct {
         self.loop_plan_retries = 0;
         self.plan_execution_pending = false;
         self.last_phase_transition = null;
-        self.had_plan_in_turn = false;
+        // A live plan can survive into a new turn when the previous turn ended
+        // abnormally (interrupt/backend error: `settleOnTurnEnd` never ran). In
+        // that case the plan admitted this turn IS a replan of a live plan, so
+        // it must be accounted for; setting this to a hard `false` handed out a
+        // free, uncapped replan exactly then (mini#108 H1).
+        self.had_plan_in_turn = self.current_plan != null;
         self.replan_count = 0;
+        self.replan_attempts = 0;
+        self.drift_streak = 0;
+        self.drift_streak_step = 0;
+        self.verification_fail_count = 0;
+        self.verification_fail_step = 0;
+        self.replan_notice_len = 0;
+        self.from_scratch_authorized = false;
         if (self.current_plan == null) {
             self.clearPlan();
         }
         self.clearProgress();
+    }
+
+    // -----------------------------------------------------------------------
+    // Replan budget & notices (mini#108)
+    // -----------------------------------------------------------------------
+
+    /// True when another replan must not be admitted. Two independent budgets:
+    /// per turn (`max_replans_per_turn`) and per lineage (`max_replans_per_lineage`,
+    /// carried inside the plan so it survives restore/restart).
+    fn replanBudgetExceeded(self: *const PlanState, is_subsequent: bool) bool {
+        if (is_subsequent and self.replan_count >= max_replans_per_turn) return true;
+        if (self.current_plan) |*p| {
+            if (p.replan_count >= max_replans_per_lineage) return true;
+        }
+        return false;
+    }
+
+    /// Record why the last plan emission was rejected. Consumed once by
+    /// `takeReplanNotice` and injected before the next act.
+    fn setReplanNotice(self: *PlanState, comptime fmt: []const u8, args: anytype) void {
+        const text = std.fmt.bufPrint(&self.replan_notice_buf, fmt, args) catch return;
+        self.replan_notice_len = text.len;
+    }
+
+    /// Take (and clear) the pending replan notice. Caller frees a non-null slice.
+    pub fn takeReplanNotice(self: *PlanState, alloc: Allocator) ?[]u8 {
+        if (self.replan_notice_len == 0) return null;
+        const out = alloc.dupe(u8, self.replan_notice_buf[0..self.replan_notice_len]) catch {
+            self.replan_notice_len = 0;
+            return null;
+        };
+        self.replan_notice_len = 0;
+        return out;
+    }
+
+    /// Human-readable label for the step the committed plan expects next.
+    fn activeStepLabel(self: *const PlanState, buf: []u8) []const u8 {
+        const p = &(self.current_plan orelse return "the committed plan");
+        const idx = self.plan_ctx.current_step_idx;
+        if (idx < p.steps.items.len) {
+            const s = &p.steps.items[idx];
+            if (s.tool_hint) |hint| {
+                return std.fmt.bufPrint(buf, "step #{d} ({s}) with {s}", .{ s.id, s.description, hint }) catch "the next step";
+            }
+            return std.fmt.bufPrint(buf, "step #{d} ({s})", .{ s.id, s.description }) catch "the next step";
+        }
+        return "the next step";
+    }
+
+    /// Authorize ONE replan that discards finished steps (`/plan replan`).
+    /// Progress monotonicity rejects such replans by default, so an authorised
+    /// rewrite needs an explicit human signal. Returns false with no live plan.
+    pub fn authorizeFromScratchReplan(self: *PlanState) bool {
+        if (self.current_plan == null) return false;
+        self.from_scratch_authorized = true;
+        return true;
+    }
+
+    /// Note a verification failure for `step_id`; repeated failures on the same
+    /// step are the only defensible reason to invite a replan (mini#108 H5).
+    pub fn noteVerificationFailure(self: *PlanState, step_id: u64) void {
+        if (self.verification_fail_count == 0 or self.verification_fail_step != step_id) {
+            self.verification_fail_step = step_id;
+            self.verification_fail_count = 0;
+        }
+        self.verification_fail_count +|= 1;
+    }
+
+    /// Reset verification-failure tracking after a successful commit.
+    pub fn noteVerificationPassed(self: *PlanState) void {
+        self.verification_fail_count = 0;
+        self.verification_fail_step = 0;
     }
 
     // -----------------------------------------------------------------------
@@ -680,13 +813,24 @@ pub const PlanState = struct {
     ///    every step `status = .pending`, `verification_status = .skipped`,
     ///    `completed_at = null`) so the LLM can never self-certify completion
     ///    without passing through `CommitMiddleware`.
+    /// 3. Progress monotonicity (mini#108 H4): carries finished steps over from the
+    ///    plan being replaced and refuses a replan that would discard them. A
+    ///    rewrite that changes a step's acceptance check is *not* carried over —
+    ///    the new check must actually run.
+    /// 4. Inherits the lineage replan counter from the replaced plan so the
+    ///    budget cannot be reset by re-emitting a plan (H6).
     fn admitLlmPlan(self: *PlanState, raw_plan: plan_mod.Plan) ?plan_mod.Plan {
         // PSEUDOCODE:
         // 1. Validate non-empty acyclic DAG with unique step IDs; free & reject if invalid.
         // 2. Sanitize plan.phase -> .proposed and every step -> .pending / .skipped.
-        // 3. Return sanitized plan ready for setStructuredPlan.
+        // 3. Zero untrusted telemetry; if a live plan exists, merge finished steps
+        //    and reject when finished work would be lost (unless authorised).
+        // 4. Return sanitized plan ready for setStructuredPlan.
         var plan = raw_plan;
         if (!plan_mod.isValidDAG(plan.steps.items)) {
+            var lbuf: [160]u8 = undefined;
+            const label = self.activeStepLabel(&lbuf);
+            self.setReplanNotice("Plan rejected: invalid plan (empty, duplicate step ids, or dependency cycle). Keep executing {s}; do not emit another plan this turn.", .{label});
             if (!utils.isSubagent()) {
                 main.stderrPrint("[agent] Warning: rejected invalid LLM plan (empty, duplicate step IDs, or dependency cycle)\n", .{});
             }
@@ -700,6 +844,27 @@ pub const PlanState = struct {
             step.verification_status = .skipped;
             step.completed_at = null;
         }
+        // Telemetry is harness-owned, never model-owned (untrusted input).
+        plan.replan_count = 0;
+        plan.resume_count = 0;
+        if (self.current_plan) |*prev| {
+            plan.mergeCommittedFrom(prev);
+            if (plan.finishedCount() < prev.finishedCount()) {
+                if (!self.from_scratch_authorized) {
+                    var lbuf: [160]u8 = undefined;
+                    const label = self.activeStepLabel(&lbuf);
+                    self.setReplanNotice("Plan rejected: it would discard {d} already finished step(s) of the active plan (progress monotonicity). Keep executing {s}. If a rewrite is really required, the user must authorise it with /plan replan.", .{ prev.finishedCount() - plan.finishedCount(), label });
+                    if (!utils.isSubagent()) {
+                        main.stderrPrint("[agent] Warning: rejected LLM replan that would lose committed progress ({d} finished steps)\n", .{prev.finishedCount()});
+                    }
+                    plan.deinit(self.alloc);
+                    return null;
+                }
+                self.from_scratch_authorized = false;
+            }
+            plan.replan_count = @intCast(@min(@as(u64, prev.replan_count) + 1, std.math.maxInt(u32)));
+            plan.parent_plan_id = prev.id;
+        }
         return plan;
     }
 
@@ -707,62 +872,70 @@ pub const PlanState = struct {
     /// Called for each text block in the response.
     pub fn tryDetectPlanInResponse(self: *PlanState, text: []const u8) void {
         // PSEUDOCODE:
-        // 1. If structured planning is enabled:
-        //    a. Enforce per-turn replan cap whenever a plan was already admitted in this turn
-        //       (`had_plan_in_turn and replan_count >= max_replans_per_turn`) so replans cannot
-        //       reset `final_answer_blocks` unboundedly (PlanLooperModel.lean: verified_bounded_termination).
-        //    b. Extract plan: full parser when `current_plan == null`, explicit JSON-only (`extractJsonPlan`)
-        //       when replacing an active plan (prevents Markdown summaries triggering false replans).
-        //    c. Pass through `admitLlmPlan` (DAG validation + untrusted status/phase sanitization).
-        //    d. Link `parent_plan_id` if replacing active plan, increment `replan_count` if `had_plan_in_turn`,
-        //       and activate via `setStructuredPlan`.
-        // 2. Else fallback to legacy text plan detection.
-        if (self.enable_structured_planning) {
-            const is_subsequent = self.had_plan_in_turn;
-            if (self.current_plan == null) {
-                if (self.tryExtractPlan(text, "response text")) |raw_plan| {
-                    if (is_subsequent and self.replan_count >= max_replans_per_turn) {
-                        var mut_plan = raw_plan;
-                        mut_plan.deinit(self.alloc);
-                        if (!utils.isSubagent()) {
-                            main.stderrPrint("[agent] Warning: replan budget exhausted ({d}/{d}); ignoring new plan\n", .{ self.replan_count, max_replans_per_turn });
-                        }
-                        return;
-                    }
-                    if (self.admitLlmPlan(raw_plan)) |admitted| {
-                        if (is_subsequent) self.replan_count += 1;
-                        self.setStructuredPlan(admitted);
-                        if (!utils.isSubagent()) {
-                            main.stderrPrint("[agent] Structured plan detected: {d} steps\n", .{self.current_plan.?.stepCount()});
-                        }
-                    }
-                }
-            } else {
-                const replan_opt = plan_parser.extractJsonPlan(text, self.alloc) catch null;
-                if (replan_opt) |raw_replan| {
-                    if (is_subsequent and self.replan_count >= max_replans_per_turn) {
-                        var mut_replan = raw_replan;
-                        mut_replan.deinit(self.alloc);
-                        if (!utils.isSubagent()) {
-                            main.stderrPrint("[agent] Warning: replan budget exhausted ({d}/{d}); continuing active plan\n", .{ self.replan_count, max_replans_per_turn });
-                        }
-                        return;
-                    }
-                    if (self.admitLlmPlan(raw_replan)) |admitted| {
-                        var mut_replan = admitted;
-                        mut_replan.parent_plan_id = self.current_plan.?.id;
-                        if (is_subsequent) self.replan_count += 1;
-                        self.setStructuredPlan(mut_replan);
-                        if (!utils.isSubagent()) {
-                            main.stderrPrint("[agent] Structured plan replanned: {d} steps\n", .{self.current_plan.?.stepCount()});
-                        }
-                    }
-                }
-            }
-        } else {
-            // Legacy plan detection fallback only when structured planning is disabled
+        // 1. Structured planning only; otherwise fall back to legacy text detection.
+        // 2. Extract a candidate (full parser when no live plan, explicit JSON-only
+        //    when replacing one, so Markdown summaries cannot fake a replan).
+        // 3. Count the ATTEMPT whether or not it is admitted, and cap attempts: a
+        //    rejected plan used to be free, so an invalid plan on every act looped
+        //    forever (mini#108 H3).
+        // 4. Enforce per-turn AND per-lineage replan caps.
+        // 5. Dedup: an identical re-emission is a no-op that STILL consumes budget (H7).
+        // 6. Admit (DAG + sanitize + progress monotonicity) then activate.
+        if (!self.enable_structured_planning) {
             if (detectPlanInText(text)) |plan_summary| {
                 self.setPlan(plan_summary);
+            }
+            return;
+        }
+
+        var raw = if (self.current_plan == null)
+            (self.tryExtractPlan(text, "response text") orelse return)
+        else
+            (plan_parser.extractJsonPlan(text, self.alloc) catch null) orelse return;
+
+        self.replan_attempts +|= 1;
+        const is_subsequent = self.had_plan_in_turn or self.current_plan != null;
+        var lbuf: [160]u8 = undefined;
+        const label = self.activeStepLabel(&lbuf);
+
+        if (self.replan_attempts > max_replan_attempts_per_turn) {
+            self.setReplanNotice("Plan rejected: {d} plan emissions this turn (cap {d}) without progress. Stop replanning and execute {s}.", .{ self.replan_attempts, max_replan_attempts_per_turn, label });
+            if (!utils.isSubagent()) {
+                main.stderrPrint("[agent] Warning: replan attempt cap reached ({d}/{d}); ignoring new plan\n", .{ self.replan_attempts, max_replan_attempts_per_turn });
+            }
+            raw.deinit(self.alloc);
+            return;
+        }
+        if (self.replanBudgetExceeded(is_subsequent)) {
+            const lineage: u32 = if (self.current_plan) |*p| p.replan_count else 0;
+            self.setReplanNotice("Plan rejected: replan budget exhausted (turn {d}/{d}, lineage {d}/{d}). Stop replanning and execute {s}. If the active plan itself is wrong, say exactly which step and why.", .{ self.replan_count, max_replans_per_turn, lineage, max_replans_per_lineage, label });
+            if (!utils.isSubagent()) {
+                main.stderrPrint("[agent] Warning: replan budget exhausted (turn {d}/{d}, lineage {d}/{d}); continuing active plan\n", .{ self.replan_count, max_replans_per_turn, lineage, max_replans_per_lineage });
+            }
+            raw.deinit(self.alloc);
+            return;
+        }
+        // H7: identical re-emission changes nothing, but must not be free.
+        if (self.current_plan) |*prev| {
+            if (prev.sameContentAs(&raw)) {
+                self.setReplanNotice("Plan rejected: identical to the active plan (no change). Keep executing {s}; do not re-emit an unchanged plan.", .{label});
+                if (!utils.isSubagent()) {
+                    main.stderrPrint("[agent] Warning: ignored unchanged plan re-emission (replan_attempts={d})\n", .{self.replan_attempts});
+                }
+                raw.deinit(self.alloc);
+                return;
+            }
+        }
+
+        const admitted = self.admitLlmPlan(raw) orelse return; // frees on rejection
+        if (is_subsequent) self.replan_count += 1;
+        const was_replan = self.current_plan != null;
+        self.setStructuredPlan(admitted);
+        if (!utils.isSubagent()) {
+            if (was_replan) {
+                main.stderrPrint("[agent] Structured plan replanned: {d} steps (lineage replans: {d})\n", .{ self.current_plan.?.stepCount(), self.current_plan.?.replan_count });
+            } else {
+                main.stderrPrint("[agent] Structured plan detected: {d} steps\n", .{self.current_plan.?.stepCount()});
             }
         }
     }
@@ -782,7 +955,25 @@ pub const PlanState = struct {
             // are not re-activated.
             const restored = self.plan_store.?.restoreRunningWithMaxAge(req_hash, default_restore_max_age_ms) catch null;
             if (restored) |plan| {
-                self.setStructuredPlanInternal(plan, true);
+                var p = plan;
+                // H6: do not re-arm the same unfinished plan forever. Every
+                // restore used to hand out a brand-new replan budget, so a
+                // repeated request (cron/subagent/"continue") replanned without
+                // limit across days. Once the resume budget is spent, record the
+                // plan honestly terminal so it is never resurrected again.
+                if (p.resume_count >= max_resumes) {
+                    const done = p.completedCount();
+                    const total = p.stepCount();
+                    const replans = p.replan_count;
+                    const plan_id = p.id;
+                    _ = plan_mw.commitPhase(&p, &self.plan_ctx, .failed, self.plan_store);
+                    p.deinit(self.alloc);
+                    if (!utils.isSubagent()) {
+                        main.stderrPrint("[agent] Plan #{d} not resumed: still {d}/{d} after {d} resumes / {d} replans; recorded as failed (use /plan list).\n", .{ plan_id, done, total, max_resumes, replans });
+                    }
+                    return;
+                }
+                self.setStructuredPlanInternal(p, true);
                 if (self.current_plan.?.findReadyStepIndex()) |idx| {
                     self.plan_ctx.current_step_idx = idx;
                 }
@@ -827,7 +1018,10 @@ pub const PlanState = struct {
             progress_buf.writeAll(progress_msg) catch return null;
             progress_buf.writeAll("\n") catch return null;
 
-            if (self.plan_drift_score > 0.5) {
+            // Replanning is only invited after a REPEATED failure on the same
+            // step (the check itself is likely wrong). A single mismatch is
+            // handled by the commit path, not by drifting into a new plan.
+            if (self.plan_drift_score > 1.0 and self.drift_streak >= 2) {
                 progress_buf.writeAll(prompts_mod.progress_drift_warn) catch return null;
             }
         } else if (self.plan_active and self.plan_summary_len > 0) {
@@ -1646,25 +1840,52 @@ pub const PlanState = struct {
         defer ps.deinit();
         ps.resetTurn();
 
-        const plan_json =
+        // Every emission must differ from the live plan: an identical re-emission
+        // is now a no-op that still consumes attempt budget (mini#108 H7).
+        const plan_v = [_][]const u8{
             \\```json
             \\{"task":"loop","phase":"proposed","steps":[
-            \\  {"id":1,"description":"Work","dependencies":[],"tool_hint":"bash"}
+            \\  {"id":1,"description":"Work v1","dependencies":[],"tool_hint":"bash"}
             \\]}
             \\```
-        ;
+            ,
+            \\```json
+            \\{"task":"loop","phase":"proposed","steps":[
+            \\  {"id":1,"description":"Work v2","dependencies":[],"tool_hint":"bash"}
+            \\]}
+            \\```
+            ,
+            \\```json
+            \\{"task":"loop","phase":"proposed","steps":[
+            \\  {"id":1,"description":"Work v3","dependencies":[],"tool_hint":"bash"}
+            \\]}
+            \\```
+            ,
+            \\```json
+            \\{"task":"loop","phase":"proposed","steps":[
+            \\  {"id":1,"description":"Work v4","dependencies":[],"tool_hint":"bash"}
+            \\]}
+            \\```
+            ,
+            \\```json
+            \\{"task":"loop","phase":"proposed","steps":[
+            \\  {"id":1,"description":"Work v5","dependencies":[],"tool_hint":"bash"}
+            \\]}
+            \\```
+            ,
+        };
         // Initial plan (replan_count = 0)
-        ps.tryDetectPlanInResponse(plan_json);
+        ps.tryDetectPlanInResponse(plan_v[0]);
         try std.testing.expectEqual(@as(usize, 0), ps.replan_count);
 
         // Replans 1 & 2 succeed
-        ps.tryDetectPlanInResponse(plan_json);
-        ps.tryDetectPlanInResponse(plan_json);
+        ps.tryDetectPlanInResponse(plan_v[1]);
+        ps.tryDetectPlanInResponse(plan_v[2]);
         try std.testing.expectEqual(@as(usize, 2), ps.replan_count);
 
         // Reject active plan and emit 3rd replan in same turn -> counts toward cap (3/3)
         try std.testing.expect(ps.reject());
-        ps.tryDetectPlanInResponse(plan_json);
+        ps.tryDetectPlanInResponse(plan_v[3]);
         try std.testing.expectEqual(@as(usize, PlanState.max_replans_per_turn), ps.replan_count);
         const capped_id = ps.current_plan.?.id;
 
@@ -1674,10 +1895,253 @@ pub const PlanState = struct {
         try std.testing.expectEqual(@as(usize, final_answer_block_cap), ps.final_answer_blocks);
 
         // 4th replan attempt MUST be rejected and MUST NOT reset final_answer_blocks
-        ps.tryDetectPlanInResponse(plan_json);
+        ps.tryDetectPlanInResponse(plan_v[4]);
         try std.testing.expectEqual(capped_id, ps.current_plan.?.id);
         try std.testing.expectEqual(@as(usize, final_answer_block_cap), ps.final_answer_blocks);
         try std.testing.expect(ps.decideEndTurn() == .stall);
+        // The rejection is explained to the model instead of being silent (H3).
+        const notice = ps.takeReplanNotice(alloc);
+        try std.testing.expect(notice != null);
+        if (notice) |n| {
+            defer alloc.free(n);
+            try std.testing.expect(std.mem.indexOf(u8, n, "replan budget exhausted") != null);
+        }
+    }
+
+    // -------------------------------------------------------------------
+    // mini#108: replan bounds across turn boundaries (aborted turns, attempt
+    // budget, progress monotonicity, dedup, lineage persistence).
+    // -------------------------------------------------------------------
+
+    const h_test_plan_v1 =
+        \\```json
+        \\{"task":"issue108","phase":"proposed","steps":[
+        \\  {"id":1,"description":"Edit the file","dependencies":[],"tool_hint":"file_edit"},
+        \\  {"id":2,"description":"Run the tests","dependencies":[1],"tool_hint":"bash"}
+        \\]}
+        \\```
+    ;
+
+    test "mini#108 H1: a replan of a plan that survived an aborted turn is counted" {
+        const alloc = std.testing.allocator;
+        var ps = PlanState{ .alloc = alloc, .enable_structured_planning = true };
+        defer ps.deinit();
+        ps.resetTurn();
+
+        ps.tryDetectPlanInResponse(h_test_plan_v1);
+        try std.testing.expect(ps.current_plan != null);
+        try std.testing.expectEqual(@as(usize, 0), ps.replan_count);
+
+        // Abnormal exit: the turn restarts WITHOUT settleOnTurnEnd having run, so
+        // the plan is still live. The next emission must be a counted replan
+        // (previously `had_plan_in_turn` was forced to false -> free replan).
+        ps.resetTurn();
+        try std.testing.expect(ps.current_plan != null);
+        try std.testing.expect(ps.had_plan_in_turn);
+
+        ps.tryDetectPlanInResponse(
+            \\```json
+            \\{"task":"issue108","phase":"proposed","steps":[
+            \\  {"id":1,"description":"Edit the file","dependencies":[],"tool_hint":"file_edit"},
+            \\  {"id":2,"description":"Run the tests twice","dependencies":[1],"tool_hint":"bash"}
+            \\]}
+            \\```
+        );
+        try std.testing.expectEqual(@as(usize, 1), ps.replan_count);
+        try std.testing.expectEqual(@as(u32, 1), ps.current_plan.?.replan_count);
+    }
+
+    test "mini#108 H3: rejected plan emissions consume the attempt budget and are explained" {
+        const alloc = std.testing.allocator;
+        var ps = PlanState{ .alloc = alloc, .enable_structured_planning = true };
+        defer ps.deinit();
+        ps.resetTurn();
+
+        const cyclic =
+            \\```json
+            \\{"task":"cycle","phase":"proposed","steps":[
+            \\  {"id":1,"description":"A","dependencies":[2],"tool_hint":"bash"},
+            \\  {"id":2,"description":"B","dependencies":[1],"tool_hint":"bash"}
+            \\]}
+            \\```
+        ;
+        // Counting attempts (not just admissions) is what stops the "invalid
+        // plan every act" loop that burned no budget before.
+        var i: usize = 0;
+        while (i < PlanState.max_replan_attempts_per_turn) : (i += 1) {
+            ps.tryDetectPlanInResponse(cyclic);
+        }
+        try std.testing.expect(ps.current_plan == null);
+        try std.testing.expectEqual(PlanState.max_replan_attempts_per_turn, ps.replan_attempts);
+
+        // A valid plan arriving after the attempt cap is refused and explained.
+        ps.tryDetectPlanInResponse(h_test_plan_v1);
+        try std.testing.expect(ps.current_plan == null);
+        const notice = ps.takeReplanNotice(alloc) orelse return error.TestExpectedNotice;
+        defer alloc.free(notice);
+        try std.testing.expect(std.mem.indexOf(u8, notice, "plan emissions this turn") != null);
+    }
+
+    test "mini#108 H4: replan keeps finished steps and refuses progress loss" {
+        const alloc = std.testing.allocator;
+        var ps = PlanState{ .alloc = alloc, .enable_structured_planning = true };
+        defer ps.deinit();
+        ps.resetTurn();
+
+        ps.tryDetectPlanInResponse(h_test_plan_v1);
+        try std.testing.expect(ps.current_plan != null);
+        {
+            const live = &ps.current_plan.?;
+            try std.testing.expectEqual(plan_mw.CommitResult.committed, plan_mw.commitStepStatus(live, &ps.plan_ctx, 0, .completed, null));
+        }
+        try std.testing.expectEqual(@as(usize, 1), ps.current_plan.?.finishedCount());
+
+        // Replan that keeps step 1 (same id + description + verification): the
+        // finished step is carried over instead of being silently reset.
+        ps.tryDetectPlanInResponse(
+            \\```json
+            \\{"task":"issue108","phase":"proposed","steps":[
+            \\  {"id":1,"description":"Edit the file","dependencies":[],"tool_hint":"file_edit"},
+            \\  {"id":2,"description":"Run the full test suite","dependencies":[1],"tool_hint":"bash"}
+            \\]}
+            \\```
+        );
+        try std.testing.expectEqual(@as(usize, 1), ps.current_plan.?.finishedCount());
+        try std.testing.expectEqual(plan_mod.StepStatus.completed, ps.current_plan.?.steps.items[0].status);
+
+        // Replan that drops the finished step entirely is refused by default.
+        const lost_id = ps.current_plan.?.id;
+        ps.tryDetectPlanInResponse(
+            \\```json
+            \\{"task":"issue108","phase":"proposed","steps":[
+            \\  {"id":9,"description":"Something else","dependencies":[],"tool_hint":"bash"}
+            \\]}
+            \\```
+        );
+        try std.testing.expectEqual(lost_id, ps.current_plan.?.id);
+        try std.testing.expectEqual(@as(usize, 1), ps.current_plan.?.finishedCount());
+        const notice = ps.takeReplanNotice(alloc) orelse return error.TestExpectedNotice;
+        defer alloc.free(notice);
+        try std.testing.expect(std.mem.indexOf(u8, notice, "discard") != null);
+
+        // ...unless the human authorises the rewrite once (`/plan replan`).
+        try std.testing.expect(ps.authorizeFromScratchReplan());
+        ps.tryDetectPlanInResponse(
+            \\```json
+            \\{"task":"issue108","phase":"proposed","steps":[
+            \\  {"id":9,"description":"Something else","dependencies":[],"tool_hint":"bash"}
+            \\]}
+            \\```
+        );
+        try std.testing.expect(!std.mem.eql(u8, ps.current_plan.?.steps.items[0].description, "Edit the file"));
+        try std.testing.expectEqual(@as(usize, 0), ps.current_plan.?.finishedCount());
+    }
+
+    test "mini#108 H7: identical re-emission is a no-op that still consumes budget" {
+        const alloc = std.testing.allocator;
+        var ps = PlanState{ .alloc = alloc, .enable_structured_planning = true };
+        defer ps.deinit();
+        ps.resetTurn();
+
+        ps.tryDetectPlanInResponse(h_test_plan_v1);
+        const plan_id = ps.current_plan.?.id;
+        const revision = ps.current_plan.?.revision;
+        ps.final_answer_blocks = 1;
+
+        ps.tryDetectPlanInResponse(h_test_plan_v1);
+        try std.testing.expectEqual(plan_id, ps.current_plan.?.id);
+        try std.testing.expectEqual(revision, ps.current_plan.?.revision);
+        // No admission, but the attempt is accounted for and explained.
+        try std.testing.expectEqual(@as(usize, 0), ps.replan_count);
+        try std.testing.expectEqual(@as(usize, 2), ps.replan_attempts);
+        try std.testing.expectEqual(@as(usize, 1), ps.final_answer_blocks);
+        const notice = ps.takeReplanNotice(alloc) orelse return error.TestExpectedNotice;
+        defer alloc.free(notice);
+        try std.testing.expect(std.mem.indexOf(u8, notice, "identical") != null);
+    }
+
+    test "mini#108 H6: lineage replan cap is carried by the plan itself" {
+        const alloc = std.testing.allocator;
+        var ps = PlanState{ .alloc = alloc, .enable_structured_planning = true };
+        defer ps.deinit();
+        ps.resetTurn();
+
+        ps.tryDetectPlanInResponse(h_test_plan_v1);
+        ps.current_plan.?.replan_count = PlanState.max_replans_per_lineage;
+
+        ps.tryDetectPlanInResponse(
+            \\```json
+            \\{"task":"issue108","phase":"proposed","steps":[
+            \\  {"id":1,"description":"Edit another file","dependencies":[],"tool_hint":"file_edit"}
+            \\]}
+            \\```
+        );
+        const before = ps.current_plan.?.id;
+        ps.tryDetectPlanInResponse(
+            \\```json
+            \\{"task":"issue108","phase":"proposed","steps":[
+            \\  {"id":1,"description":"Edit a third file","dependencies":[],"tool_hint":"file_edit"}
+            \\]}
+            \\```
+        );
+        try std.testing.expectEqual(before, ps.current_plan.?.id);
+        const notice = ps.takeReplanNotice(alloc) orelse return error.TestExpectedNotice;
+        defer alloc.free(notice);
+        try std.testing.expect(std.mem.indexOf(u8, notice, "lineage") != null);
+    }
+
+    test "mini#108 H6: resume budget stops re-arming the same stalled plan" {
+        const alloc = std.testing.allocator;
+        var buf: [256]u8 = undefined;
+        const dir = try std.fmt.bufPrint(&buf, "/tmp/mini_plan_resume_cap_{d}", .{std.c.getpid()});
+        std.Io.Dir.cwd().deleteTree(std.testing.io, dir) catch {};
+        defer std.Io.Dir.cwd().deleteTree(std.testing.io, dir) catch {};
+
+        var cas = try cas_mod.CAS.init(alloc, std.testing.io, dir);
+        defer cas.deinit();
+        const store = try alloc.create(plan_store_mod.PlanStore);
+        store.* = try plan_store_mod.PlanStore.init(alloc, std.testing.io, cas, dir);
+        defer { store.deinit(); alloc.destroy(store); }
+
+        const prompt = "finish the migration";
+        const req_hash = std.hash.Fnv1a_64.hash(prompt);
+
+        var p = try plan_mod.Plan.init(alloc, "resume cap", req_hash);
+        defer p.deinit(alloc);
+        try p.addStepWithDetails(alloc, 1, "Do the work", &.{}, "bash");
+        p.phase = .stalled;
+        p.resume_count = PlanState.max_resumes;
+        try store.save(&p);
+
+        var ps = PlanState{ .alloc = alloc, .enable_structured_planning = true, .plan_store = store };
+        defer ps.deinit();
+        ps.tryRestoreFromStore(prompt);
+        // Budget spent: do not resurrect, and record it honestly terminal so it
+        // is never re-armed again.
+        try std.testing.expect(ps.current_plan == null);
+        var settled = (try store.restore(req_hash)) orelse return error.TestExpectedPlan;
+        defer settled.deinit(alloc);
+        try std.testing.expectEqual(plan_mod.PlanPhase.failed, settled.phase);
+
+        ps.tryRestoreFromStore(prompt);
+        try std.testing.expect(ps.current_plan == null);
+    }
+
+    test "mini#108 H5: verification failures only accumulate per step" {
+        const alloc = std.testing.allocator;
+        var ps = PlanState{ .alloc = alloc };
+        defer ps.deinit();
+        try std.testing.expectEqual(@as(usize, 0), ps.verification_fail_count);
+        ps.noteVerificationFailure(1);
+        ps.noteVerificationFailure(1);
+        try std.testing.expectEqual(@as(usize, 2), ps.verification_fail_count);
+        try std.testing.expectEqual(@as(u64, 1), ps.verification_fail_step);
+        // A different step restarts the streak: "failed twice" is per step.
+        ps.noteVerificationFailure(2);
+        try std.testing.expectEqual(@as(usize, 1), ps.verification_fail_count);
+        try std.testing.expectEqual(@as(u64, 2), ps.verification_fail_step);
+        ps.noteVerificationPassed();
+        try std.testing.expectEqual(@as(usize, 0), ps.verification_fail_count);
     }
 
     test "PlanLooperModel Inv2: stale same-id store snapshot (after save failure) never shadows newer live revision" {

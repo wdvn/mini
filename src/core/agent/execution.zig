@@ -147,16 +147,33 @@ pub fn trackPlanToolExecution(self: *AgentLoop, act_id: usize, tu: proto.ToolUse
     }
 
     {
+        // Drift is a REPEATED mismatch on the SAME step, not one exploratory
+        // tool call. A single `file_read` while the step hints `file_edit` used to
+        // score 0.8 and trigger a "re-plan" advisory, which high-effort thinking
+        // models answered by rewriting the plan every turn (mini#108 H5).
         if (plan_monitor.checkPlanDrift(plan, &self.plan.plan_ctx, tu.name)) |d| {
+            if (self.plan.drift_streak_step != d.step_id) {
+                self.plan.drift_streak_step = d.step_id;
+                self.plan.drift_streak = 0;
+                self.plan.plan_drift_score = 0.0;
+            }
+            self.plan.drift_streak +|= 1;
             self.plan.plan_drift_score += d.drift_score;
-            if (self.plan.plan_drift_score > 0.8) {
+            if (self.plan.drift_streak >= 2 and self.plan.plan_drift_score > 1.0) {
                 const c = try plan_monitor.generateReplanSuggestion(plan, self.plan.plan_ctx.steps_completed, self.plan.plan_drift_score, self.alloc);
                 defer self.alloc.free(c);
                 drift_advisory = try std.fmt.allocPrint(self.alloc, prompts_mod.plan_drift_advisory_prefix, .{c});
-                // Reset after surfacing advisory so it does not spam every subsequent
-                // tool call forever; continued drift will accumulate past threshold again.
+                // One advisory per streak: a fresh streak is required for the
+                // next one, so it cannot re-fire every act.
                 self.plan.plan_drift_score = 0.0;
+                self.plan.drift_streak = 0;
+                self.plan.drift_streak_step = 0;
             }
+        } else {
+            // The routed tool matched the step: progress, not drift.
+            if (self.plan.plan_drift_score > 0.0) self.plan.plan_drift_score *= 0.5;
+            self.plan.drift_streak = 0;
+            self.plan.drift_streak_step = 0;
         }
     }
 
@@ -197,16 +214,36 @@ pub fn trackPlanToolExecution(self: *AgentLoop, act_id: usize, tu: proto.ToolUse
         switch (res) {
             .committed => {
                 self.plan.plan_drift_score = 0.0;
+                self.plan.drift_streak = 0;
+                self.plan.drift_streak_step = 0;
+                self.plan.noteVerificationPassed();
                 self.plan.clearVerificationError();
                 if (!utils.isSubagent()) main.stderrPrint("[agent] Plan step completed: {s}\n", .{step_desc});
             },
             .rejected_verification => {
+                self.plan.noteVerificationFailure(step_id);
                 if (drift_advisory) |old| self.alloc.free(old);
                 const verif_cmd = if (plan.steps.items[candidate.step_idx].verification) |v| v.value else "";
-                const msg = if (verif_cmd.len > 0)
+                // A single failed check means "not done yet". Only a repeated
+                // failure on the same step hints that the check itself is wrong
+                // (mini#108 H5).
+                const msg = if (self.plan.verification_fail_count >= 2)
+                    if (verif_cmd.len > 0)
+                        try std.fmt.allocPrint(
+                            self.alloc,
+                            "[plan] Verification for step #{d} (check: `{s}`) did not pass (422: {s}) — the step is NOT complete. This check failed {d} times on this step: fix the work and re-run it, and only if the check itself is broken emit a corrected plan that keeps every finished step.",
+                            .{ step_id, verif_cmd, vtext, self.plan.verification_fail_count },
+                        )
+                    else
+                        try std.fmt.allocPrint(
+                            self.alloc,
+                            "[plan] Verification for step #{d} did not pass (422: {s}) — the step is NOT complete. Fix and re-run verification.",
+                            .{ step_id, vtext },
+                        )
+                else if (verif_cmd.len > 0)
                     try std.fmt.allocPrint(
                         self.alloc,
-                        "[plan] Verification for step #{d} (check: `{s}`) did not pass (422: {s}) — the step is NOT complete. Fix and re-run, or emit an updated fenced ```json plan to replan.",
+                        "[plan] Verification for step #{d} (check: `{s}`) did not pass (422: {s}) — the step is NOT complete. Fix the work and re-run this same check; a single failure is not a reason to replan.",
                         .{ step_id, verif_cmd, vtext },
                     )
                 else

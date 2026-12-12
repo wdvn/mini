@@ -543,10 +543,18 @@ fn handlePlanSlash(agent: *agent_mod.AgentLoop, sub_raw: []const u8) void {
         } else {
             main.stdoutPrint("[plan] No active plan to reject.\n", .{});
         }
+    } else if (std.mem.eql(u8, sub, "replan")) {
+        // Mini#108: replans that discard finished steps are refused by progress
+        // monotonicity; a human must authorise the one-time rewrite explicitly.
+        if (agent.plan.authorizeFromScratchReplan()) {
+            main.stdoutPrint("[plan] From-scratch replan authorised once — the next plan may drop finished steps.\n", .{});
+        } else {
+            main.stdoutPrint("[plan] No active plan to replan.\n", .{});
+        }
     } else if (std.mem.eql(u8, sub, "list")) {
         _ = agent.plan.listPlans(); // prints summary / error to stderr
     } else {
-        main.stdoutPrint("Usage: /plan on | off | status | approve | reject | list\n", .{});
+        main.stdoutPrint("Usage: /plan on | off | status | approve | reject | replan | list\n", .{});
     }
 }
 

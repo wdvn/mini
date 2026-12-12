@@ -715,7 +715,15 @@ def inv3_TurnIsolation (_ : SystemState) (_ : Action) (sAfter : SystemState) : B
 
 /-- Inv4 (Bounded Termination / Liveness):
     Within any single turn, replan count is bounded by `maxReplans` and total
-    end-turn reinjections are bounded by `(maxReplans + 1) * blockCap`. -/
+    end-turn reinjections are bounded by `(maxReplans + 1) * blockCap`.
+
+    SCOPE (mini#108): the bound is PER TURN, because `startTurn` resets
+    `replanCount` to 0 and `hadPlanInTurn` to false. This invariant therefore
+    says nothing about replanning across turns, restores, or restarts — a
+    multi-day session could replan without limit. Session-level bounds
+    (lineage counters carried inside the plan, attempt counting, progress
+    monotonicity) live in `PlanState` and are regression-tested in
+    `src/core/plan/integration.zig` (`mini#108`). -/
 def inv4_BoundedTermination (_ : SystemState) (_ : Action) (sAfter : SystemState) : Bool :=
   sAfter.replanCount <= maxReplans &&
   sAfter.blocks <= blockCap &&
@@ -2378,10 +2386,19 @@ theorem verified_turn_isolation {s : SystemState} (hReach : Reachable s) :
   have hInv := reachable_verified_inv hReach
   exact ⟨hInv.turnIso, noUncancel_of_storeTermMonotone hInv.termMonotone⟩
 
-/-- Corollary 4 (Bounded Termination / Liveness):
+/-- Corollary 4 (Bounded Termination / Liveness, PER TURN ONLY):
     Across ANY reachable state in ANY turn, replans are capped at `maxReplans = 3`,
     per-plan blocks at `blockCap = 2`, and total end-turn reinjections at
-    `(maxReplans + 1) * blockCap = 8`. Unbounded replan/reinject loops are impossible. -/
+    `(maxReplans + 1) * blockCap = 8`. Unbounded replan/reinject loops are impossible
+    WITHIN A TURN.
+
+    Honest scope (mini#108): this is not a session bound. `startTurn` zeroes
+    `replanCount`/`hadPlanInTurn`, so an N-turn session admits up to 4·N replans
+    by construction. The production fixes for that (per-lineage replan counter
+    persisted in the plan, attempt counting, per-step progress monotonicity,
+    resume cap) are documented in `docs/verification/README.md` and covered by
+    the `mini#108` tests in `src/core/plan/integration.zig`; re-proving this
+    corollary at session scope needs the model extensions listed there. -/
 theorem verified_bounded_termination {s : SystemState} (hReach : Reachable s) :
     s.replanCount ≤ maxReplans ∧
     s.blocks ≤ blockCap ∧

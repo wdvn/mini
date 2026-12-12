@@ -50,15 +50,17 @@ pub const plan_drift_advisory_prefix = "[System Advisory]: {s}";
 
 /// Replan suggestion body for plan drift.
 /// Format args: {d} = steps completed, {d} = total steps, {d:.2} = drift score.
+/// There is deliberately no "REPLAN" option: drift is answered by realigning,
+/// and a plan rewrite is only offered for a repeated verification pathology
+/// (mini#108 H5).
 pub const plan_replan_suggestion_fmt =
-    "[Re-plan Required]\n" ++
-    "🛑 Root cause: execution has significantly deviated from the active plan.\n" ++
+    "[Realign Required]\n" ++
+    "🛑 Root cause: execution has repeatedly diverged from the active plan step.\n" ++
     "Progress: {d}/{d} steps completed (drift score: {d:.2}).\n" ++
     "✅ Required next action (choose exactly ONE):\n" ++
-    "  1. REALIGN — return to the next unfinished plan step and execute it with tools.\n" ++
-    "  2. REPLAN — if the approach genuinely changed, output an updated plan first, then execute it step by step.\n" ++
-    "  3. CONCLUDE — if the task is actually complete, deliver the final answer instead of continuing.\n" ++
-    "Before choosing, briefly summarize what has been accomplished so far.";
+    "  1. REALIGN — return to the next unfinished plan step and execute it with its hinted tool.\n" ++
+    "  2. CONCLUDE — if the task is actually complete, deliver the final answer instead of continuing.\n" ++
+    "Do not emit a new plan here: the committed plan still matches the task. Before choosing, briefly summarize what has been accomplished so far.";
 
 // ---------------------------------------------------------------------------
 // Progress checkpoint (injected before each act)
@@ -69,12 +71,11 @@ pub const plan_replan_suggestion_fmt =
 pub const progress_checkpoint_header_fmt =
     "[Progress Checkpoint]\nPrevious act ({d}) completed with:\n";
 
-/// Drift warning inside the progress checkpoint block.
+/// Drift warning inside the progress checkpoint block. Realign only — a plan
+/// rewrite is not an option here (mini#108 H5).
 pub const progress_drift_warn =
     "⚠️ Drift detected: execution diverged from the planned step.\n" ++
-    "✅ Required next action (choose exactly ONE):\n" ++
-    "  1. REALIGN — execute the active plan step now with its required tool.\n" ++
-    "  2. REPLAN — output an updated plan first if the original approach no longer fits.\n\n";
+    "✅ Required next action: REALIGN — execute the active plan step now with its hinted tool. Do not emit a new plan.\n\n";
 
 /// Legacy plan status header inside the progress checkpoint block.
 pub const progress_plan_status_header = "📋 Active Plan (from your earlier commitment):\n";

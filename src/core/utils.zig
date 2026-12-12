@@ -25,6 +25,23 @@ pub fn isSubagent() bool {
     return false;
 }
 
+/// Global state directory: `$MINI_HOME` when it is set and non-empty,
+/// otherwise `$HOME/.mini` (`.mini` when even HOME is missing).
+///
+/// Every global-state path must go through this so a sandbox that relocates
+/// `MINI_HOME` never reads or writes the host's `~/.mini`.
+pub fn globalStateDir(buf: []u8) []const u8 {
+    if (getEnvSlice("MINI_HOME")) |mh| {
+        if (mh.len > 0) return mh;
+    }
+    if (getEnvSlice("HOME")) |home| {
+        if (home.len > 0) {
+            return std.fmt.bufPrint(buf, "{s}/.mini", .{home}) catch ".mini";
+        }
+    }
+    return ".mini";
+}
+
 /// Read an environment variable as an optional slice (process lifetime).
 pub fn getEnvSlice(name: [*:0]const u8) ?[]const u8 {
     if (getenv(name)) |ptr| {

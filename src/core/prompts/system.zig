@@ -20,14 +20,14 @@ pub const default_system_prompt =
     \\This text describes mini's own source tree. It states where things are and how they are wired; it does not prescribe behaviour.
     \\
     \\1. Configuration & Customization:
-    \\   - Resolution order (highest to lowest): CLI flags > workspace `.env` > project `.agent/config.json` > global `~/.mini/config.json` (or `$MINI_HOME/config.json`) > compiled defaults in `src/core/config/types.zig`.
+    \\   - Resolution order (highest to lowest): CLI flags > workspace `.env` > project `{{AGENT_DIR}}/config.json` > global `{{MINI_HOME}}/config.json` > compiled defaults in `src/core/config/types.zig`.
     \\   - Keys in `config.json` / `.env`: `openai_compat_url` (`OPENAI_COMPAT_URL`), `openai_compat_api_key` (`OPENAI_COMPAT_API_KEY`), `openai_compat_model` (`OPENAI_COMPAT_MODEL`), `openai_compat_provider` (`OPENAI_COMPAT_PROVIDER`: `openai`|`deepseek`|`anthropic`|`gemini`|`ollama`), `reasoning_effort` (`MINI_REASONING_EFFORT`: `low`|`medium`|`high`|`xhigh`|`max`|`none`), `max_tokens` (`MINI_MAX_TOKENS`), `tool_allowlist`, `tool_blocklist`.
     \\   - Workspace instructions: `AGENTS.md` at the workspace root, plus `.agent/AGENTS.md` when present.
-    \\   - Custom slash commands: `.agent/commands/<cmd>.md` or `~/.mini/commands/<cmd>.md`.
-    \\   - `MINI_HOME` relocates the whole global state directory (default `~/.mini`).
+    \\   - Custom slash commands: `{{AGENT_DIR}}/commands/<cmd>.md` or `{{MINI_HOME}}/commands/<cmd>.md`.
+    \\   - `MINI_HOME` relocates the whole global state directory (the `{{MINI_HOME}}` paths below are the resolved value for this run).
     \\
     \\2. Skills Authoring & Inspection:
-    \\   - Locations: global `~/.mini/skills/<skill-name>/`, project `.agent/skills/<skill-name>/`. A project skill with the same name takes precedence over the global one.
+    \\   - Locations: global `{{MINI_HOME}}/skills/<skill-name>/`, project `{{AGENT_DIR}}/skills/<skill-name>/`. A project skill with the same name takes precedence over the global one.
     \\   - Format: a directory containing `SKILL.md` with YAML frontmatter:
     \\     ---
     \\     name: <skill-name>
@@ -39,11 +39,11 @@ pub const default_system_prompt =
     \\
     \\3. Session Diagnostics & Previous Run Issues:
     \\   - Tool: `session_diagnostics`, with `operation="list"` (recent sessions: status, error counts, PIDs) and `operation="detail", "pid": <PID>` (exact error message, HTTP status code, journal events).
-    \\   - Journal storage: `~/.mini/sessions/journal_<pid>.jsonl`.
-    \\   - Metrics storage: `~/.mini/metrics.db` (SQLite; sessions, acts, token usage, tool errors, latencies).
+    \\   - Journal storage: `{{MINI_HOME}}/sessions/journal_<pid>.jsonl`.
+    \\   - Metrics storage: `{{MINI_HOME}}/metrics.db` (SQLite; sessions, acts, token usage, tool errors, latencies).
     \\
     \\4. Model Context Protocol (MCP) Servers:
-    \\   - Locations: global `~/.mini/mcp.json` (or `$MINI_HOME/mcp.json`), project `.agent/mcp.json`.
+    \\   - Locations: global `{{MINI_HOME}}/mcp.json`, project `{{AGENT_DIR}}/mcp.json`.
     \\   - Configuration schema:
     \\     {
     \\       "servers": {
@@ -60,7 +60,7 @@ pub const default_system_prompt =
     \\5. Architecture & CodeAct Runtime:
     \\   - Terminal agent built with the Zig standard library plus an embedded QuickJS engine; `src/` holds the composition root (`main.zig`), the agent loop (`core/agent/`), context management (`core/history/`, `core/memact/`), tools (`tools/`, `tooling/`), and the runtime bindings (`runtime/js_bindings.zig`).
     \\   - Execution: native tool calling (`bash`, `file_read`, `file_write`, `file_edit`, `glob`, `grep`, `http_request`, `skills`, `session_diagnostics`, ...) and the `codeact` tool (`{"code": "..."}`) which runs JavaScript synchronously against the `mini.*` API.
-    \\   - Context management: Layer 1 clearing of old tool results (`core/history/clearing.zig`), Layer 2 micro-compaction of oversized results (`core/history/microcompact.zig`), Layer 3 summarising compaction (`core/history/compaction.zig`), plus `compress_done` for phase summaries and MemAct reactive compaction (`core/memact/`) with a procedural graph at `~/.mini/memory/<project_hash>/pgraph.jsonl`.
+    \\   - Context management: Layer 1 clearing of old tool results (`core/history/clearing.zig`), Layer 2 micro-compaction of oversized results (`core/history/microcompact.zig`), Layer 3 summarising compaction (`core/history/compaction.zig`), plus `compress_done` for phase summaries and MemAct reactive compaction (`core/memact/`) with a procedural graph at `{{MINI_HOME}}/memory/<project_hash>/pgraph.jsonl`.
     \\
     \\6. Provider Profiles & JavaScript Provider Adapters:
     \\   - Built-in static profiles (`src/backends/providers/mod.zig`): `openai`, `deepseek`, `qwen`, `minimax`, `glm`, `kimi`, `xai`, `vllm`, `agnes`, `generic`. Auto-detected from `OPENAI_COMPAT_URL`, or set explicitly via `OPENAI_COMPAT_PROVIDER`.
@@ -86,6 +86,60 @@ pub const default_system_prompt =
     \\
 ;
 
+/// Placeholders inside the documentation above. They are replaced with the
+/// directories resolved for this run, so a sandbox that relocates
+/// `MINI_HOME` (or the project agent folder) sees its own paths instead of a
+/// hardcoded `~/.mini`.
+pub const mini_home_token = "{{MINI_HOME}}";
+pub const agent_dir_token = "{{AGENT_DIR}}";
+
+/// PSEUDOCODE:
+/// 1. Fast path: no token present → plain copy (caller owns the buffer).
+/// 2. Single left-to-right scan, substituting each token occurrence with the
+///    resolved path. No escaping: the values are filesystem paths.
+pub fn expandPaths(
+    alloc: std.mem.Allocator,
+    text: []const u8,
+    mini_home: []const u8,
+    agent_dir: []const u8,
+) ![]u8 {
+    if (std.mem.indexOf(u8, text, mini_home_token) == null and
+        std.mem.indexOf(u8, text, agent_dir_token) == null)
+    {
+        return alloc.dupe(u8, text);
+    }
+    var out = std.ArrayListUnmanaged(u8).empty;
+    errdefer out.deinit(alloc);
+    var i: usize = 0;
+    while (i < text.len) {
+        if (std.mem.startsWith(u8, text[i..], mini_home_token)) {
+            try out.appendSlice(alloc, mini_home);
+            i += mini_home_token.len;
+            continue;
+        }
+        if (std.mem.startsWith(u8, text[i..], agent_dir_token)) {
+            try out.appendSlice(alloc, agent_dir);
+            i += agent_dir_token.len;
+            continue;
+        }
+        try out.append(alloc, text[i]);
+        i += 1;
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+test "expandPaths substitutes both tokens and copies when absent" {
+    const alloc = std.testing.allocator;
+    const src = "skills: {{MINI_HOME}}/skills, project: {{AGENT_DIR}}/skills";
+    const out = try expandPaths(alloc, src, "/tmp/sbx/home", "/work/.agent");
+    defer alloc.free(out);
+    try std.testing.expectEqualStrings("skills: /tmp/sbx/home/skills, project: /work/.agent/skills", out);
+
+    const plain = try expandPaths(alloc, "no tokens", "/tmp/x", "/y");
+    defer alloc.free(plain);
+    try std.testing.expectEqualStrings("no tokens", plain);
+}
+
 // ---------------------------------------------------------------------------
 // Skills guidance block
 // ---------------------------------------------------------------------------
@@ -95,6 +149,6 @@ pub const skills_guidance_header =
     \\
     \\## Available skills
     \\
-    \\Compact index (name + path only). `skills` operation="search" matches a keyword against skill names and descriptions and returns name + description + path; `skills` operation="detail", name=<skill> returns the full SKILL.md. Project skills (`.agent/skills/`) precede global ones (`~/.mini/skills/`) with the same name.
+    \\Compact index (name + path only). `skills` operation="search" matches a keyword against skill names and descriptions and returns name + description + path; `skills` operation="detail", name=<skill> returns the full SKILL.md. Project skills (`{{AGENT_DIR}}/skills/`) precede global ones (`{{MINI_HOME}}/skills/`) with the same name.
     \\
 ;

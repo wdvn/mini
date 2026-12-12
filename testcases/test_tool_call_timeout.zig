@@ -73,6 +73,7 @@ test "every advertised schema carries timeout_ms and model estimate wins" {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     registry.initSchemaInjection(arena.allocator());
+    defer registry.deinitSchemaInjection(arena.allocator());
     const defs = registry.getDefinitions();
     try testing.expect(defs.len > 0);
     for (defs) |d| {

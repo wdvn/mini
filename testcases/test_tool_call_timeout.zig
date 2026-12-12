@@ -1,10 +1,13 @@
 //! test_tool_call_timeout.zig — Per-tool-call timeouts (replaces Thread-2 watchdog).
 //!
 //! Validates:
-//!   1. Kind classification + resolution order (per-call JSON > env > kind default).
-//!   2. bash over budget returns a timed_out tool error quickly (no hang).
-//!   3. bash within budget returns normal output.
-//!   4. Coordinator still tracks act lifecycle (observation only, no timeout state).
+//!   1. Kind classification + resolution order (per-call JSON floored by kind >
+//!      env override > kind default).
+//!   2. bash over budget returns a timed_out tool error quickly (no hang) AND
+//!      keeps the output it captured before the deadline (A1).
+//!   3. Killed-by-budget is distinguishable from a real failure (A3).
+//!   4. bash within budget returns normal output.
+//!   5. Coordinator still tracks act lifecycle (observation only, no timeout state).
 
 const std = @import("std");
 const testing = std.testing;
@@ -15,10 +18,28 @@ const tool_timeout_now = mini.utils.milliTimestamp;
 const registry = mini.tools_mod;
 const act_queue = mini.act_queue_mod;
 
+/// libc env bindings: the operator override is the only way to force a short
+/// budget now that model estimates are floored per tool kind (A2).
+extern fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern fn unsetenv(name: [*:0]const u8) c_int;
+
+/// Force `MINI_TOOL_TIMEOUT_BASH_MS` for the current test; caller must restore.
+fn forceBashBudgetMs(ms: u64) void {
+    var buf: [24]u8 = undefined;
+    const value = std.fmt.bufPrintZ(&buf, "{d}", .{ms}) catch unreachable;
+    _ = setenv("MINI_TOOL_TIMEOUT_BASH_MS", value.ptr, 1);
+}
+
+fn clearBashBudgetMs() void {
+    _ = unsetenv("MINI_TOOL_TIMEOUT_BASH_MS");
+}
+
 test "classify + resolve: per-call override wins, kinds differ" {
     try testing.expectEqual(tool_timeout.Kind.bash, tool_timeout.classifyTool("bash"));
     try testing.expectEqual(tool_timeout.Kind.mcp, tool_timeout.classifyTool("ocypode__save_news_markdown"));
-    try testing.expectEqual(@as(u64, 2222), tool_timeout.resolveTimeoutMs("bash", "{\"timeout_ms\":2222}"));
+    // A2: a 2.2s estimate on bash is raised to the kind floor (defaultMs/2),
+    // not accepted verbatim — a short estimate must not guarantee a kill.
+    try testing.expectEqual(tool_timeout.minAcceptMs(.bash), tool_timeout.resolveTimeoutMs("bash", "{\"timeout_ms\":2222}"));
     try testing.expectEqual(@as(?u64, 30000), tool_timeout.inputOverrideMs("{\"timeout_s\":30}"));
     const bash_default = tool_timeout.resolveTimeoutMs("bash", "{}");
     const inline_default = tool_timeout.resolveTimeoutMs("file_read", "{}");
@@ -38,15 +59,49 @@ test "bash within budget returns normal output" {
 test "bash over budget times out fast instead of hanging" {
     const alloc = testing.allocator;
     const io = testing.io;
+    defer clearBashBudgetMs();
+    forceBashBudgetMs(1000);
     const start = tool_timeout_now();
-    // timeout_ms=1000 (minimum) vs a 30s sleep: must return ~1s, not 30s.
-    const res = try registry.executeToolDetailed(alloc, io, "bash", "{\"command\":\"sleep 30\",\"timeout_ms\":1000}");
+    // 1s budget (operator override) vs a 30s sleep: must return ~1s, not 30s.
+    const res = try registry.executeToolDetailed(alloc, io, "bash", "{\"command\":\"sleep 30\"}");
     defer alloc.free(res.output);
     const elapsed = tool_timeout_now() - start;
     try testing.expect(res.is_error);
     try testing.expect(res.timed_out);
-    try testing.expect(std.mem.indexOf(u8, res.output, "timed out") != null);
+    try testing.expectEqual(tool_timeout.Termination.killed_by_budget, res.termination);
+    // No output captured yet -> plain status message.
+    try testing.expect(std.mem.indexOf(u8, res.output, "killed_by_budget") != null);
     try testing.expect(elapsed < 15000);
+}
+
+test "A1: budget kill keeps the partial output instead of discarding it" {
+    const alloc = testing.allocator;
+    const io = testing.io;
+    defer clearBashBudgetMs();
+    forceBashBudgetMs(2000);
+
+    // The command prints a marker and then hangs: the marker must survive.
+    const res = try registry.executeToolDetailed(alloc, io, "bash", "{\"command\":\"printf PARTIAL_MARKER; sleep 30\"}");
+    defer alloc.free(res.output);
+
+    try testing.expect(res.is_error);
+    try testing.expect(res.timed_out);
+    try testing.expectEqual(tool_timeout.Termination.killed_by_budget, res.termination);
+    try testing.expect(std.mem.indexOf(u8, res.output, "PARTIAL_MARKER") != null);
+    try testing.expect(std.mem.indexOf(u8, res.output, "PARTIAL") != null);
+    try testing.expect(std.mem.indexOf(u8, res.output, "killed_by_budget") != null);
+    // The old message told the model the payload was thrown away.
+    try testing.expect(std.mem.indexOf(u8, res.output, "was discarded") == null);
+}
+
+test "A3: a non-zero exit is a failure, not a budget kill" {
+    const alloc = testing.allocator;
+    const io = testing.io;
+    const res = try registry.executeToolDetailed(alloc, io, "bash", "{\"command\":\"exit 3\"}");
+    defer alloc.free(res.output);
+    try testing.expect(res.is_error);
+    try testing.expect(!res.timed_out);
+    try testing.expectEqual(tool_timeout.Termination.failed, res.termination);
 }
 
 test "coordinator lifecycle without watchdog timeout state" {
@@ -91,7 +146,8 @@ test "every advertised schema carries timeout_ms and model estimate wins" {
     // The model estimate is the primary resolution path.
     try testing.expect(tool_timeout.hasModelEstimate("{\"command\":\"x\",\"timeout_ms\":45000}"));
     try testing.expect(!tool_timeout.hasModelEstimate("{\"command\":\"x\"}"));
-    try testing.expectEqual(@as(u64, 45000), tool_timeout.resolveTimeoutMs("bash", "{\"timeout_ms\":45000}"));
+    // A2: the estimate is respected once it is at/above the kind floor.
+    try testing.expectEqual(tool_timeout.minAcceptMs(.bash), tool_timeout.resolveTimeoutMs("bash", "{\"timeout_ms\":45000}"));
 
     // Missing estimate still dispatches via kind fallback (internal calls).
     const res = try registry.executeToolDetailed(alloc, testing.io, "bash", "{\"command\":\"printf ESTIMATE_FALLBACK_OK\"}");

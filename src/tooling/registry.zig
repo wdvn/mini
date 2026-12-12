@@ -106,6 +106,9 @@ pub const ToolExecOutcome = struct {
     /// Threaded into journal telemetry so live bench can prove the model-set
     /// estimate (or the env/kind fallback) that actually governed the call.
     budget_ms: u64 = 0,
+    /// How the call ended (A3). A deadline kill is not a failure of the work:
+    /// the model must be able to tell them apart to avoid blind retries.
+    termination: tool_timeout.Termination = .completed,
 };
 
 fn okOutcome(output: []u8) ToolExecOutcome {
@@ -113,7 +116,7 @@ fn okOutcome(output: []u8) ToolExecOutcome {
 }
 
 fn fromBashOutcome(res: bash_tool.ToolOutcome) ToolExecOutcome {
-    return .{ .output = res.output, .is_error = res.is_error };
+    return .{ .output = res.output, .is_error = res.is_error, .termination = res.termination };
 }
 
 fn fromFileOutcome(res: file_tool.ToolOutcome) ToolExecOutcome {
@@ -258,15 +261,26 @@ pub fn executeToolDetailed(alloc: Allocator, io: std.Io, name: []const u8, input
                 .is_error = true,
                 .timed_out = true,
                 .budget_ms = budget_ms,
+                .termination = .killed_by_budget,
             };
         }
         break :blk ToolExecOutcome{
             .output = try std.fmt.allocPrint(alloc, "Tool error: {s}", .{@errorName(e)}),
             .is_error = true,
             .budget_ms = budget_ms,
+            .termination = .failed,
         };
     };
     if (tool_timeout.isCancelled()) {
+        // A1: the handler may have captured partial output before unwinding
+        // (bash does). Keep it and only append the status; discarding it made
+        // the model re-run the identical command with no new information.
+        if (outcome.termination == .killed_by_budget) {
+            outcome.is_error = true;
+            outcome.timed_out = true;
+            outcome.budget_ms = budget_ms;
+            return outcome;
+        }
         alloc.free(outcome.output);
         cancelForTool(name);
         return .{
@@ -274,6 +288,7 @@ pub fn executeToolDetailed(alloc: Allocator, io: std.Io, name: []const u8, input
             .is_error = true,
             .timed_out = true,
             .budget_ms = budget_ms,
+            .termination = .killed_by_budget,
         };
     }
     if (signals.isInterrupted()) {
@@ -281,6 +296,9 @@ pub fn executeToolDetailed(alloc: Allocator, io: std.Io, name: []const u8, input
         return error.Interrupted;
     }
 
+    // Tools that ran to completion without classifying their own outcome: an
+    // error result is a plain failure, not a deadline kill.
+    if (outcome.termination == .completed and outcome.is_error) outcome.termination = .failed;
     outcome.budget_ms = budget_ms;
     hooks.dispatch(alloc, io, .{
         .event = "post-tool-use",

@@ -33,7 +33,6 @@ pub const Writer = struct {
     st_tool: ?db_mod.Stmt = null,
     st_err: ?db_mod.Stmt = null,
     st_snapshot: ?db_mod.Stmt = null,
-    st_plan: ?db_mod.Stmt = null,
     st_event: ?db_mod.Stmt = null,
 
     /// Opens (and migrates) the metrics database.
@@ -49,7 +48,7 @@ pub const Writer = struct {
             &self.st_session, &self.st_turn,    &self.st_turn_end,
             &self.st_act,     &self.st_act_ended, &self.st_usage,
             &self.st_tool,    &self.st_err,     &self.st_snapshot,
-            &self.st_plan,    &self.st_event,
+            &self.st_event,
         }) |slot| {
             if (slot.*) |s| self.db.finalize(s);
             slot.* = null;
@@ -250,26 +249,6 @@ pub const Writer = struct {
         ok = true;
     }
 
-    /// Records a plan-methodology event (RFC 002 2.A.6).
-    ///
-    /// Three event types share this table and are distinguished by
-    /// `event_type`; without it the counts `session_diagnostics` renders
-    /// (phase_changed / step_verified / review_outcome) collapsed into one
-    /// anonymous tally. `reason` carries the event description, which is where
-    /// the human-readable transition text lives.
-    pub fn planEvent(self: *Writer, rec: PlanEventRecord) void {
-        const s = self.stmt(&self.st_plan,
-            "INSERT INTO plan_event (session_uid, ts_ms, phase, steps, reason, event_type) " ++
-            "VALUES (?,?,?,?,?,?);") orelse return;
-        s.bindText(1, rec.session_uid) catch return;
-        s.bindInt(2, rec.ts_ms) catch return;
-        s.bindTextOpt(3, rec.phase) catch return;
-        s.bindIntOpt(4, if (rec.steps) |n| @as(i64, @intCast(n)) else null) catch return;
-        s.bindTextOpt(5, rec.reason) catch return;
-        s.bindText(6, rec.event_type) catch return;
-        s.stepDone() catch {};
-    }
-
     /// Records one tool invocation.
     pub fn toolCompleted(self: *Writer, rec: ToolRecord) void {
         const s = self.stmt(&self.st_tool,
@@ -446,19 +425,6 @@ pub const ToolRecord = struct {
     ts_ms: i64,
 };
 
-pub const PlanEventRecord = struct {
-    session_uid: []const u8,
-    ts_ms: i64,
-    /// Target lifecycle phase, when the event names one.
-    phase: ?[]const u8,
-    /// Step count of the plan at the time of the event, when known.
-    steps: ?usize,
-    /// Event description (`plan_phase_changed` carries "approved -> executing").
-    reason: ?[]const u8,
-    /// `plan_phase_changed` | `plan_step_verified` | `plan_review_outcome`.
-    event_type: []const u8,
-};
-
 pub const ErrRecord = struct {
     session_uid: []const u8,
     turn_index: ?usize,
@@ -482,7 +448,7 @@ pub const EventRecord = struct {
     act_id: ?usize,
     event_type: []const u8,
     /// The event's `description`, which is the human-readable line `detail`
-    /// prints — including the plan transitions and the tool name.
+    /// prints — including the tool name.
     description: ?[]const u8,
     /// From `delta`, when the event carries one. Kept as explicit columns so
     /// the thinking profile is a `GROUP BY` rather than a substring match on

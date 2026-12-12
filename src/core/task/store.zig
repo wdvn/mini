@@ -1,7 +1,7 @@
 //! core/task/store.zig — Persistent TaskStore (RFC-030).
 //!
 //! Append-only `tasks.jsonl` per project directory
-//! (`~/.mini/tasks/<project_hash>/tasks.jsonl`), mirroring `plan/store.zig`
+//! (`~/.mini/tasks/<project_hash>/tasks.jsonl`).
 //! conventions: last line per `task_id` wins; `compact` folds the file to the
 //! latest record per task id.
 

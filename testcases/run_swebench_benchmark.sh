@@ -136,12 +136,11 @@ Issue Description:
 $problem_statement
 
 Instructions:
-1. Formulate a concise structured plan (JSON or markdown checklist) outlining your steps before making changes.
-2. Locate, inspect, and understand where the issue occurs in the codebase.
-3. Make the minimal, precise fix required to solve the issue.
-4. Verify your fix using python3 in bash if appropriate.
-5. Ensure code style and conventions are maintained.
-6. Conclude your turn with a brief summary of the fix once completed."
+1. Locate, inspect, and understand where the issue occurs in the codebase.
+2. Make the minimal, precise fix required to solve the issue.
+3. Verify your fix using python3 in bash if appropriate.
+4. Ensure code style and conventions are maintained.
+5. Conclude your turn with a brief summary of the fix once completed."
 
     echo "  Executing mini on task (no timeout, runs until completion)..." | tee -a "$REPORT_FILE"
     start_time=$(date +%s%3N)

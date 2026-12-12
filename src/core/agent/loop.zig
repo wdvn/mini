@@ -32,7 +32,6 @@ const proto = @import("../protocol.zig");
 const config_mod = @import("../config.zig");
 const history_mod = @import("../history.zig");
 const tools_mod = @import("../../tooling/registry.zig");
-const plan_dispatch = @import("../plan/dispatch.zig");
 const image_attach_tool = @import("../../tools/image_attach.zig");
 const json_mod = @import("../json.zig");
 const adaptive_mod = @import("../../backends/adaptive.zig");
@@ -51,12 +50,6 @@ const policy_mod = @import("../memact/policy.zig");
 const snapshot_mod = @import("../snapshot.zig");
 const cas_mod = @import("../cas.zig");
 const prompts_mod = @import("../prompts.zig");
-const plan_parser = @import("../plan/parser.zig");
-const plan_executor = @import("../plan/executor.zig");
-const plan_monitor = @import("../plan/monitor.zig");
-const plan_mod = @import("../plan.zig");
-const plan_store_mod = @import("../plan/store.zig");
-const plan_integration = @import("../plan/integration.zig");
 pub const journal_mod = @import("../journal.zig");
 pub const task_manager_mod = @import("../task/manager.zig");
 pub const act_logger_mod = @import("../act_logger.zig");
@@ -448,9 +441,6 @@ pub const AgentLoop = struct {
     /// Execution mode reported in `session_started` telemetry (ISSUE-09).
     session_mode: SessionMode = .repl,
 
-    /// Consolidated plan state. See plan_integration.zig.
-    plan: plan_integration.PlanState,
-
     /// 3-Thread Coordinator & State Monitor
     coordinator: *act_queue.ActCoordinator,
     pub const ToolCallRecord = struct {
@@ -679,16 +669,10 @@ pub const AgentLoop = struct {
             .current_act_attempt = 1,
             .last_recovery_class = null,
             .session_mode = if (utils.isSubagent()) .subagent else .repl,
-            .plan = blk: {
-                // No approval-gate config: proposed plans auto-advance to
-                // executing in every mode; nothing parks awaiting approval.
-                break :blk plan_integration.PlanState.init(alloc, io, config, cas);
-            },
         };
     }
 
-    /// Kept as a no-op for call compatibility: there is no approval gate
-    /// anymore, so plan behaviour no longer depends on session mode.
+    /// Kept as a no-op for call compatibility.
     pub fn syncNonInteractiveMode(self: *AgentLoop) void {
         _ = self;
     }
@@ -783,7 +767,6 @@ pub const AgentLoop = struct {
             self.alloc.free(sr);
             self.last_stop_reason = null;
         }
-        self.plan.deinit();
     }
 
     const agent_loop_monitor = @import("loop_monitor.zig");
@@ -796,14 +779,6 @@ pub const AgentLoop = struct {
     pub const fuzzyArgsHash = agent_loop_monitor.fuzzyArgsHash;
     pub const lookupToolCache = agent_loop_monitor.lookupToolCache;
     pub const storeToolCache = agent_loop_monitor.storeToolCache;
-
-    pub fn detectPlanInText(text: []const u8) ?[]const u8 {
-        return plan_integration.PlanState.detectPlanInText(text);
-    }
-
-    pub fn isPlanOnlyRequest(user_text_opt: ?[]const u8) bool {
-        return plan_integration.PlanState.isPlanOnlyRequest(user_text_opt);
-    }
 
     /// Saves the latest backend error context for subsequent journal recordError.
     /// Dupes raw response (since response is deinitialized before error bubbles up to processInput).
@@ -951,34 +926,6 @@ pub const AgentLoop = struct {
             .snapshots = snapshots_list.items,
         }) catch {};
     }
-
-    /// Approve the current plan and journal the phase change
-    /// (REPL `/plan approve` path).
-    pub fn approvePlan(self: *AgentLoop) bool {
-        const ok = self.plan.approve();
-        if (ok) {
-            if (self.journal) |*j| {
-                j.recordEvent(self.io, 0, .plan_phase_changed, "user approved plan (proposed/approved -> executing)") catch {};
-            }
-        }
-        return ok;
-    }
-
-    /// Reject the current plan and journal the phase change
-    /// (REPL `/plan reject` path).
-    pub fn rejectPlan(self: *AgentLoop) bool {
-        const ok = self.plan.reject();
-        if (ok) {
-            if (self.journal) |*j| {
-                j.recordEvent(self.io, 0, .plan_phase_changed, "user rejected plan (-> rejected)") catch {};
-            }
-        }
-        return ok;
-    }
-
-    const agent_subagent = @import("subagent.zig");
-    pub const maybeBatchPlanStep = agent_subagent.maybeBatchPlanStep;
-    pub const maybeDispatchPlanStep = agent_subagent.maybeDispatchPlanStep;
 
 /// Record that a skill's content was read this session so the
 /// post-compaction reinject block can restate it. `skills` (operation=detail)
@@ -1808,20 +1755,6 @@ fn recordSkillLoaded(self: *AgentLoop, tool_name: []const u8, input_json: ?[]con
         return alloc.dupe(u8, current_prompt);
     }
 
-    /// Append the structured-plan wire format to the system prompt when
-    /// structured planning is enabled (D1). Always returns a fresh allocation;
-    /// when planning is off, or the prompt already carries the spec, it is a
-    /// plain copy of `prompt`.
-    fn injectPlanFormat(self: *AgentLoop, alloc: Allocator, prompt: []const u8) ![]u8 {
-        // PSEUDOCODE:
-        // 1. Gate on enable_structured_planning
-        // 2. Skip if the spec is already present (idempotent)
-        // 3. Append the spec
-        if (!self.config.enable_structured_planning) return alloc.dupe(u8, prompt);
-        if (std.mem.indexOf(u8, prompt, "[Structured Planning]") != null) return alloc.dupe(u8, prompt);
-        return std.fmt.allocPrint(alloc, "{s}\n\n{s}\n", .{ prompt, prompts_mod.plan_wire_format_spec });
-    }
-
     pub fn sendToBackend(
         self: *AgentLoop,
         act_id: usize,
@@ -1843,11 +1776,7 @@ fn recordSkillLoaded(self: *AgentLoop, tool_name: []const u8, input_json: ?[]con
         defer if (enriched_prompt) |p| self.alloc.free(p);
         const base_prompt = enriched_prompt orelse system_prompt;
 
-        // D1: the plan wire format must reach the model, otherwise
-        // `plan/parser.zig` can never match and structured planning stays dead.
-        const planned_prompt = self.injectPlanFormat(self.alloc, base_prompt) catch null;
-        defer if (planned_prompt) |p| self.alloc.free(p);
-        const active_prompt = planned_prompt orelse base_prompt;
+        const active_prompt = base_prompt;
 
         const primary = self.backend.send(active_prompt, msgs, tool_defs, text_cb, think_cb);
         if (primary) |resp| return resp else |e| {
@@ -1930,15 +1859,9 @@ fn recordSkillLoaded(self: *AgentLoop, tool_name: []const u8, input_json: ?[]con
         // RFC-030: compaction changed the history shape — pin a snapshot.
         if (self.task_mgr) |tm| tm.snapshotAfterCompaction(self.io, &self.history);
 
-        // After a successful compaction, re-inject the active plan
-        // progress, read-skill names, and the task reminder so the model keeps
-        // its bearings. §3.6 State A: when structured planning is fully off,
-        // ALL behavior must be a no-op — so the reinject is additionally
-        // gated on enable_structured_planning (it only re-emits plan/skill
-        // context that would not exist in State A anyway).
-        if (self.config.enable_structured_planning) {
-            self.reinjectPostCompactContext(act_id);
-        }
+        // After a successful compaction, re-inject the read-skill names and the
+        // task reminder so the model keeps its bearings.
+        self.reinjectPostCompactContext(act_id);
     }
 
     /// Layer 1 (proposal §5): clear old tool-result contents when the measured
@@ -2105,7 +2028,7 @@ fn recordSkillLoaded(self: *AgentLoop, tool_name: []const u8, input_json: ?[]con
             \\Summarize the conversation so far so work can continue in a fresh context window.
             \\Do not call any tools. Write only the summary.
             \\
-            \\Keep: current goal, active plan status, key decisions and why,
+            \\Keep: current goal, key decisions and why,
             \\failing tests and the current error, files currently being edited,
             \\user messages that are still binding, what was tried and what failed.
             \\
@@ -2203,31 +2126,16 @@ fn recordSkillLoaded(self: *AgentLoop, tool_name: []const u8, input_json: ?[]con
     }
 
     /// Build and append a `.summarized`-tier user message at the
-    /// next history index containing (a) the active plan progress summary,
-    /// (b) skill names read this session, and (c) the task reminder. Skips
-    /// silently when there is nothing to reinject (no plan, no skills, no task).
-    /// State B fallback (§3.6): plan-less variant contains only skills + task
-    /// reminder.
+    /// next history index containing (a) skill names read this session and
+    /// (b) the task reminder. Skips silently when there is nothing to
+    /// reinject (no skills, no task).
     fn reinjectPostCompactContext(self: *AgentLoop, act_id: usize) void {
         var bw = utils.BufWriter.init(self.alloc);
         errdefer bw.deinit();
 
         var has_content = false;
 
-        // (a) active plan progress summary (degrades to nothing if no plan)
-        if (self.plan.current_plan != null) {
-            const plan = &self.plan.current_plan.?;
-            if (plan_executor.generateProgressSummary(plan, &self.plan.plan_ctx, self.alloc) catch null) |summary| {
-                defer self.alloc.free(summary);
-                if (summary.len > 0) {
-                    bw.writeAll(prompts_mod.post_compact_plan_header) catch return;
-                    bw.writeAll(summary) catch return;
-                    has_content = true;
-                }
-            }
-        }
-
-        // (b) read-skill names (restated because their content was dropped)
+        // (a) read-skill names (restated because their content was dropped)
         if (self.read_skills.items.len > 0) {
             bw.writeAll(prompts_mod.post_compact_skills_prefix) catch return;
             var first = true;
@@ -2239,7 +2147,7 @@ fn recordSkillLoaded(self: *AgentLoop, tool_name: []const u8, input_json: ?[]con
             has_content = true;
         }
 
-        // (c) task reminder (original request, restated — cf. pg_task_reminder_fmt)
+        // (b) task reminder (original request, restated — cf. pg_task_reminder_fmt)
         if (self.current_user_request) |req| {
             const trunc = if (req.len > 200) req[0..200] ++ "..." else req;
             bw.print(prompts_mod.pg_task_reminder_fmt, .{trunc}) catch return;
@@ -2254,9 +2162,9 @@ fn recordSkillLoaded(self: *AgentLoop, tool_name: []const u8, input_json: ?[]con
         self.history.addUser(block) catch return;
 
         if (self.journal) |*j| {
-            j.recordEvent(self.io, act_id, .post_compact_reinject, "post-compact plan/skill/task re-injected") catch {};
+            j.recordEvent(self.io, act_id, .post_compact_reinject, "post-compact skill/task re-injected") catch {};
         }
-        if (!utils.isSubagent()) main.stderrPrint("[agent] Re-injected post-compact context (plan/skills/task).\n", .{});
+        if (!utils.isSubagent()) main.stderrPrint("[agent] Re-injected post-compact context (skills/task).\n", .{});
     }
 
     const agent_execution = @import("execution.zig");
@@ -2380,28 +2288,7 @@ test "agent - convertXmlToolTagsToJs" {
     try std.testing.expect(std.mem.indexOf(u8, js.?, "mini.glob") != null);
 }
 
-test "agent - plan enforcement and procrastination intercept" {
-    const alloc = std.testing.allocator;
-    var cfg: config_mod.Config = undefined;
-
-    var agent: AgentLoop = undefined;
-    agent.alloc = alloc;
-    agent.config = &cfg;
-    agent.turn_tool_records = .empty;
-    agent.tool_cache = .empty;
-    agent.turn_tool_trajectory = .empty;
-    agent.plan = .{ .alloc = alloc, .enable_structured_planning = false };
-    agent.current_user_request = null;
-    defer agent.deinitTurnToolRecords();
-
-    // 1. Detect plan in Vietnamese text
-    const vn_plan = plan_integration.PlanState.detectPlanInText("Đúng rồi, tôi sẽ implement fix cho bug này bằng cách thêm guard.");
-    try std.testing.expect(vn_plan != null);
-    agent.plan.setPlan(vn_plan.?);
-    try std.testing.expect(agent.plan.plan_active);
-    try std.testing.expectEqual(@as(usize, 0), agent.plan.plan_procrastination_count);
-
-    // 2. Exploratory tool call detection
+test "agent - exploratory tool call detection" {
     try std.testing.expect(AgentLoop.isExploratoryToolCall("file_read", "{\"path\":\"src/core/agent.zig\"}"));
     try std.testing.expect(AgentLoop.isExploratoryToolCall("grep", "{\"query\":\"plan\"}"));
     try std.testing.expect(AgentLoop.isExploratoryToolCall("bash", "{\"command\":\"cat src/core/agent.zig\"}"));
@@ -2409,26 +2296,6 @@ test "agent - plan enforcement and procrastination intercept" {
     try std.testing.expect(!AgentLoop.isExploratoryToolCall("bash", "{\"command\":\"sed -i 's/a/b/g' file\"}"));
     try std.testing.expect(!AgentLoop.isExploratoryToolCall("bash", "{\"command\":\"zig build test\"}"));
     try std.testing.expect(!AgentLoop.isExploratoryToolCall("file_edit", "{\"path\":\"a.zig\"}"));
-
-    // 3. Procrastination counter increments on exploratory calls
-    agent.plan.plan_procrastination_count += 1;
-    try std.testing.expectEqual(@as(usize, 1), agent.plan.plan_procrastination_count);
-    try std.testing.expect(agent.plan.plan_procrastination_count < agent.plan.plan_procrastination_cap);
-
-    // 4. At cap, procrastination trips plan enforcement intercept
-    agent.plan.plan_procrastination_count += 1;
-    try std.testing.expectEqual(@as(usize, 2), agent.plan.plan_procrastination_count);
-    try std.testing.expect(agent.plan.plan_procrastination_count >= agent.plan.plan_procrastination_cap);
-
-    // 5. Executing mutating tool clears plan
-    agent.plan.clearPlan();
-    try std.testing.expect(!agent.plan.plan_active);
-    try std.testing.expectEqual(@as(usize, 0), agent.plan.plan_procrastination_count);
-
-    // 6. Test isPlanOnlyRequest
-    try std.testing.expect(plan_integration.PlanState.isPlanOnlyRequest("Lập kế hoạch, không sửa file"));
-    try std.testing.expect(plan_integration.PlanState.isPlanOnlyRequest("please provide plan only"));
-    try std.testing.expect(!plan_integration.PlanState.isPlanOnlyRequest("hãy sửa bug này và chạy test"));
 }
 
 test "agent - skillNameFromSkillPath" {

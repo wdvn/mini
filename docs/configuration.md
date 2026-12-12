@@ -104,8 +104,7 @@ Projects can define a `.agent/config.json` to lock in repository-specific settin
   "reasoning_effort": "high",
   "memact_enabled": true,
   "memact_top_k": 8,
-  "enable_structured_planning": true,
-  "plan_drift_detection": true
+  "memact_pg_enabled": true
 }
 ```
 
@@ -197,7 +196,7 @@ Every key in `config.json` maps 1:1 to an environment variable. The **JSON Key**
 | `MINI_CLEARING_EFFECTIVE_WINDOW` | — | Integer | `0` | Effective window override for clearing (`0` uses resolved `context_window`). |
 | `MINI_CLEARING_KEEP_TOOL_USES` | `clearing_keep_tool_uses` | Integer | `3` | Number of most recent tool uses whose outputs are preserved untouched. |
 | `MINI_CLEARING_CLEAR_AT_LEAST` | `clearing_clear_at_least` | Integer | `5000` | Minimum tokens reclaimed before clearing runs. |
-| `MINI_CLEARING_EXCLUDE_TOOLS` | `clearing_exclude_tools` | String | `memory_write,plan_update,compact` | Comma-separated tool names whose results are never cleared. |
+| `MINI_CLEARING_EXCLUDE_TOOLS` | `clearing_exclude_tools` | String | `memory_write,compact` | Comma-separated tool names whose results are never cleared. |
 | `MINI_MICRO_COMPACT_ENABLED` | `micro_compact_enabled` | Boolean | `1` | Compact oversized individual tool outputs after aging across turns. |
 | `MINI_MICRO_COMPACT_TOOL_RESULT_THRESHOLD` | `micro_compact_tool_result_threshold` | Integer | `8000` | Byte threshold above which aged tool results are micro-compacted. |
 | `MINI_MICRO_COMPACT_MIN_AGE_TURNS` | `micro_compact_min_age_turns` | Integer | `3` | Minimum turn age before micro-compaction applies to a tool result. |
@@ -212,15 +211,7 @@ Every key in `config.json` maps 1:1 to an environment variable. The **JSON Key**
 | `MINI_MEMACT_PG_W` | `memact_pg_w` | Integer | `3` | Window size ($W$) of recent trajectory acts evaluated for graph localization. |
 | `MINI_MEMACT_PG_AUTO_POPULATE` | `memact_pg_auto_populate` | Boolean | `1` | Automatically learn and persist frequent tool transitions ($N \ge 3$) across sessions. |
 
-### 2.6. Structured Planning System
-
-| Variable | JSON Key | Type | Default | Description |
-|---|---|---|---|---|
-| `MINI_ENABLE_STRUCTURED_PLANNING` | `enable_structured_planning` | Boolean | `1` | Enables DAG-based planning engine and plan parsing. |
-| `MINI_PLAN_MAX_STEPS` | `plan_max_steps` | Integer | `20` | Upper limit on steps allowed in a single generated plan. |
-| `MINI_PLANS_DIR` | `plans_dir` | Path | `~/.mini/plans` | Storage directory for active and archived plans. |
-
-### 2.7. Durable Tasks, Sessions & Journaling
+### 2.6. Durable Tasks, Sessions & Journaling
 
 | Variable | JSON Key | Type | Default | Description |
 |---|---|---|---|---|

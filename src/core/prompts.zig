@@ -4,81 +4,54 @@
 //! 100% backward compatibility for all imports of `core/prompts.zig`.
 
 const root = @import("prompts/root.zig");
+const messages = @import("agent/messages.zig");
 
-// Submodules
+// Submodules: the prompts/ module documents the source tree and nothing else.
+// Runtime messages injected around model turns come from `agent/messages.zig`.
 pub const system = root.system;
-pub const loop = root.loop;
-pub const plan = root.plan;
-pub const memory = root.memory;
-pub const recovery = root.recovery;
+pub const agent_messages = messages;
 
 // system re-exports
 pub const default_system_prompt = root.default_system_prompt;
 pub const skills_guidance_header = root.skills_guidance_header;
 
 // loop re-exports
-pub const advisory_note_strong = root.advisory_note_strong;
-pub const empty_response_advisory = root.empty_response_advisory;
+pub const advisory_note_strong = messages.advisory_note_strong;
+pub const empty_response_advisory = messages.empty_response_advisory;
 
 
-// plan re-exports
-pub const plan_wire_format_spec = root.plan_wire_format_spec;
-pub const plan_wire_format_reminder = root.plan_wire_format_reminder;
-pub const plan_drift_advisory_prefix = root.plan_drift_advisory_prefix;
-pub const plan_replan_suggestion_fmt = root.plan_replan_suggestion_fmt;
-pub const progress_checkpoint_header_fmt = root.progress_checkpoint_header_fmt;
-pub const progress_drift_warn = root.progress_drift_warn;
-pub const progress_plan_status_header = root.progress_plan_status_header;
-pub const progress_tools_header = root.progress_tools_header;
-pub const progress_next_directive = root.progress_next_directive;
-pub const plan_drift_significant = root.plan_drift_significant;
-pub const plan_drift_significant_tool_fmt = root.plan_drift_significant_tool_fmt;
-pub const plan_drift_minor = root.plan_drift_minor;
-pub const plan_drift_trivial = root.plan_drift_trivial;
-pub const plan_step_enforcement_head = root.plan_step_enforcement_head;
-pub const plan_step_enforcement_directive = root.plan_step_enforcement_directive;
-pub const plan_step_required_tool_fmt = root.plan_step_required_tool_fmt;
-pub const post_compact_plan_header = root.post_compact_plan_header;
-pub const plan_enforcement_directive_fmt = root.plan_enforcement_directive_fmt;
-pub const plan_awaiting_approval_fmt = root.plan_awaiting_approval_fmt;
-pub const plan_committed_final_answer_blocked_fmt = root.plan_committed_final_answer_blocked_fmt;
-pub const plan_final_answer_blocked_fmt = root.plan_final_answer_blocked_fmt;
-pub const plan_drift_header = root.plan_drift_header;
-pub const plan_dispatch_review_step_fmt = root.plan_dispatch_review_step_fmt;
-pub const plan_dispatch_review_batch_intro = root.plan_dispatch_review_batch_intro;
-pub const plan_dispatch_review_verdict_block = root.plan_dispatch_review_verdict_block;
 
 // memory re-exports
-pub const pg_no_recovery_note = root.pg_no_recovery_note;
-pub const pg_task_reminder_fmt = root.pg_task_reminder_fmt;
-pub const pg_orbit_break_directive = root.pg_orbit_break_directive;
-pub const pg_orbit_must_list = root.pg_orbit_must_list;
-pub const memact_expansion_system_prompt = root.memact_expansion_system_prompt;
-pub const memact_extraction_system_prompt = root.memact_extraction_system_prompt;
-pub const memact_extraction_user_prompt_head = root.memact_extraction_user_prompt_head;
-pub const memact_memory_header = root.memact_memory_header;
-pub const memact_compaction_prompt = root.memact_compaction_prompt;
-pub const legacy_compaction_prompt = root.legacy_compaction_prompt;
-pub const post_compact_skills_prefix = root.post_compact_skills_prefix;
+pub const pg_no_recovery_note = messages.pg_no_recovery_note;
+pub const pg_task_reminder_fmt = messages.pg_task_reminder_fmt;
+pub const pg_orbit_break_directive = messages.pg_orbit_break_directive;
+pub const pg_orbit_must_list = messages.pg_orbit_must_list;
+pub const memact_expansion_system_prompt = messages.memact_expansion_system_prompt;
+pub const memact_extraction_system_prompt = messages.memact_extraction_system_prompt;
+pub const memact_extraction_user_prompt_head = messages.memact_extraction_user_prompt_head;
+pub const memact_memory_header = messages.memact_memory_header;
+pub const memact_compaction_prompt = messages.memact_compaction_prompt;
+pub const legacy_compaction_prompt = messages.legacy_compaction_prompt;
+pub const post_compact_skills_prefix = messages.post_compact_skills_prefix;
 
 // recovery re-exports
-pub const codeact_system_error_fmt = root.codeact_system_error_fmt;
-pub const codeact_js_error_header = root.codeact_js_error_header;
-pub const codeact_js_consecutive_errors_notice = root.codeact_js_consecutive_errors_notice;
-pub const codeact_js_retry_prompt = root.codeact_js_retry_prompt;
-pub const thinking_tail_hint_fmt = root.thinking_tail_hint_fmt;
-pub const recovery_advisory_thinking_only = root.recovery_advisory_thinking_only;
-pub const recovery_advisory_empty_response = root.recovery_advisory_empty_response;
-pub const recovery_advisory_missing_terminal = root.recovery_advisory_missing_terminal;
-pub const recovery_advisory_stream_aborted = root.recovery_advisory_stream_aborted;
-pub const recovery_advisory_stream_deadline = root.recovery_advisory_stream_deadline;
-pub const recovery_advisory_malformed_tool_call = root.recovery_advisory_malformed_tool_call;
-pub const recovery_advisory_truncated_tool_call = root.recovery_advisory_truncated_tool_call;
-pub const max_tokens_continuation_fmt = root.max_tokens_continuation_fmt;
-pub const idle_stream_continuation = root.idle_stream_continuation;
-pub const deadline_stream_continuation = root.deadline_stream_continuation;
-pub const stop_sequence_continuation = root.stop_sequence_continuation;
-pub const explicit_stop_continuation = root.explicit_stop_continuation;
+pub const codeact_system_error_fmt = messages.codeact_system_error_fmt;
+pub const codeact_js_error_header = messages.codeact_js_error_header;
+pub const codeact_js_consecutive_errors_notice = messages.codeact_js_consecutive_errors_notice;
+pub const codeact_js_retry_prompt = messages.codeact_js_retry_prompt;
+pub const thinking_tail_hint_fmt = messages.thinking_tail_hint_fmt;
+pub const recovery_advisory_thinking_only = messages.recovery_advisory_thinking_only;
+pub const recovery_advisory_empty_response = messages.recovery_advisory_empty_response;
+pub const recovery_advisory_missing_terminal = messages.recovery_advisory_missing_terminal;
+pub const recovery_advisory_stream_aborted = messages.recovery_advisory_stream_aborted;
+pub const recovery_advisory_stream_deadline = messages.recovery_advisory_stream_deadline;
+pub const recovery_advisory_malformed_tool_call = messages.recovery_advisory_malformed_tool_call;
+pub const recovery_advisory_truncated_tool_call = messages.recovery_advisory_truncated_tool_call;
+pub const max_tokens_continuation_fmt = messages.max_tokens_continuation_fmt;
+pub const idle_stream_continuation = messages.idle_stream_continuation;
+pub const deadline_stream_continuation = messages.deadline_stream_continuation;
+pub const stop_sequence_continuation = messages.stop_sequence_continuation;
+pub const explicit_stop_continuation = messages.explicit_stop_continuation;
 
 test {
     _ = root;

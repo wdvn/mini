@@ -285,18 +285,12 @@ pub fn resolveReasoningAndMediaSettings(env_map: *const std.process.Environ.Map,
 }
 
 pub const PlanningSettings = struct {
-    enable_structured_planning: bool,
-    plan_max_steps: usize,
-    plans_dir: ?[]const u8,
     tool_timeout_default_ms: u32,
 };
 
 pub fn resolvePlanningSettings(env_map: *const std.process.Environ.Map) PlanningSettings {
     const tool_to: u32 = if (env_map.get("MINI_TOOL_TIMEOUT_DEFAULT_MS")) |s| std.fmt.parseInt(u32, s, 10) catch 0 else 0;
     return .{
-        .enable_structured_planning = if (env_map.get("MINI_ENABLE_STRUCTURED_PLANNING")) |v| std.mem.eql(u8, v, "1") or std.mem.eql(u8, v, "true") else true,
-        .plan_max_steps = if (env_map.get("MINI_PLAN_MAX_STEPS")) |s| std.fmt.parseInt(usize, s, 10) catch 20 else 20,
-        .plans_dir = env_map.get("MINI_PLANS_DIR"),
         .tool_timeout_default_ms = tool_to,
     };
 }
@@ -433,9 +427,6 @@ pub fn applyReasoningMediaPlanningToConfig(
     cfg.image_input_max_per_turn = r.image_input_max_per_turn;
     cfg.image_input_max_bytes = r.image_input_max_bytes;
     cfg.tool_timeout_default_ms = p.tool_timeout_default_ms;
-    cfg.enable_structured_planning = p.enable_structured_planning;
-    cfg.plan_max_steps = p.plan_max_steps;
-    cfg.plans_dir = p.plans_dir;
 }
 
 /// Load configuration from environment variables (after calling loadDotEnv).
@@ -443,7 +434,7 @@ pub fn applyReasoningMediaPlanningToConfig(
 pub fn load(alloc: Allocator, env_map: *const std.process.Environ.Map, io: std.Io) !Config {
     // PSEUDOCODE:
     // 1. Resolve backend settings
-    // 2. Resolve MemAct, loop, reasoning/media, and planning settings
+    // 2. Resolve MemAct, loop, reasoning/media, and tool-timeout settings
     // 3. Load system prompt with workspace and rules
     // 4. Print diagnostics and populate Config via modular setters
     const b = try resolveBackendSettings(env_map);

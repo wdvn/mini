@@ -51,26 +51,9 @@ pub const ActEventType = enum {
     memact_compacted,
     /// Progress Checkpoint & Recap created upon orbit/loop detection or act limit.
     checkpoint_created,
-    /// Plan lifecycle phase transition (proposed → approved → executing → complete/rejected).
-    plan_phase_changed,
-    /// Step verification check outcome (passed/failed/timed_out/error).
-    plan_step_verified,
-    /// A final answer was rejected because the structured plan still had
-    /// committed-but-unfinished steps (or the reinjection budget ran out).
-    /// Carries `plan_id`, `steps=done/total` and the machine-readable reason.
-    plan_final_answer_blocked,
-    /// Two-stage review gate verdict (Critical/Important/Minor) on a
-    /// subagent-executed plan step.
-    plan_review_outcome,
-    plan_verification_result,
-    plan_commit_outcome,
-    /// End-turn Looper decision (allow_final / reinject / none_ready / stall /
-    /// park_awaiting_approval). Carries the routed step and done/total counts
-    /// so the end-turn loop is auditable from the journal alone.
-    plan_looper_decision,
     /// A skill was read into the conversation (tracked for post-compaction reinjection).
     skill_loaded,
-    /// Plan/skill/task context re-injected after MemAct compaction.
+    /// Skill/task context re-injected after MemAct compaction.
     post_compact_reinject,
     /// Layer 1 proactive clearing rewrote old tool-result contents. Carries the
     /// freed token count in the description so `/context` can report it without

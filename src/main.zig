@@ -64,14 +64,6 @@ pub const policy_mod = @import("core/memact/policy.zig");
 pub const media_lib = @import("lib/media.zig");
 pub const image_attach_tool = @import("tools/image_attach.zig");
 pub const file_mod = @import("tools/file.zig");
-pub const plan_mod = @import("core/plan.zig");
-pub const plan_parser_mod = @import("core/plan/parser.zig");
-pub const plan_executor_mod = @import("core/plan/executor.zig");
-pub const plan_middleware_mod = @import("core/plan/middleware.zig");
-pub const plan_dispatch_mod = @import("core/plan/dispatch.zig");
-pub const plan_monitor_mod = @import("core/plan/monitor.zig");
-pub const plan_store_mod = @import("core/plan/store.zig");
-pub const plan_integration_mod = @import("core/plan/integration.zig");
 pub const cas_mod = @import("core/cas.zig");
 pub const task_types_mod = @import("core/task/types.zig");
 pub const task_store_mod = @import("core/task/store.zig");
@@ -776,8 +768,6 @@ fn printHelp() void {
         \\  MINI_MCP_CONFIG        Path to mcp.json (default: <MINI_HOME>/mcp.json)
         \\  MINI_TOOL_TIMEOUT_DEFAULT_MS  Default per-tool-call timeout in ms (default: 0 = kind defaults)
         \\  MINI_TOOL_TIMEOUT_BASH_MS    Bash per-call timeout in ms (default: 600000)
-        \\  MINI_ENABLE_STRUCTURED_PLANNING  LLM-driven planning ("0" to disable)
-        \\  MINI_PLAN_MAX_STEPS    Max plan steps per task (default: 20)
         \\
     ) catch {};
 }
@@ -837,14 +827,6 @@ test {
     _ = quickjs_engine;
     _ = js_bindings;
     _ = process_manager;
-    _ = plan_mod;
-    _ = plan_parser_mod;
-    _ = plan_executor_mod;
-    _ = plan_middleware_mod;
-    _ = plan_dispatch_mod;
-    _ = plan_monitor_mod;
-    _ = plan_store_mod;
-    _ = plan_integration_mod;
     _ = cas_mod;
     _ = task_types_mod;
     _ = task_store_mod;

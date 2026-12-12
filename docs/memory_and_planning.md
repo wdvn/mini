@@ -73,7 +73,7 @@ Large tasks that span many turns can exhaust the model's context window. `mini-a
 │ 2. Extracts structured summary of acts 1..(N - K)      │
 │ 3. Collapses intermediate turns into single summary    │
 │ 4. Retains last K recent interaction turns             │
-│ 5. Re-injects active plan & task state                 │
+│ 5. Re-injects task state & read skills                 │
 └──────────────────────┬─────────────────────────────────┘
                        │
                        ▼
@@ -116,65 +116,3 @@ When `MINI_MEMACT_PG_AUTO_POPULATE=1`:
 
 ---
 
-## 4. Structured Planning Engine (RFC-019)
-
-Complex tasks involving multiple files or multi-step refactoring require disciplined forward planning. `mini-agent` features a built-in Directed Acyclic Graph (DAG) planning system.
-
-```
-       ┌────────────────────────┐
-       │   User Complex Prompt  │
-       └───────────┬────────────┘
-                   │
-                   ▼
-       ┌────────────────────────┐
-       │   Plan Parser          │
-       │ (JSON DAG / Markdown)  │
-       └───────────┬────────────┘
-                   │
-                   ▼
-       ┌────────────────────────┐      CAS Persistence
-       │       Plan Store       │ ───────────────────────► ~/.mini/plans/
-       └───────────┬────────────┘
-                   │
-                   ▼
-       ┌────────────────────────┐
-       │     Plan Executor      │ ◄──── Execution Lifecycle
-       └───────────┬────────────┘
-                   │
-                   ▼
-       ┌────────────────────────┐
-       │      Plan Monitor      │ ─────► Soft Drift Detection & Warnings
-       └────────────────────────┘
-```
-
-### 4.1. Dual-Format Plan Parser (`core/plan/parser.zig`)
-
-The plan parser automatically detects and parses plans in two formats:
-1. **Markdown Checklist Format**:
-   ```markdown
-   - [x] Step 1: Analyze directory layout
-   - [ ] Step 2: Implement core algorithm <!-- id: step_2 -->
-   - [ ] Step 3: Run unit tests <!-- id: step_3, deps: [step_2] -->
-   ```
-2. **JSON DAG Format**:
-   ```json
-   {
-     "title": "Module Refactoring",
-     "steps": [
-       { "id": "1", "title": "Audit dependencies", "status": "completed", "deps": [] },
-       { "id": "2", "title": "Refactor interface", "status": "active", "deps": ["1"] },
-       { "id": "3", "title": "Run test suite", "status": "pending", "deps": ["2"] }
-     ]
-   }
-   ```
-
-### 4.2. Plan Store & Optimistic Concurrency (`core/plan/store.zig`)
-
-- Plans are persisted to disk under `~/.mini/plans/<plan_id>.json`.
-- Uses Content-Addressed Storage (CAS) hashes to detect concurrent mutations across turns or between subagents.
-
-### 4.3. Plan Monitor & Soft Drift Enforcement (`core/plan/monitor.zig`)
-
-- Monitors executed actions against the active plan.
-- If the agent performs actions that diverge from the dependencies of the active step, the monitor logs an advisory message in stderr and guides the agent back to the structured plan.
-- When a step carries a `verification`, the hint match alone does not complete it — the check must pass. There is no approval gate: a parsed plan is immediately actionable.

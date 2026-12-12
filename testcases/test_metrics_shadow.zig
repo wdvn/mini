@@ -509,42 +509,6 @@ test "a v2 database migrates to v3 keeping its rows" {
         "SELECT count(*) FROM pragma_table_info('plan_event') WHERE name = 'event_type';"));
 }
 
-// 2.A.6: the three plan event types share one table, so the discriminator has
-// to keep them countable separately — `session_diagnostics` reports each.
-test "plan events are stored with a distinguishing event_type" {
-    const alloc = std.testing.allocator;
-    const io = std.testing.io;
-    var buf: [256]u8 = undefined;
-    const path = try tmpDbPath(&buf);
-    defer std.Io.Dir.deleteFileAbsolute(io, path) catch {};
-    var jbuf: [256]u8 = undefined;
-    const jpath = try std.fmt.bufPrint(&jbuf, "/tmp/mini_metrics_plan_{d}.jsonl", .{std.c.getpid()});
-    defer std.Io.Dir.deleteFileAbsolute(io, jpath) catch {};
-
-    var w = writer_mod.Writer.init(alloc, path) orelse return error.WriterInitFailed;
-    var sink = mini.metrics_mod.sink.Sink{ .writer = &w, .alloc = alloc };
-    var j = try journal_mod.ActJournal.init(alloc, io, jpath);
-    defer j.deinit();
-    sink.journal = &j;
-    j.setMirror(sink.handle());
-    defer sink.deinit();
-
-    j.recordSessionStarted(io, .{ .cwd = "/tmp", .backend = "b", .model = "m", .protocol = "p", .mode = "repl" });
-    try j.recordEvent(io, 0, .plan_phase_changed, "approved -> executing");
-    try j.recordEvent(io, 1, .plan_step_verified, "step \"add test\" -> passed");
-    try j.recordEvent(io, 1, .plan_review_outcome, "verdict: Critical");
-
-    var db = try db_mod.Db.open(path, alloc);
-    defer db.close();
-    try std.testing.expectEqual(@as(i64, 3), try db.queryInt(alloc, "SELECT count(*) FROM plan_event;"));
-    try std.testing.expectEqual(@as(i64, 1), try db.queryInt(alloc,
-        "SELECT count(*) FROM plan_event WHERE event_type = 'plan_phase_changed';"));
-    try std.testing.expectEqual(@as(i64, 1), try db.queryInt(alloc,
-        "SELECT count(*) FROM plan_event WHERE event_type = 'plan_step_verified';"));
-    try std.testing.expectEqual(@as(i64, 1), try db.queryInt(alloc,
-        "SELECT count(*) FROM plan_event WHERE event_type = 'plan_review_outcome';"));
-}
-
 // 2.A.5: `closed_ms` had no writer, so every session looked permanently open.
 //
 // The first implementation of this called `journal.session_uid`, which is a

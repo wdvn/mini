@@ -7,7 +7,7 @@
 
 **`mini-agent`** is a high-performance, autonomous terminal AI coding agent written in **Zig 0.16.0**. It employs a **Code-Centric** execution model: instead of invoking isolated tools one-by-one via repetitive JSON RPC roundtrips, the agent writes structured JavaScript (`ES2023+`) executed inside an embedded, sandboxed QuickJS engine, interacting with the host system via high-speed C-ABI bindings (`mini.*`).
 
-All agent subsystems—including an interactive line editor with bracketed paste, an event-sourced knowledge graph, DAG-based plan orchestration, crash-safe durable task resumption, and an Agent Client Protocol (ACP) server—compile into a **single self-contained binary** with zero external runtime dependencies.
+All agent subsystems—including an interactive line editor with bracketed paste, an event-sourced knowledge graph, crash-safe durable task resumption, and an Agent Client Protocol (ACP) server—compile into a **single self-contained binary** with zero external runtime dependencies.
 
 ---
 
@@ -105,7 +105,6 @@ For in-depth architectural and developer documentation, consult the dedicated ma
 - **Durable Task Checkpoints (RFC-030)**: Crash-safe task resumption (`--resume [id]`, `--continue`) via append-only history logs at act boundaries.
 - **Multi-Tier Skills Standard (RFC-031)**: Structured skill packages with `SKILL.md`, `references/`, `templates/`, `scripts/`, rich YAML frontmatter, and path-traversal sandboxing.
 - **Procedural Knowledge Graph**: Event-sourced graph serialized to `pgraph.jsonl`, compiling to CSR/CSC views for sub-millisecond 2-hop neighborhood guidance and automated tool transition learning ($N \ge 3$).
-- **Structured Planning (RFC-019)**: DAG plan resolution, dual Markdown/JSON parsing, optimistic CAS persistence, and real-time execution drift monitoring.
 - **Content-Addressed Storage (CAS)**: SHA-256 pre-mutation snapshots enabling instantaneous rollback and audit logging.
 - **Agent Client Protocol (ACP)**: Native JSON-RPC 2.0 stdio server for integration into Zed AI, JetBrains, and external IDE clients.
 
@@ -285,7 +284,6 @@ Within interactive REPL mode, commands start with `/`:
 - `/stats [--since <win>]` — Show aggregate telemetry from `~/.mini/metrics.db`.
 - `/context` — Inspect current context window token breakdown.
 - `/compact` — Manually trigger conversation compaction.
-- `/plan` — Inspect active structured plan status and steps.
 - `/artifact` — List or inspect saved session artifacts.
 - `/terminal-setup` — Inspect or configure terminal keybindings/setup.
 - `/quit`, `/exit`, `/q` — Orderly process exit.
@@ -336,9 +334,7 @@ Single-file, unified configuration for all backends and agent behavior. Unknown 
   "reasoning_effort": "medium",
   "dynamic_thinking_enabled": true,
   "memact_enabled": true,
-  "context_window": 128000,
-  "enable_structured_planning": true,
-  "plan_drift_detection": true
+  "context_window": 128000
 }
 ```
 

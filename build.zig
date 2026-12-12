@@ -322,13 +322,6 @@ pub fn build(b: *std.Build) void {
         .{ .file = "test_openai_dual_protocol.zig", .link_qjs = true, .build_info = true },
         .{ .file = "test_parse.zig", .link_qjs = true, .build_info = true },
         .{ .file = "test_parse2.zig", .link_qjs = true, .build_info = true },
-        .{ .file = "test_plan_executor.zig", .link_qjs = true, .build_info = true, .plan_step = true },
-        .{ .file = "test_plan_integration.zig", .link_qjs = true, .build_info = true, .plan_step = true },
-        .{ .file = "test_plan_monitor.zig", .link_qjs = true, .build_info = true, .plan_step = true },
-        .{ .file = "test_plan_parser.zig", .link_qjs = true, .build_info = true, .plan_step = true },
-        .{ .file = "test_plan_prompt_format.zig", .link_qjs = true, .build_info = true, .plan_step = true },
-        .{ .file = "test_plan_rfc024_bench.zig", .link_qjs = true, .build_info = true, .plan_step = true },
-        .{ .file = "test_plan_store.zig", .link_qjs = true, .build_info = true, .plan_step = true },
         .{ .file = "test_procedural_graph.zig", .link_qjs = true, .build_info = true },
         .{ .file = "test_process_parent_death.zig", .link_qjs = true, .build_info = true },
         .{ .file = "test_prompts_mod.zig", .link_qjs = true, .build_info = true },
@@ -358,7 +351,6 @@ pub fn build(b: *std.Build) void {
     }
 
     const test_metrics_step = b.step("test-metrics", "Run metrics store shadow-write tests only");
-    const test_plan_step = b.step("test-plan", "Run structured plan suites only (executor/integration/monitor/parser/store/prompt)");
 
     for (suites) |suite| {
         const artifact_step = buildSuite(b, .{
@@ -378,7 +370,6 @@ pub fn build(b: *std.Build) void {
             s.dependOn(artifact_step);
         }
         if (suite.metrics_step) test_metrics_step.dependOn(artifact_step);
-        if (suite.plan_step) test_plan_step.dependOn(artifact_step);
         if (!suite.skip_unit) unit_deps.append(b.allocator, artifact_step) catch @panic("OOM");
     }
 
@@ -473,7 +464,6 @@ const Suite = struct {
     build_info: bool = false,
     link_qjs: bool = false,
     metrics_step: bool = false,
-    plan_step: bool = false,
     inherit: bool = false,
     skip_unit: bool = false,
 };

@@ -9,7 +9,7 @@
 //!   - Trigger on measured `usage.input_tokens`, never on turn count.
 //!   - Never clear: user messages, assistant reasoning, `tool_use` records, the
 //!     last `keep_tool_uses` tool results, and allowlisted tools
-//!     (`memory_write`, `plan_update`, `compact`).
+//!     (`memory_write`, `compact`).
 //!   - `clear_at_least`: if one pass would free less than the floor, do nothing.
 //!     Clearing rewrites the request prefix and therefore busts the prompt cache;
 //!     a clear that frees nothing is pure loss.
@@ -22,7 +22,7 @@ const History = types.History;
 /// Prefix used to recognise an already-cleared result (idempotency marker).
 pub const cleared_marker = "[Old tool result cleared";
 
-pub const default_exclude_tools = "memory_write,plan_update,compact";
+pub const default_exclude_tools = "memory_write,compact";
 
 pub const Config = struct {
     enabled: bool = false,
@@ -399,8 +399,8 @@ test "allowlisted tool results are never cleared" {
 }
 
 test "isExcluded matches trimmed entries only" {
-    try testing.expect(isExcluded("memory_write, plan_update", "plan_update"));
-    try testing.expect(!isExcluded("memory_write, plan_update", "bash"));
+    try testing.expect(isExcluded("memory_write, compact", "compact"));
+    try testing.expect(!isExcluded("memory_write, compact", "bash"));
     try testing.expect(!isExcluded("", "bash"));
 }
 

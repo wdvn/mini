@@ -79,11 +79,6 @@ Tests multi-step reasoning capabilities on visual and spatial matrices:
 - **Harness**: `testcases/run_arc_benchmark.sh` and `testcases/evaluate_arc.js`
 - Datasets: `testcases/arc_007bbfb7.json`, `testcases/arc_00d62c1b.json`, `testcases/arc_1e0a9b12.json`.
 
-### 4.4. Plan Scaling Sweep Benchmark (`testcases/test_plan_rfc024_bench.zig`)
-Benchmarks internal engine throughput under extreme scale:
-- Evaluates plan DAG parsing and JSON serialization scaling from 50 to 1,000 steps.
-- Validates that graph traversal and dependency resolution remain sub-millisecond.
-
 ---
 
 ## 5. Release & Cross-Compilation

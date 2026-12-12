@@ -3,7 +3,7 @@
 //! Decomposes single-step execution (executeStep) into focused, testable lifecycle phases:
 //! - GuidanceProgressContext: injects Procedural Graph & Plan progress
 //! - modulateReasoningEffort: dynamic thinking / reasoning effort selection
-//! - scanResponseContent: analyzes tokens, meaningful text, tool blocks, and plan detection
+//! - scanResponseContent: analyzes tokens, meaningful text, tool blocks
 //! - executeCodeActBlock: handles QuickJS evaluation, action loop trips, and output formatting
 //! - dispatchStopReason: dispatches end_turn, max_tokens, tool_use, stream_aborted, unknown
 
@@ -21,7 +21,6 @@ const agent_parsing = @import("parsing.zig");
 const loop_mod = @import("loop.zig");
 const AgentLoop = loop_mod.AgentLoop;
 const prompts_mod = @import("../prompts.zig");
-const plan_integration_mod = @import("../plan/integration.zig");
 const history_mod = @import("../history.zig");
 const agent_loop_monitor = @import("loop_monitor.zig");
 const capabilities = @import("../../backends/capabilities.zig");
@@ -47,13 +46,14 @@ pub const GuidanceProgressContext = struct {
         self.* = .{};
     }
 
-    /// Injects Procedural Graph guidance and Plan progress tracking blocks into the temporary input message list.
+    /// Injects Procedural Graph guidance blocks into the temporary input message list.
     pub fn inject(
         self: *GuidanceProgressContext,
         loop: *AgentLoop,
         act_id: usize,
         temp_input_msgs: *std.ArrayListUnmanaged(proto.Message),
     ) !void {
+        _ = act_id;
         // Procedural Graph: Prepare ephemeral situational guidance block
         {
             if (loop.pg_store) |pg| {
@@ -83,18 +83,6 @@ pub const GuidanceProgressContext = struct {
                     }
                 }
             }
-        }
-
-        // Progress Tracking: inject summary of previous act's work
-        if (loop.plan.buildProgressBlock(loop.alloc, act_id, loop.config)) |progress_text_owned| {
-            self.progress_text = progress_text_owned;
-            const blocks = try loop.alloc.alloc(proto.ContentBlock, 1);
-            blocks[0] = .{ .text = self.progress_text.? };
-            self.progress_blocks = blocks;
-            try temp_input_msgs.append(loop.alloc, .{
-                .role = .user,
-                .content = blocks,
-            });
         }
     }
 };
@@ -135,8 +123,6 @@ pub const EffortSelection = struct {
     max_effort: ?[]const u8 = null,
     js_retry_count: usize = 0,
     act_id: usize = 1,
-    /// True when a structured plan is approved/executing its items.
-    plan_executing_items: bool = false,
 };
 
 fn effortRank(effort: []const u8) u8 {
@@ -196,12 +182,6 @@ pub fn selectReasoningEffort(s: EffortSelection) EffortDecision {
         if (s.last_act_kind == .verification_passed) {
             break :blk .{ .effort = "low", .budget = 1024 };
         }
-        if (s.plan_executing_items) {
-            if (std.mem.eql(u8, s.config_effort orelse "", "low")) {
-                break :blk .{ .effort = "low", .budget = s.config_budget orelse 1024 };
-            }
-            break :blk .{ .effort = "low", .budget = 1024 };
-        }
         if (s.last_act_kind == .exploratory) {
             break :blk .{ .effort = "low", .budget = 1024 };
         }
@@ -225,30 +205,16 @@ pub fn selectReasoningEffort(s: EffortSelection) EffortDecision {
 test "reasoning effort selection priorities" {
     var base = EffortSelection{};
 
-    // Error recovery escalates to high for 1 act, even during plan execution.
-    base = .{ .plan_executing_items = true, .last_act_failed = true, .act_id = 3, .last_effort = "medium" };
+    // Error recovery escalates to high for one act.
+    base = .{ .last_act_failed = true, .act_id = 3, .last_effort = "medium" };
     try std.testing.expectEqualStrings("high", selectReasoningEffort(base).effort.?);
 
-    base = .{ .plan_executing_items = true, .js_retry_count = 1, .act_id = 3 };
+    base = .{ .js_retry_count = 1, .act_id = 3 };
     try std.testing.expectEqualStrings("high", selectReasoningEffort(base).effort.?);
-
-    // Plan execution downshifts to low.
-    base = .{ .plan_executing_items = true, .act_id = 2, .last_effort = "high", .last_budget = 8192 };
-    var d = selectReasoningEffort(base);
-    try std.testing.expectEqualStrings("low", d.effort.?);
-    try std.testing.expectEqual(@as(?u32, 1024), d.budget);
-
-    // Explicit config effort "low" and custom budget respected during plan execution.
-    base = .{ .plan_executing_items = true, .act_id = 2, .config_effort = "low" };
-    d = selectReasoningEffort(base);
-    try std.testing.expectEqualStrings("low", d.effort.?);
-    try std.testing.expectEqual(@as(?u32, 1024), d.budget);
-    base.config_budget = 512;
-    try std.testing.expectEqual(@as(?u32, 512), selectReasoningEffort(base).budget);
 
     // Full phase transition sequence (ISSUE-01):
     // Act 1 (medium) -> Read (low) -> Tool fail (high 1 act) -> Fix/mutation #1 (medium) -> Edit #2 (low) -> Test pass (low)
-    d = selectReasoningEffort(.{ .act_id = 1 });
+    var d = selectReasoningEffort(.{ .act_id = 1 });
     try std.testing.expectEqualStrings("medium", d.effort.?);
     try std.testing.expectEqual(@as(?u32, 2048), d.budget);
 
@@ -285,7 +251,7 @@ test "reasoning effort selection priorities" {
     try std.testing.expectEqual(@as(?u32, 2048), d.budget);
 }
 
-/// Dynamically modulates reasoning effort and thinking budget tokens based on overrides, error state, plan execution, and stickiness.
+/// Dynamically modulates reasoning effort and thinking budget tokens based on overrides, error state, and stickiness.
 pub fn modulateReasoningEffort(loop: *AgentLoop, act_id: usize) void {
     if (loop.config.reasoning_effort_disabled) return;
 
@@ -298,12 +264,6 @@ pub fn modulateReasoningEffort(loop: *AgentLoop, act_id: usize) void {
         if (override.effort) |eff| effective_effort = eff;
         if (override.budget_tokens) |bud| effective_budget = bud;
     } else if (loop.dynamic_thinking) {
-        // Downshift while executing structured plan items.
-        const plan_items_executing = if (loop.plan.current_plan) |plan|
-            plan.phase == .approved or plan.phase == .executing
-        else
-            false;
-
         const decision = selectReasoningEffort(EffortSelection{
             .config_effort = loop.config.reasoning_effort,
             .config_budget = loop.config.thinking_budget_tokens,
@@ -315,7 +275,6 @@ pub fn modulateReasoningEffort(loop: *AgentLoop, act_id: usize) void {
             .max_effort = loop.config.reasoning_max_effort,
             .js_retry_count = loop.js_retry_count,
             .act_id = act_id,
-            .plan_executing_items = plan_items_executing,
         });
         effective_effort = decision.effort;
         effective_budget = decision.budget;
@@ -363,8 +322,9 @@ pub fn modulateReasoningEffort(loop: *AgentLoop, act_id: usize) void {
     chat_stream.active_effort = effective_effort;
 }
 
-/// Scans the backend response content, updates token counts, detects plans, and checks for tool blocks.
+/// Scans the backend response content, updates token counts, and checks for tool blocks.
 pub fn scanResponseContent(loop: *AgentLoop, act_id: usize, response: *const proto.Response, was_added: bool) bool {
+    _ = act_id;
     var has_tool_use_blocks = false;
     for (response.content.items) |block| {
         if (block == .tool_use) {
@@ -390,17 +350,6 @@ pub fn scanResponseContent(loop: *AgentLoop, act_id: usize, response: *const pro
         switch (block) {
             .text => |t| {
                 loop.last_turn_completion_tokens += loop.token_estimator.estimate(t);
-                loop.plan.tryDetectPlanInResponse(t);
-                if (loop.plan.takePhaseTransition()) |tr| {
-                    if (loop.journal) |*j| {
-                        var desc_buf: [80]u8 = undefined;
-                        const desc = if (tr.is_replan)
-                            std.fmt.bufPrint(&desc_buf, "replan: {s} -> {s}", .{ @tagName(tr.from), @tagName(tr.to) }) catch "replan -> executing"
-                        else
-                            std.fmt.bufPrint(&desc_buf, "{s} -> {s}", .{ @tagName(tr.from), @tagName(tr.to) }) catch "proposed -> executing";
-                        j.recordEvent(loop.io, act_id, .plan_phase_changed, desc) catch {};
-                    }
-                }
             },
             .thinking => |th| {
                 loop.last_turn_completion_tokens += loop.token_estimator.estimate(th.thinking);
@@ -523,20 +472,9 @@ fn handleCodeActScriptError(loop: *AgentLoop, res: ExecutionResult, dur_ms: u64)
 }
 
 // PSEUDOCODE:
-// 1. notifyCodeActExecution: Clear plan if mutating file operations exist, announce tool start.
+// 1. notifyCodeActExecution: Announce tool start.
 // 2. executeCodeActBlock: Check loop trip, announce, eval JS, log debug, handle error or success.
-fn notifyCodeActExecution(loop: *AgentLoop, js_code: []const u8) void {
-    // Legacy-plan cleanup only: a structured plan (current_plan != null) is
-    // owned by the Plan Middleware Pipeline (Commit writes it, Settle
-    // clears it after the FinalAnswerGate allows) and must survive here.
-    if (loop.plan.plan_active and loop.plan.current_plan == null and !AgentLoop.isPlanOnlyRequest(loop.current_user_request)) {
-        if (std.mem.indexOf(u8, js_code, "file_edit") != null or
-            std.mem.indexOf(u8, js_code, "file_write") != null or
-            std.mem.indexOf(u8, js_code, "write") != null)
-        {
-            loop.plan.clearPlan();
-        }
-    }
+fn notifyCodeActExecution() void {
     if (main.ui_repl.current_renderer) |r| {
         r.startTool("codeact", "{}");
     } else {
@@ -553,7 +491,7 @@ pub fn executeCodeActBlock(
     response: *const proto.Response,
     js_code: []const u8,
 ) !StepResult {
-    notifyCodeActExecution(loop, js_code);
+    notifyCodeActExecution();
     const start_codeact_ms: u64 = @as(u64, @intCast(utils.milliTimestamp()));
 
     signals.registerActiveEngine(loop.engine);
@@ -910,104 +848,13 @@ fn handleEndTurnStop(
 ) !StepResult {
     loop.logActDebug(act_id, input_msgs_count, tool_defs, response, null, .{ .exec_type = "none" });
 
-    // End-turn Looper (single authority): ONE decision per text-only turn,
-    // taken from the committed plan snapshot via decideEndTurn ->
-    // looperDecision. There is no second enforcement pass after the gate,
-    // no tool-name mutation heuristic, and no counter a successful tool
-    // call can reset: reinject budget is spent only here, on reinjects.
-    switch (loop.plan.decideEndTurn()) {
-        .allow_final => {
-            loop.last_agent_decision = .deliver_final_answer;
-            loop.last_step_outcome = .final_answer;
-            loop.last_turn_outcome = .completed;
-            if (loop.journal) |*j| {
-                var desc_buf: [128]u8 = undefined;
-                const desc = if (loop.plan.current_plan) |*p|
-                    std.fmt.bufPrint(&desc_buf, "decision=allow_final steps={d}/{d}", .{ p.completedCount(), p.stepCount() }) catch "decision=allow_final"
-                else
-                    "decision=allow_final";
-                j.recordEvent(loop.io, act_id, .plan_looper_decision, desc) catch {};
-            }
-            if (main.ui_repl.current_renderer == null and !utils.isSubagent()) {
-                main.stderrPrint("\n\x1b[92m[agent] ✓ Completed after {d} loops.\x1b[0m\n", .{act_id});
-            }
-            return .{ .complete = {} };
-        },
-        .park_awaiting_approval => {
-            loop.last_agent_decision = .fail_stalled;
-            loop.last_step_outcome = .protocol_failure;
-            loop.last_turn_outcome = .stalled;
-            // Issue #100 follow-up: a manual-approval `proposed` plan parks
-            // IMMEDIATELY as awaiting approval (no reinject budget burned on
-            // an execution order the approval gate itself forbids).
-            if (loop.plan.getAwaitingApprovalDirective(loop.alloc)) |directive| {
-                defer loop.alloc.free(directive);
-                try loop.history.addUser(directive);
-            }
-            if (loop.journal) |*j| {
-                j.recordEvent(loop.io, act_id, .plan_final_answer_blocked, "reason=awaiting_approval") catch {};
-            }
-            return .{ .stall = .plan_stalled };
-        },
-        .stall => |st| {
-            loop.last_agent_decision = .fail_stalled;
-            loop.last_step_outcome = .protocol_failure;
-            loop.last_turn_outcome = .stalled;
-            if (loop.journal) |*j| {
-                var desc_buf: [128]u8 = undefined;
-                const desc = std.fmt.bufPrint(&desc_buf, "decision=stall steps={d}/{d} reason=reinject_budget_exhausted", .{ st.done, st.total }) catch "decision=stall";
-                j.recordEvent(loop.io, act_id, .plan_looper_decision, desc) catch {};
-                j.recordEvent(loop.io, act_id, .plan_final_answer_blocked, desc) catch {};
-            }
-            if (!utils.isSubagent()) {
-                main.stderrPrint("\n\x1b[31m[plan looper] ⛔ Plan incomplete (steps {d}/{d}) after {d} reinjections — stopping as STALLED, not completed.\x1b[0m\n", .{ st.done, st.total, plan_integration_mod.final_answer_block_cap });
-            }
-            return .{ .stall = .plan_stalled };
-        },
-        .none_ready => |nr| {
-            loop.last_agent_decision = .fail_stalled;
-            loop.last_step_outcome = .protocol_failure;
-            loop.last_turn_outcome = .stalled;
-            if (loop.journal) |*j| {
-                var desc_buf: [128]u8 = undefined;
-                const desc = std.fmt.bufPrint(&desc_buf, "decision=none_ready pending={d} steps={d}/{d}", .{ nr.pending, nr.done, nr.total }) catch "decision=none_ready";
-                j.recordEvent(loop.io, act_id, .plan_looper_decision, desc) catch {};
-            }
-            if (!utils.isSubagent()) {
-                main.stderrPrint("\n\x1b[31m[plan looper] ⛔ No ready step (pending={d}, steps {d}/{d}) — dependencies blocked, stopping as STALLED, not completed.\x1b[0m\n", .{ nr.pending, nr.done, nr.total });
-            }
-            return .{ .stall = .plan_stalled };
-        },
-        .reinject => |rj| {
-            loop.last_agent_decision = .request_continuation;
-            loop.last_step_outcome = .continuation_requested;
-            if (loop.journal) |*j| {
-                var desc_buf: [192]u8 = undefined;
-                const desc = if (rj.step_id) |sid|
-                    std.fmt.bufPrint(&desc_buf, "decision=reinject step_id={d} steps={d}/{d} reason=plan_incomplete", .{ sid, rj.done, rj.total }) catch "decision=reinject"
-                else
-                    std.fmt.bufPrint(&desc_buf, "decision=reinject steps={d}/{d} reason=plan_incomplete", .{ rj.done, rj.total }) catch "decision=reinject";
-                j.recordEvent(loop.io, act_id, .plan_looper_decision, desc) catch {};
-                var bbuf: [160]u8 = undefined;
-                const bdesc = if (loop.plan.current_plan) |*p|
-                    std.fmt.bufPrint(&bbuf, "plan_id={d} steps={d}/{d} reason=plan_incomplete", .{ p.id, p.completedCount(), p.stepCount() }) catch "reason=plan_incomplete"
-                else
-                    "reason=plan_incomplete";
-                j.recordEvent(loop.io, act_id, .plan_final_answer_blocked, bdesc) catch {};
-            }
-            if (main.ui_repl.current_renderer) |r| {
-                r.ensureNewline();
-                r.write(" \x1b[33m[plan looper: final answer rejected — continue with the next routed step]\x1b[0m\n");
-            } else if (!utils.isSubagent()) {
-                main.stderrPrint("\n\x1b[33m[plan looper] ⚠️ Final answer rejected: plan has unfinished steps. Continuing with the next routed step...\x1b[0m\n", .{});
-            }
-            if (loop.plan.getFinalAnswerBlockDirective(loop.alloc)) |directive| {
-                defer loop.alloc.free(directive);
-                try loop.history.addUser(directive);
-            }
-            return .{ .next_act = {} };
-        },
+    loop.last_agent_decision = .deliver_final_answer;
+    loop.last_step_outcome = .final_answer;
+    loop.last_turn_outcome = .completed;
+    if (main.ui_repl.current_renderer == null and !utils.isSubagent()) {
+        main.stderrPrint("\n\x1b[92m[agent] ✓ Completed after {d} loops.\x1b[0m\n", .{act_id});
     }
+    return .{ .complete = {} };
 }
 
 fn handleMaxTokensStop(
@@ -1354,22 +1201,6 @@ pub fn executeStep(
     defer guidance_ctx.deinit(self.alloc);
 
     // Step-scoped subagent dispatch + two-stage review gate.
-    // When the active step requests subagent/parallel executor mode and the
-    // feature is enabled, dispatch it (and optionally review it) ahead of the
-    // LLM step, then surface the outcome to the model as a user message.
-    var p4_note: ?[]const u8 = null;
-    var p4_blocks: ?[]proto.ContentBlock = null;
-    if (self.maybeDispatchPlanStep(act_id) catch null) |note| {
-        const blocks = try self.alloc.alloc(proto.ContentBlock, 1);
-        blocks[0] = .{ .text = note };
-        try temp_input_msgs.append(self.alloc, .{ .role = .user, .content = blocks });
-        p4_note = note;
-        p4_blocks = blocks;
-    }
-    // Freed at act end (after sendToBackend below has consumed the message).
-    defer if (p4_note) |n| self.alloc.free(n);
-    defer if (p4_blocks) |b| self.alloc.free(b);
-
     const gen_start_ms = utils.milliTimestamp();
     var response = try self.sendToBackend(
         act_id,

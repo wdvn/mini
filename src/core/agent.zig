@@ -8,8 +8,8 @@
 //!   - `agent/parsing.zig`      — Response/text parsing utilities (CodeAct JS, XML tool tags, timeout decisions)
 //!   - `agent/step.zig`         — Single-step execution logic (executeStep)
 //!   - `agent/turn.zig`         — Turn execution logic (executeTurnWorker)
-//!   - `agent/execution.zig`    — Tool execution pipeline, dedupe caching, and plan tracking
-//!   - `agent/subagent.zig`     — Subagent runner and plan dispatch orchestration
+//!   - `agent/execution.zig`    — Tool execution pipeline and dedupe caching
+//!   - `agent/subagent.zig`     — Subagent runner
 //!
 //! This file maintains 100% backward compatibility for all existing imports.
 

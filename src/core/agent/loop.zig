@@ -624,11 +624,14 @@ pub const AgentLoop = struct {
 
         var path_buf: [256]u8 = undefined;
         const home_dir = utils.getEnvSlice("HOME") orelse ".";
-        const cas_path = try std.fmt.bufPrint(&path_buf, "{s}/.mini/cas", .{home_dir});
+        // Global state follows MINI_HOME (sandbox runs must not touch ~/.mini).
+        var global_buf: [256]u8 = undefined;
+        const global_dir = utils.globalStateDir(&global_buf);
+        const cas_path = try std.fmt.bufPrint(&path_buf, "{s}/cas", .{global_dir});
         const cas = try cas_mod.CAS.init(alloc, io, cas_path);
 
         var acts_buf: [256]u8 = undefined;
-        const acts_path = std.fmt.bufPrint(&acts_buf, "{s}/.mini/acts", .{home_dir}) catch "/tmp/mini_acts";
+        const acts_path = std.fmt.bufPrint(&acts_buf, "{s}/acts", .{global_dir}) catch "/tmp/mini_acts";
         const act_logger = act_logger_mod.ActLogger.init(alloc, io, acts_path) catch null;
         const pg_store_ptr = initPGraphStore(alloc, io, config, home_dir);
         const memory_store_ptr = initMemoryStore(alloc, io, config, home_dir);

@@ -182,25 +182,99 @@ pub fn buildWorkspaceContext(alloc: Allocator, env_map: *const std.process.Envir
     return formatWorkspaceContext(alloc, ws.root, ws.prj_name, detected_types.items, git_branch, entries_list.items);
 }
 
+/// Global state directory as the prompt should describe it: `MINI_HOME` when
+/// set, otherwise `$HOME/.mini`. Caller owns the returned buffer.
+pub fn resolveMiniHomeForPrompt(alloc: Allocator, env_map: *const std.process.Environ.Map) ![]u8 {
+    if (env_map.get("MINI_HOME")) |mh| {
+        if (mh.len > 0) return alloc.dupe(u8, mh);
+    }
+    const home = env_map.get("HOME") orelse ".";
+    return std.fmt.allocPrint(alloc, "{s}/.mini", .{home});
+}
+
+/// Project agent directory as the prompt should describe it: the resolved
+/// `MINI_AGENT_FOLDER` (main sets it before the config is loaded), otherwise
+/// the conventional relative `.agent`.
+pub fn resolveAgentDirForPrompt(env_map: *const std.process.Environ.Map) []const u8 {
+    if (env_map.get("MINI_AGENT_FOLDER")) |dir| {
+        if (dir.len > 0) return dir;
+    }
+    return ".agent";
+}
+
+/// Expand `{{MINI_HOME}}` / `{{AGENT_DIR}}` in prompt text against the
+/// directories resolved for this run. Sandboxes that relocate the global state
+/// therefore see their own paths instead of the documented default.
+fn expandPromptPaths(alloc: Allocator, env_map: *const std.process.Environ.Map, raw: []const u8) SpResult {
+    const mini_home = resolveMiniHomeForPrompt(alloc, env_map) catch return .{ .buf = null, .text = raw };
+    defer alloc.free(mini_home);
+    const expanded = prompts_mod.system.expandPaths(
+        alloc,
+        raw,
+        mini_home,
+        resolveAgentDirForPrompt(env_map),
+    ) catch return .{ .buf = null, .text = raw };
+    return .{ .buf = expanded, .text = expanded };
+}
+
 pub fn loadBaseSystemPrompt(alloc: Allocator, env_map: *const std.process.Environ.Map, io: std.Io) SpResult {
-    const path = env_map.get("MINI_SYSTEM_FILE") orelse return .{ .buf = null, .text = types_mod.Config.default_system_prompt };
+    const default_prompt = expandPromptPaths(alloc, env_map, types_mod.Config.default_system_prompt);
+    const path = env_map.get("MINI_SYSTEM_FILE") orelse return default_prompt;
     const cwd = std.Io.Dir.cwd();
     const file = cwd.openFile(io, path, .{}) catch {
         if (!utils.isSubagent()) main.stderrPrint("[config] Failed to open system prompt: {s}, using default.\n", .{path});
-        return .{ .buf = null, .text = types_mod.Config.default_system_prompt };
+        return default_prompt;
     };
     defer file.close(io);
 
-    const stat = file.stat(io) catch return .{ .buf = null, .text = types_mod.Config.default_system_prompt };
-    if (stat.size == 0 or stat.size > 64 * 1024) return .{ .buf = null, .text = types_mod.Config.default_system_prompt };
+    const stat = file.stat(io) catch return default_prompt;
+    if (stat.size == 0 or stat.size > 64 * 1024) return default_prompt;
 
-    const buf = alloc.alloc(u8, @intCast(stat.size)) catch return .{ .buf = null, .text = types_mod.Config.default_system_prompt };
+    const buf = alloc.alloc(u8, @intCast(stat.size)) catch return default_prompt;
     const n = utils.readAll(io, file, buf) catch {
         alloc.free(buf);
-        return .{ .buf = null, .text = types_mod.Config.default_system_prompt };
+        return default_prompt;
     };
     if (!utils.isSubagent()) main.stderrPrint("[config] System prompt: {s} ({d} bytes)\n", .{ path, n });
-    return .{ .buf = buf, .text = buf[0..n] };
+
+    // A file-provided prompt may use the same placeholders.
+    const expanded = expandPromptPaths(alloc, env_map, buf[0..n]);
+    alloc.free(buf);
+    return expanded;
+}
+
+test "prompt paths follow MINI_HOME and MINI_AGENT_FOLDER" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var env_map = std.process.Environ.Map.init(alloc);
+    defer env_map.deinit();
+    try env_map.put("MINI_HOME", "/tmp/sandbox_home");
+    try env_map.put("MINI_AGENT_FOLDER", "/work/proj/.agent");
+
+    const sp = loadBaseSystemPrompt(alloc, &env_map, io);
+    defer if (sp.buf) |b| alloc.free(b);
+
+    try std.testing.expect(std.mem.indexOf(u8, sp.text, "/tmp/sandbox_home/skills") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sp.text, "/work/proj/.agent/mcp.json") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sp.text, prompts_mod.system.mini_home_token) == null);
+    try std.testing.expect(std.mem.indexOf(u8, sp.text, prompts_mod.system.agent_dir_token) == null);
+    try std.testing.expect(std.mem.indexOf(u8, sp.text, "~/.mini") == null);
+}
+
+test "prompt paths fall back to HOME/.mini and .agent when the env is unset" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var env_map = std.process.Environ.Map.init(alloc);
+    defer env_map.deinit();
+    try env_map.put("HOME", "/home/someone");
+
+    const sp = loadBaseSystemPrompt(alloc, &env_map, io);
+    defer if (sp.buf) |b| alloc.free(b);
+
+    try std.testing.expect(std.mem.indexOf(u8, sp.text, "/home/someone/.mini/skills") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sp.text, ".agent/config.json") != null);
 }
 
 pub fn injectWorkspaceContext(alloc: Allocator, env_map: *const std.process.Environ.Map, io: std.Io, current: SpResult) SpResult {
@@ -271,11 +345,12 @@ pub fn collectAgentRules(alloc: Allocator, env_map: *const std.process.Environ.M
         }
     }
 
-    if (env_map.get("HOME")) |home| {
-        if (std.fmt.bufPrint(&path_buf, "{s}/.mini/AGENTS.md", .{home})) |gp| {
+    if (resolveMiniHomeForPrompt(alloc, env_map)) |global_dir| {
+        defer alloc.free(global_dir);
+        if (std.fmt.bufPrint(&path_buf, "{s}/AGENTS.md", .{global_dir})) |gp| {
             _ = appendAgentRuleFile(alloc, io, &accum, gp, "global AGENTS.md");
         } else |_| {}
-    }
+    } else |_| {}
 
     if (accum.items.len == 0) return null;
     return alloc.dupe(u8, accum.items) catch null;

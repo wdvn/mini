@@ -51,10 +51,9 @@ pub fn resolveOffloadDir(alloc: Allocator, io: std.Io) ![]u8 {
 }
 
 fn defaultOffloadDir(alloc: Allocator, sid: []const u8) ![]u8 {
-    if (utils.getEnvSlice("HOME")) |home| {
-        if (home.len > 0) return std.fmt.allocPrint(alloc, "{s}/.mini/acts/offload/{s}", .{ home, sid });
-    }
-    return std.fmt.allocPrint(alloc, "./acts/offload/{s}", .{sid});
+    var buf: [256]u8 = undefined;
+    const global_dir = utils.globalStateDir(&buf);
+    return std.fmt.allocPrint(alloc, "{s}/acts/offload/{s}", .{ global_dir, sid });
 }
 
 /// Write `content` to `<offload_dir>/<name>`.

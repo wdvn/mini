@@ -106,6 +106,9 @@ pub const ToolExecOutcome = struct {
     /// Threaded into journal telemetry so live bench can prove the model-set
     /// estimate (or the env/kind fallback) that actually governed the call.
     budget_ms: u64 = 0,
+    /// How the call ended (A3). A deadline kill is not a failure of the work:
+    /// the model must be able to tell them apart to avoid blind retries.
+    termination: tool_timeout.Termination = .completed,
 };
 
 fn okOutcome(output: []u8) ToolExecOutcome {
@@ -113,7 +116,7 @@ fn okOutcome(output: []u8) ToolExecOutcome {
 }
 
 fn fromBashOutcome(res: bash_tool.ToolOutcome) ToolExecOutcome {
-    return .{ .output = res.output, .is_error = res.is_error };
+    return .{ .output = res.output, .is_error = res.is_error, .termination = res.termination };
 }
 
 fn fromFileOutcome(res: file_tool.ToolOutcome) ToolExecOutcome {
@@ -258,15 +261,26 @@ pub fn executeToolDetailed(alloc: Allocator, io: std.Io, name: []const u8, input
                 .is_error = true,
                 .timed_out = true,
                 .budget_ms = budget_ms,
+                .termination = .killed_by_budget,
             };
         }
         break :blk ToolExecOutcome{
             .output = try std.fmt.allocPrint(alloc, "Tool error: {s}", .{@errorName(e)}),
             .is_error = true,
             .budget_ms = budget_ms,
+            .termination = .failed,
         };
     };
     if (tool_timeout.isCancelled()) {
+        // A1: the handler may have captured partial output before unwinding
+        // (bash does). Keep it and only append the status; discarding it made
+        // the model re-run the identical command with no new information.
+        if (outcome.termination == .killed_by_budget) {
+            outcome.is_error = true;
+            outcome.timed_out = true;
+            outcome.budget_ms = budget_ms;
+            return outcome;
+        }
         alloc.free(outcome.output);
         cancelForTool(name);
         return .{
@@ -274,6 +288,7 @@ pub fn executeToolDetailed(alloc: Allocator, io: std.Io, name: []const u8, input
             .is_error = true,
             .timed_out = true,
             .budget_ms = budget_ms,
+            .termination = .killed_by_budget,
         };
     }
     if (signals.isInterrupted()) {
@@ -281,6 +296,9 @@ pub fn executeToolDetailed(alloc: Allocator, io: std.Io, name: []const u8, input
         return error.Interrupted;
     }
 
+    // Tools that ran to completion without classifying their own outcome: an
+    // error result is a plain failure, not a deadline kill.
+    if (outcome.termination == .completed and outcome.is_error) outcome.termination = .failed;
     outcome.budget_ms = budget_ms;
     hooks.dispatch(alloc, io, .{
         .event = "post-tool-use",
@@ -317,47 +335,42 @@ pub fn withModelTimeoutSchema(alloc: Allocator, schema_json: []const u8) ![]u8 {
 }
 
 
-/// One-time injection of `timeout_ms` into every advertised built-in schema.
-/// Called by main once with the process-lifetime GPA. Idempotent: later
-/// calls are no-ops (guarded by `g_schema_injected`, NOT by re-scanning —
-/// re-scanning would dupe the already-injected schemas again and leak the
-/// previous owned copies). Schemas that already declare `timeout_ms`
-/// (bash/codeact) are left pointing at their static literals, untouched.
-/// Every schema this function replaces is remembered in
-/// `g_injected_schemas` (with its static original in `g_original_schemas`)
-/// so `deinitSchemaInjection` can free the owned copies and restore the
-/// literals — without that pair, DebugAllocator reported every injected
-/// schema as leaked at process exit (16 leaks at registry.zig:328).
-var g_schema_injected: bool = false;
-var g_injected_schemas: [definitions.len]?[]u8 = @splat(null);
-var g_original_schemas: [definitions.len][]const u8 = @splat("");
-
-pub fn initSchemaInjection(alloc: Allocator) void {
-    if (g_schema_injected) return;
-    g_schema_injected = true;
-    for (&definitions, 0..) |*td, i| {
-        if (std.mem.indexOf(u8, td.input_schema_json, "\"timeout_ms\"") != null) continue;
-        const injected = withModelTimeoutSchema(alloc, td.input_schema_json) catch continue;
-        g_original_schemas[i] = td.input_schema_json;
-        g_injected_schemas[i] = injected;
-        td.input_schema_json = injected;
-    }
+/// Compile-time counterpart of `withModelTimeoutSchema`.
+///
+/// PSEUDOCODE:
+/// 1. Already declares `timeout_ms` → return the literal unchanged.
+/// 2. Not a plain JSON object (trailing bytes after the last `}`) → unchanged.
+/// 3. Otherwise splice the model-budget property before the closing brace.
+///
+/// Everything happens at comptime, so the advertised schemas own no heap
+/// memory at all. That is the point: the previous runtime injection duplicated
+/// 16 schemas into the process GPA and required a `defer` in `main.zig` to free
+/// them, so ANY exit path that skipped that defer (or any future entry point
+/// that forgot it) made DebugAllocator report 16 leaked blocks on exit.
+fn injectTimeoutSchemaAtComptime(comptime schema_json: []const u8) []const u8 {
+    return comptime blk: {
+        if (std.mem.indexOf(u8, schema_json, "\"timeout_ms\"") != null) break :blk schema_json;
+        const close = std.mem.lastIndexOfScalar(u8, schema_json, '}') orelse break :blk schema_json;
+        const tail = std.mem.trim(u8, schema_json[close + 1 ..], " \t\n\r");
+        if (tail.len != 0) break :blk schema_json;
+        const empty = std.mem.trim(u8, schema_json[1..close], " \t\n\r").len == 0;
+        break :blk schema_json[0..close] ++
+            (if (empty) "" else ",") ++
+            "\"timeout_ms\":\"integer milliseconds the MODEL estimates this call needs (always set it; clamped 1000..3600000)\"" ++
+            "}";
+    };
 }
 
-/// Undo `initSchemaInjection`: free every owned injected schema (using the
-/// allocator passed here, which must be the one passed to init) and restore
-/// the static literals. Safe to call when injection never ran. Must run
-/// before the allocator itself is deinitialized.
+/// Retained for callers/tests that still take the lifecycle pair, but the work
+/// now happens at comptime inside `definitions`, so this is a pure no-op: no
+/// allocation means no possible leak, regardless of exit path.
+pub fn initSchemaInjection(alloc: Allocator) void {
+    _ = alloc;
+}
+
+/// Counterpart of `initSchemaInjection`; nothing is owned, so nothing to free.
 pub fn deinitSchemaInjection(alloc: Allocator) void {
-    if (!g_schema_injected) return;
-    g_schema_injected = false;
-    for (&definitions, 0..) |*td, i| {
-        if (g_injected_schemas[i]) |owned| {
-            alloc.free(owned);
-            g_injected_schemas[i] = null;
-            td.input_schema_json = g_original_schemas[i];
-        }
-    }
+    _ = alloc;
 }
 
 /// Execute tool by name.
@@ -370,7 +383,12 @@ pub fn executeTool(alloc: Allocator, io: std.Io, name: []const u8, input_json: [
 // Tool metadata
 // ---------------------------------------------------------------------------
 
-pub var definitions = [_]proto.ToolDefinition{
+/// Static tool table. `timeout_ms` is injected at comptime (see
+/// `injectTimeoutSchemaAtComptime`), so the advertised schemas never own heap
+/// memory and there is nothing to free at exit.
+pub var definitions = blk: {
+    @setEvalBranchQuota(4_000_000);
+    var defs = [_]proto.ToolDefinition{
     .{
         .name = "codeact",
         .description = "Execute JavaScript in an embedded CodeAct QuickJS VM with direct access to the global `mini` object.\n" ++
@@ -499,6 +517,9 @@ pub var definitions = [_]proto.ToolDefinition{
         \\{"type":"object","properties":{"query":{"type":"string","description":"Tool name or keyword to match against hidden tool names and descriptions"},"limit":{"type":"integer","description":"Max matches to return (default 10)"}},"required":["query"]}
         ,
     },
+    };
+    for (&defs) |*td| td.input_schema_json = injectTimeoutSchemaAtComptime(td.input_schema_json);
+    break :blk defs;
 };
 
 /// Core tool names (always sent to API).
@@ -1701,34 +1722,51 @@ test "registry: executeToolDetailed reports bash exit!=0 and unknown tool as err
     try std.testing.expect(unknown.is_error);
 }
 
-test "registry: schema injection is idempotent and deinit frees/restores (no leak)" {
-    const alloc = std.testing.allocator;
+test "registry: timeout_ms schemas are comptime-owned (no allocation = no exit leak)" {
+    // PSEUDOCODE:
+    // 1. Snapshot the advertised schema pointers/text.
+    // 2. Call the lifecycle pair (init/deinit) with an allocator that FAILS on
+    //    the first allocation: they must not allocate at all, otherwise an exit
+    //    path that misses the defer would leak again.
+    // 3. Every advertised schema must already carry timeout_ms, and pointers
+    //    must be identical before/after — proof of comptime ownership.
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    const failing_alloc = failing.allocator();
 
-    var originals: [definitions.len][]const u8 = undefined;
-    for (&definitions, 0..) |*td, i| originals[i] = td.input_schema_json;
+    var before: [definitions.len][*]const u8 = undefined;
+    for (&definitions, 0..) |*td, i| before[i] = td.input_schema_json.ptr;
 
-    initSchemaInjection(alloc);
+    initSchemaInjection(failing_alloc);
     for (definitions) |td| {
         try std.testing.expect(std.mem.indexOf(u8, td.input_schema_json, "\"timeout_ms\"") != null);
     }
-    // Schemas that already declared timeout_ms (bash/codeact) stay static.
-    for (&definitions, 0..) |*td, i| {
-        if (std.mem.indexOf(u8, originals[i], "\"timeout_ms\"") != null) {
-            try std.testing.expectEqual(originals[i].ptr, td.input_schema_json.ptr);
-        }
-    }
+    deinitSchemaInjection(failing_alloc);
 
-    // Second call must be a no-op: same pointers, no second owned copy to leak.
-    var after_first: [definitions.len][]const u8 = undefined;
-    for (&definitions, 0..) |*td, i| after_first[i] = td.input_schema_json;
-    initSchemaInjection(alloc);
-    for (&definitions, 0..) |*td, i| {
-        try std.testing.expectEqual(after_first[i].ptr, td.input_schema_json.ptr);
-    }
+    try std.testing.expectEqual(@as(usize, 0), failing.allocations);
+    try std.testing.expectEqual(@as(usize, 0), failing.deallocations);
+    try std.testing.expectEqual(@as(usize, 0), failing.allocated_bytes);
 
-    deinitSchemaInjection(alloc);
     for (&definitions, 0..) |*td, i| {
-        try std.testing.expectEqual(originals[i].ptr, td.input_schema_json.ptr);
+        try std.testing.expectEqual(before[i], td.input_schema_json.ptr);
     }
-    // std.testing.allocator fails the test if any injected copy leaked.
+}
+
+test "registry: withModelTimeoutSchema still injects for runtime (MCP/dynamic) schemas" {
+    const alloc = std.testing.allocator;
+
+    const injected = try withModelTimeoutSchema(alloc, "{\"type\":\"object\",\"properties\":{}}");
+    defer alloc.free(injected);
+    try std.testing.expect(std.mem.indexOf(u8, injected, "\"timeout_ms\"") != null);
+
+    const empty_obj = try withModelTimeoutSchema(alloc, "{}");
+    defer alloc.free(empty_obj);
+    try std.testing.expectEqualStrings(
+        "{\"timeout_ms\":\"integer milliseconds the MODEL estimates this call needs (always set it; clamped 1000..3600000)\"}",
+        empty_obj,
+    );
+
+    // Idempotent: an already-injected schema is returned unchanged.
+    const again = try withModelTimeoutSchema(alloc, injected);
+    defer alloc.free(again);
+    try std.testing.expectEqualStrings(injected, again);
 }

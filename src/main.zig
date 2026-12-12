@@ -495,8 +495,15 @@ fn runApp(init: std.process.Init) !u8 {
     const args_raw = try init.minimal.args.toSlice(alloc);
     defer alloc.free(args_raw);
     if (process_manager.isGuardianInvocation(args_raw)) {
-        const exit_code = try process_manager.runGuardian(init.io, args_raw, init.environ_map);
-        std.process.exit(exit_code);
+        // PSEUDOCODE:
+        // 1. Supervision is over; the guardian's exit status is final.
+        // 2. Return it instead of calling std.process.exit() here, so the
+        //    pending defers (args_raw free, gpa.deinit) still run — a bare
+        //    exit skipped them and DebugAllocator reported the arg vector as
+        //    leaked on every guardian shutdown.
+        // 3. capabilities/process-manager teardown is not registered yet in
+        //    this branch (guardian mode never initializes them).
+        return try process_manager.runGuardian(init.io, args_raw, init.environ_map);
     }
     signals_mod.initSignalHandlers();
     process_manager.enableSubreaper();
@@ -513,8 +520,8 @@ fn runApp(init: std.process.Init) !u8 {
 
     var mcp = mcp_mod.McpClientManager.init(alloc);
     defer mcp.deinit();
-    tools_mod.initSchemaInjection(alloc);
-    defer tools_mod.deinitSchemaInjection(alloc);
+    // `timeout_ms` lives in the schemas at comptime (registry.zig), so there is
+    // no injection state to allocate or free here — no exit path can leak it.
     setupMcp(init.io, init.environ_map, &args, &cfg, &mcp);
 
     var agent = agent_mod.AgentLoop.init(alloc, init.io, &cfg) catch |e| {

@@ -1,87 +1,35 @@
 //! prompts/root.zig — Root of the prompts module.
 //!
-//! Organizes prompt templates and advisories into functional submodules:
-//!   - `system`   — Default system prompt, meta-knowledge, and skills guidance
-//!   - `loop`     — Action loop checkpoints, warnings, and repetition advisories
-//!   - `memory`   — MemAct expansion, extraction, compaction, and graph directives
-//!   - `recovery` — CodeAct execution errors, thinking hints, and stream continuations
+//! This module documents the mini source tree; it carries no operative text.
+//!   - `system` — Default system prompt (source-tree reflection) and the
+//!                skills guidance header
+//!
+//! Runtime messages injected around model turns (loop advisories, recovery and
+//! continuation prompts, memory/MemAct prompts) live in `core/agent/messages.zig`.
 
 pub const system = @import("system.zig");
-pub const loop = @import("loop.zig");
-pub const memory = @import("memory.zig");
-pub const recovery = @import("recovery.zig");
 
 // system.zig re-exports
 pub const default_system_prompt = system.default_system_prompt;
 pub const skills_guidance_header = system.skills_guidance_header;
 
-// loop.zig re-exports
-pub const advisory_note_strong = loop.advisory_note_strong;
-pub const empty_response_advisory = loop.empty_response_advisory;
-
-
-
-// memory.zig re-exports
-pub const pg_no_recovery_note = memory.pg_no_recovery_note;
-pub const pg_task_reminder_fmt = memory.pg_task_reminder_fmt;
-pub const pg_orbit_break_directive = memory.pg_orbit_break_directive;
-pub const pg_orbit_must_list = memory.pg_orbit_must_list;
-pub const memact_expansion_system_prompt = memory.memact_expansion_system_prompt;
-pub const memact_extraction_system_prompt = memory.memact_extraction_system_prompt;
-pub const memact_extraction_user_prompt_head = memory.memact_extraction_user_prompt_head;
-pub const memact_memory_header = memory.memact_memory_header;
-pub const memact_compaction_prompt = memory.memact_compaction_prompt;
-pub const legacy_compaction_prompt = memory.legacy_compaction_prompt;
-pub const post_compact_skills_prefix = memory.post_compact_skills_prefix;
-
-// recovery.zig re-exports
-pub const codeact_system_error_fmt = recovery.codeact_system_error_fmt;
-pub const codeact_js_error_header = recovery.codeact_js_error_header;
-pub const codeact_js_consecutive_errors_notice = recovery.codeact_js_consecutive_errors_notice;
-pub const codeact_js_retry_prompt = recovery.codeact_js_retry_prompt;
-pub const thinking_tail_hint_fmt = recovery.thinking_tail_hint_fmt;
-pub const recovery_advisory_thinking_only = recovery.recovery_advisory_thinking_only;
-pub const recovery_advisory_empty_response = recovery.recovery_advisory_empty_response;
-pub const recovery_advisory_missing_terminal = recovery.recovery_advisory_missing_terminal;
-pub const recovery_advisory_stream_aborted = recovery.recovery_advisory_stream_aborted;
-pub const recovery_advisory_stream_deadline = recovery.recovery_advisory_stream_deadline;
-pub const recovery_advisory_malformed_tool_call = recovery.recovery_advisory_malformed_tool_call;
-pub const recovery_advisory_truncated_tool_call = recovery.recovery_advisory_truncated_tool_call;
-pub const max_tokens_continuation_fmt = recovery.max_tokens_continuation_fmt;
-pub const idle_stream_continuation = recovery.idle_stream_continuation;
-pub const deadline_stream_continuation = recovery.deadline_stream_continuation;
-pub const stop_sequence_continuation = recovery.stop_sequence_continuation;
-pub const explicit_stop_continuation = recovery.explicit_stop_continuation;
-
 const std = @import("std");
 
 test {
     _ = system;
-    _ = loop;
-    _ = memory;
-    _ = recovery;
 }
 
-test "prompts: modular subpackages and symbols are accessible" {
+test "prompts: the module is system-prompt only" {
     const testing = std.testing;
-    // 1. Verify submodule namespaces exist
     try testing.expect(@hasDecl(@This(), "system"));
-    try testing.expect(@hasDecl(@This(), "loop"));
-    try testing.expect(@hasDecl(@This(), "memory"));
-    try testing.expect(@hasDecl(@This(), "recovery"));
+    try testing.expect(!@hasDecl(@This(), "loop"));
+    try testing.expect(!@hasDecl(@This(), "memory"));
+    try testing.expect(!@hasDecl(@This(), "recovery"));
 
-    // 2. Verify submodule declarations
     try testing.expect(system.default_system_prompt.len > 0);
-    try testing.expect(loop.empty_response_advisory.len > 0);
-    try testing.expect(memory.pg_orbit_break_directive.len > 0);
-    try testing.expect(recovery.codeact_js_error_header.len > 0);
-
-    // 3. Verify backward-compatible re-exports
+    try testing.expect(system.skills_guidance_header.len > 0);
     try testing.expectEqualStrings(system.default_system_prompt, default_system_prompt);
-    try testing.expectEqualStrings(loop.empty_response_advisory, empty_response_advisory);
-    try testing.expectEqualStrings(memory.pg_orbit_break_directive, pg_orbit_break_directive);
-    try testing.expectEqualStrings(recovery.codeact_js_error_header, codeact_js_error_header);
-    try testing.expectEqualStrings(loop.advisory_note_strong, advisory_note_strong);
+    try testing.expectEqualStrings(system.skills_guidance_header, skills_guidance_header);
 }
 
 test "prompts: meta-knowledge includes Provider Adapters and JS Extensions" {
@@ -103,4 +51,19 @@ test "prompts: meta-knowledge includes Provider Adapters and JS Extensions" {
     try testing.expect(std.mem.indexOf(u8, sp, "mini.sessionDetail") != null);
     try testing.expect(std.mem.indexOf(u8, sp, "mini.skill") != null);
     try testing.expect(std.mem.indexOf(u8, sp, "mini.media") != null);
+}
+
+test "prompts: no behavioural rules remain in the system prompt" {
+    const sp = default_system_prompt;
+    const forbidden = [_][]const u8{
+        "General Operating Principles",
+        "Execution Strategy",
+        "Investigate before mutating",
+        "Estimate a timeout for EVERY tool call",
+        "re-estimate larger",
+        "Stop when the goal is complete",
+    };
+    for (forbidden) |f| {
+        try std.testing.expect(std.mem.indexOf(u8, sp, f) == null);
+    }
 }

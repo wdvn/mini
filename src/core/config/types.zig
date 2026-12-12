@@ -152,7 +152,7 @@ pub const Config = struct {
     /// Minimum tokens a single clearing pass must free, else it is a no-op.
     clearing_clear_at_least: u64 = 5_000,
     /// Comma-separated tool names whose results are never cleared.
-    clearing_exclude_tools: []const u8 = "memory_write,plan_update,compact",
+    clearing_exclude_tools: []const u8 = "memory_write,compact",
 
     // Layer 2 — micro-compact (layered context proposal §6)
     /// Layer 2 micro-compaction. Off by default (opt-in).
@@ -222,13 +222,6 @@ pub const Config = struct {
     /// Maximum file size for input image in bytes (default: 10MB).
     image_input_max_bytes: usize = 10 * 1024 * 1024,
 
-    // Structured Planning System
-    /// Enable structured planning system. Default: true.
-    enable_structured_planning: bool = true,
-    /// Max plan steps (prevent infinite planning). Default: 20.
-    plan_max_steps: usize = 20,
-    /// Plan persistence directory. Null = ~/.mini/plans/.
-    plans_dir: ?[]const u8 = null,
     // Per-tool-call timeout default (ms); 0 = kind defaults from tool_timeout.zig.
     tool_timeout_default_ms: u32 = 0,
 
@@ -338,9 +331,6 @@ pub const JsonConfig = struct {
     image_input_max_per_turn: ?u8 = null,
     image_input_max_bytes: ?usize = null,
     // Structured Planning System
-    enable_structured_planning: ?bool = null,
-    plan_max_steps: ?usize = null,
-    plans_dir: ?[]const u8 = null,
     // AI Plan Framework
     // AI Plan Framework
     // Per-tool-call timeout default (ms); 0 = kind defaults.

@@ -1,9 +1,9 @@
 //! Turn execution logic for AgentLoop.
 //!
 //! Decomposes turn execution (executeTurnWorker) into distinct lifecycle phases:
-//! - prepareTurnState: initial metrics reset, user message injection, plan restore, tool definition filtering
+//! - prepareTurnState: initial metrics reset, user message injection, tool definition filtering
 //! - handleActError: classified error handling (interrupted/timeout, auth, rate limit/503 backoff, context window compaction)
-//! - flushActProgress: delta file snapshot flushing and plan progress tracking
+//! - flushActProgress: delta file snapshot flushing and journal recording
 //! - executeTurnWorker: resilient act loop coordinating steps and recovery
 
 const std = @import("std");
@@ -97,9 +97,7 @@ fn resetTurnMetrics(self: *AgentLoop, user_text: []const u8) void {
     self.last_act_started_ms = 0;
     self.last_act_exec_ms = 0;
     self.tool_seq_this_act = 0;
-    self.plan.resetTurn();
     self.current_user_request = user_text;
-    self.plan.tryRestoreFromStore(user_text);
 }
 
 test "same-Act attempt identity increments monotonically" {
@@ -124,34 +122,16 @@ fn resolveTurnToolDefinitions(
 ///    (`.tools` still drops `codeact`; `.auto` keeps it), so the sent list is
 ///    cache-stable and independent of MCP tool count.
 /// 3. In legacy mode fall back to the eager keyword-filtered list.
-/// 4. Under a plan, promote the hinted tool instead of dropping the rest
-///    (deferred mode) or keep the legacy drop-filter (legacy mode).
 pub fn resolveTurnToolDefinitionsInner(
     self: *AgentLoop,
     turn_alloc: std.mem.Allocator,
     user_text: []const u8,
     deferred: bool,
 ) []const proto.ToolDefinition {
-    var raw_tool_defs = computeRawToolDefs(self, turn_alloc, user_text, deferred);
-
-    if (self.plan.getToolHint()) |hint| {
-        if (deferred) {
-            // Promote the hinted tool, then rebuild the list once. This must
-            // NOT recurse into the resolver: `promoteTool` is a no-op for
-            // essential tools (e.g. `bash`), so `getToolHint()` keeps returning
-            // the hint and the rebuild recursed until stack overflow (the crash
-            // surfaced as a fault inside `std.process.Environ.get`).
-            tools_mod.promoteTool(hint);
-            raw_tool_defs = computeRawToolDefs(self, turn_alloc, user_text, true);
-        }
-        return tools_mod.filterDefinitionsForPlan(turn_alloc, raw_tool_defs, hint);
-    }
-    return raw_tool_defs;
+    return computeRawToolDefs(self, turn_alloc, user_text, deferred);
 }
 
-/// Build the unfiltered tool list for this act. Split out of
-/// `resolveTurnToolDefinitionsInner` so the plan-hint path can rebuild the list
-/// after promoting a tool without recursing back through the hint logic.
+/// Build the unfiltered tool list for this act.
 fn computeRawToolDefs(
     self: *AgentLoop,
     turn_alloc: std.mem.Allocator,
@@ -283,7 +263,7 @@ fn ensureTaskManager(self: *AgentLoop) void {
     }
 }
 
-/// Initializes turn metrics, appends the user query, restores plans, and retrieves filtered tool definitions.
+/// Initializes turn metrics, appends the user query, and retrieves filtered tool definitions.
 pub fn prepareTurnState(
     self: *AgentLoop,
     turn_alloc: std.mem.Allocator,
@@ -401,15 +381,9 @@ fn buildActProgressSummary(self: *AgentLoop, alloc: std.mem.Allocator) ![]u8 {
     return pb.toOwnedSlice(alloc);
 }
 
-/// Flushes tracked file snapshots, records act completion in journal, and summarizes progress into plan state.
+/// Flushes tracked file snapshots and records act completion in journal.
 pub fn flushActProgress(self: *AgentLoop, act_id: usize) !void {
-    // PSEUDOCODE:
-    // 1. Flush snapshots and journal
-    // 2. Build progress summary and forward to plan state
     flushSnapshotsAndJournal(self, act_id);
-    const summary = try buildActProgressSummary(self, self.alloc);
-    defer self.alloc.free(summary);
-    self.plan.updateProgress(summary);
 }
 
 /// Claim the single terminal journal slot for `act_id`.
@@ -902,14 +876,8 @@ fn runActRetryLoop(
                 self.history.truncate(self.act_history_checkpoint);
                 return transition;
             },
-            .stall => |reason| {
-                // PSEUDOCODE:
-                // Keep valid assistant/plan-gate messages in history on `.plan_stalled`
-                // so final answers and park directives are not erased (Gap 9).
-                // Roll back only transport/empty-response stalls.
-                if (reason != .plan_stalled) {
-                    self.history.truncate(self.act_history_checkpoint);
-                }
+            .stall => {
+                self.history.truncate(self.act_history_checkpoint);
                 return transition;
             },
             .fail => {
@@ -969,8 +937,8 @@ pub fn executeTurnWorker(
     const tool_defs = try prepareTurnState(self, turn_alloc, user_text, images);
 
     // In deferred mode the tool list is re-resolved at the start of
-    // every act, so tools promoted by earlier acts (tool_search hits, actual
-    // invocations, plan hints) become visible. The list only ever grows, so
+    // every act, so tools promoted by earlier acts (tool_search hits and actual
+    // invocations) become visible. The list only ever grows, so
     // the provider prompt-cache prefix stays valid.
     const deferred_mode = tools_mod.isDeferredToolsEnabled();
     var current_tool_defs = tool_defs;
@@ -1041,24 +1009,6 @@ pub fn executeTurnWorker(
             .cancelled => "Task interrupted",
         };
         j.recordEvent(self.io, act_id, event, description) catch {};
-    }
-
-    // Settle the open plan for *every* outcome, not just `.completed`.
-    //
-    // The previous code called `completeOnTurnEnd()` only when the turn ended
-    // `.completed`, and that function wrote `phase = complete` +
-    // `is_complete = true` unconditionally — which is exactly how a 1/3-step
-    // plan was persisted as complete while the user was told "Task completed".
-    // `settleOnTurnEnd` writes `.complete` only for a fully-done + verified
-    // plan; everything else lands in incomplete/stalled/failed/cancelled with
-    // honest `steps_completed`, and stays resumable.
-    self.plan.settleOnTurnEnd(outcome);
-    if (self.plan.takePhaseTransition()) |tr| {
-        if (self.journal) |*j| {
-            var desc_buf: [64]u8 = undefined;
-            const desc = std.fmt.bufPrint(&desc_buf, "{s} -> {s}", .{ @tagName(tr.from), @tagName(tr.to) }) catch "executing -> settled";
-            j.recordEvent(self.io, act_id, .plan_phase_changed, desc) catch {};
-        }
     }
 
     self.coordinator.finishAct(act_id, outcome == .completed);

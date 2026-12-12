@@ -8,7 +8,6 @@ const root = @import("prompts/root.zig");
 // Submodules
 pub const system = root.system;
 pub const loop = root.loop;
-pub const plan = root.plan;
 pub const memory = root.memory;
 pub const recovery = root.recovery;
 
@@ -21,32 +20,6 @@ pub const advisory_note_strong = root.advisory_note_strong;
 pub const empty_response_advisory = root.empty_response_advisory;
 
 
-// plan re-exports
-pub const plan_wire_format_spec = root.plan_wire_format_spec;
-pub const plan_wire_format_reminder = root.plan_wire_format_reminder;
-pub const plan_drift_advisory_prefix = root.plan_drift_advisory_prefix;
-pub const plan_replan_suggestion_fmt = root.plan_replan_suggestion_fmt;
-pub const progress_checkpoint_header_fmt = root.progress_checkpoint_header_fmt;
-pub const progress_drift_warn = root.progress_drift_warn;
-pub const progress_plan_status_header = root.progress_plan_status_header;
-pub const progress_tools_header = root.progress_tools_header;
-pub const progress_next_directive = root.progress_next_directive;
-pub const plan_drift_significant = root.plan_drift_significant;
-pub const plan_drift_significant_tool_fmt = root.plan_drift_significant_tool_fmt;
-pub const plan_drift_minor = root.plan_drift_minor;
-pub const plan_drift_trivial = root.plan_drift_trivial;
-pub const plan_step_enforcement_head = root.plan_step_enforcement_head;
-pub const plan_step_enforcement_directive = root.plan_step_enforcement_directive;
-pub const plan_step_required_tool_fmt = root.plan_step_required_tool_fmt;
-pub const post_compact_plan_header = root.post_compact_plan_header;
-pub const plan_enforcement_directive_fmt = root.plan_enforcement_directive_fmt;
-pub const plan_awaiting_approval_fmt = root.plan_awaiting_approval_fmt;
-pub const plan_committed_final_answer_blocked_fmt = root.plan_committed_final_answer_blocked_fmt;
-pub const plan_final_answer_blocked_fmt = root.plan_final_answer_blocked_fmt;
-pub const plan_drift_header = root.plan_drift_header;
-pub const plan_dispatch_review_step_fmt = root.plan_dispatch_review_step_fmt;
-pub const plan_dispatch_review_batch_intro = root.plan_dispatch_review_batch_intro;
-pub const plan_dispatch_review_verdict_block = root.plan_dispatch_review_verdict_block;
 
 // memory re-exports
 pub const pg_no_recovery_note = root.pg_no_recovery_note;

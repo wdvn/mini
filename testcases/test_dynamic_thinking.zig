@@ -3,7 +3,7 @@
 //! Validates:
 //!   1. CodeAct JS binding `mini.setThinking(...)` with string levels and integer token budgets.
 //!   2. Cross-backend compatibility mapping (string level -> budget tokens, budget tokens -> effort).
-//!   3. Autonomous cognitive modulation (Act 1 planning -> Act > 1 routine low -> error recovery high).
+//!   3. Autonomous cognitive modulation (Act 1 medium -> Act > 1 routine low -> error recovery high).
 //!   4. Wire serialization for OpenAI (reasoning_effort) and Claude (thinking.budget_tokens).
 
 const std = @import("std");

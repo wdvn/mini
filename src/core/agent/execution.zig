@@ -1,7 +1,7 @@
 //! execution.zig — Tool execution pipeline and result tracking for AgentLoop.
 //!
 //! Handles single and multi-tool execution, output truncation, same-response
-//! deduplication, dedupe caching, and structured plan tracking integration.
+//! deduplication and dedupe caching.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -13,9 +13,6 @@ const signals = @import("../signals.zig");
 const tools_mod = @import("../../tooling/registry.zig");
 const image_attach_tool = @import("../../tools/image_attach.zig");
 const prompts_mod = @import("../prompts.zig");
-const plan_executor = @import("../plan/executor.zig");
-const plan_mw = @import("../plan/middleware.zig");
-const plan_monitor = @import("../plan/monitor.zig");
 const main = @import("../../main.zig");
 const loop_mod = @import("loop.zig");
 const AgentLoop = loop_mod.AgentLoop;
@@ -116,137 +113,6 @@ pub fn renderToolInvocationFinish(self: *AgentLoop, tu: proto.ToolUse, result: [
     }
 }
 
-/// Updates structured plan progress, step completion, and drift monitoring.
-pub fn trackPlanToolExecution(self: *AgentLoop, act_id: usize, tu: proto.ToolUse) !?[]u8 {
-    // Plan Middleware Pipeline (single-writer redesign):
-    //   Snapshot (committed plan) -> Routing -> [HANDLER already ran] ->
-    //   Proposal -> Verification (422 on declared failure) -> Commit
-    //   (the ONLY writer of steps[].status / phase) -> Gate reads store.
-    // This tracker no longer completes steps, closes the plan, or clears it
-    // directly; closing clearing is owned by FinalAnswerGate/Settle.
-    if (!self.plan.enable_structured_planning or self.plan.current_plan == null) return null;
-    var plan = &self.plan.current_plan.?;
-    var drift_advisory: ?[]u8 = null;
-    const store_ptr = self.plan.plan_store;
-
-    plan_executor.bumpActCounters(&self.plan.plan_ctx);
-
-    if (plan.phase == .rejected) return null;
-
-    // Adopt: proposed/approved become executing immediately (no approval gate).
-    {
-        const from_phase = plan.phase;
-        plan_mw.adoptPlan(plan);
-        if (plan.phase != from_phase) {
-            if (self.journal) |*j| {
-                var desc_buf: [64]u8 = undefined;
-                const desc = std.fmt.bufPrint(&desc_buf, "{s} -> executing", .{@tagName(from_phase)}) catch "proposed -> executing";
-                j.recordEvent(self.io, act_id, .plan_phase_changed, desc) catch {};
-            }
-        }
-    }
-
-    {
-        if (plan_monitor.checkPlanDrift(plan, &self.plan.plan_ctx, tu.name)) |d| {
-            self.plan.plan_drift_score += d.drift_score;
-            if (self.plan.plan_drift_score > 0.8) {
-                const c = try plan_monitor.generateReplanSuggestion(plan, self.plan.plan_ctx.steps_completed, self.plan.plan_drift_score, self.alloc);
-                defer self.alloc.free(c);
-                drift_advisory = try std.fmt.allocPrint(self.alloc, prompts_mod.plan_drift_advisory_prefix, .{c});
-                // Reset after surfacing advisory so it does not spam every subsequent
-                // tool call forever; continued drift will accumulate past threshold again.
-                self.plan.plan_drift_score = 0.0;
-            }
-        }
-    }
-
-    // Snapshot + Routing + Proposal (proposal writes nothing).
-    const snap = plan_mw.PlanSnapshot.fromCommitted(plan);
-    const route = plan_mw.routingChoose(snap.plan);
-    const cand = plan_mw.proposalFromTool(plan, route, tu.name);
-
-    if (cand) |candidate| {
-        const step_ref = &plan.steps.items[candidate.step_idx];
-        const step_desc = step_ref.description;
-        const step_id = step_ref.id;
-
-        // VerificationMiddleware: mandatory iff the step declares one.
-        // Writes only verification_status; undeclared is journaled skipped.
-        const verdict = plan_mw.verificationCheck(
-            self.io, self.alloc, plan, candidate.step_idx,
-            &plan_executor.defaultVerificationRunner,
-        );
-        var vbuf: [64]u8 = undefined;
-        const vtext = plan_mw.verdictJournalText(verdict, &vbuf);
-        {
-            const desc = std.fmt.allocPrint(self.alloc, "step #{d} -> {s}", .{ step_id, vtext }) catch "";
-            defer if (desc.len > 0) self.alloc.free(desc);
-            if (self.journal) |*j| j.recordEvent(self.io, act_id, .plan_verification_result, desc) catch {};
-        }
-        // Make verification_status durable even when rejected (422 path).
-        plan_mw.persist(plan, store_ptr);
-
-        // CommitMiddleware: the single writer. A declared verification that
-        // did not pass is refused here even if every upstream layer misbehaved.
-        const res = plan_mw.commitCandidate(plan, &self.plan.plan_ctx, candidate, verdict, store_ptr);
-        {
-            const desc = std.fmt.allocPrint(self.alloc, "step #{d} -> {s}", .{ step_id, @tagName(res) }) catch "";
-            defer if (desc.len > 0) self.alloc.free(desc);
-            if (self.journal) |*j| j.recordEvent(self.io, act_id, .plan_commit_outcome, desc) catch {};
-        }
-        switch (res) {
-            .committed => {
-                self.plan.plan_drift_score = 0.0;
-                self.plan.clearVerificationError();
-                if (!utils.isSubagent()) main.stderrPrint("[agent] Plan step completed: {s}\n", .{step_desc});
-            },
-            .rejected_verification => {
-                if (drift_advisory) |old| self.alloc.free(old);
-                const verif_cmd = if (plan.steps.items[candidate.step_idx].verification) |v| v.value else "";
-                const msg = if (verif_cmd.len > 0)
-                    try std.fmt.allocPrint(
-                        self.alloc,
-                        "[plan] Verification for step #{d} (check: `{s}`) did not pass (422: {s}) — the step is NOT complete. Fix and re-run, or emit an updated fenced ```json plan to replan.",
-                        .{ step_id, verif_cmd, vtext },
-                    )
-                else
-                    try std.fmt.allocPrint(
-                        self.alloc,
-                        "[plan] Verification for step #{d} did not pass (422: {s}) — the step is NOT complete. Fix and re-run verification.",
-                        .{ step_id, vtext },
-                    );
-                self.plan.setVerificationError(msg);
-                drift_advisory = msg;
-            },
-            .invariant_violation => {
-                if (drift_advisory) |old| self.alloc.free(old);
-                drift_advisory = try std.fmt.allocPrint(self.alloc,
-                    "[plan] Completion of step #{d} refused by commit invariant (complete requires all steps done and required verifications passed).",
-                    .{step_id});
-            },
-            else => {},
-        }
-    }
-
-    if (plan.isFullyDone()) {
-        // The ONLY path to phase=.complete, via Commit's invariant check.
-        // Deliberately no clearPlan() here: Settle (after Gate allows the
-        // final answer) owns closing/clearing the in-memory plan.
-        _ = plan_mw.commitPhase(plan, &self.plan.plan_ctx, .complete, store_ptr);
-        if (self.journal) |*j| {
-            j.recordEvent(self.io, act_id, .plan_phase_changed, "executing -> complete") catch {};
-        }
-        if (!utils.isSubagent()) main.stderrPrint("[agent] Plan completed! Saving to store...\n", .{});
-    } else {
-        // Routing advance only. NoneReady (pending > 0, no ready step) is
-        // explicit in routingChoose and is NEVER inferred as complete.
-        _ = plan_mw.activateReadyStep(plan, &self.plan.plan_ctx);
-        plan_mw.persist(plan, store_ptr);
-    }
-    return drift_advisory;
-}
-
-
 pub fn checkToolDedupeCache(
     self: *AgentLoop,
     tu: proto.ToolUse,
@@ -265,9 +131,9 @@ pub fn checkToolDedupeCache(
 }
 
 /// Issue #96: a single `tool_use_id` must yield exactly ONE `tool_result`.
-/// The plan advisory used to be pushed as a *second* result for the same id,
-/// which buried the real tool output (781/1375 ids had >1 result in a 24h
-/// window) and broke consumers that pair results to calls by id.
+/// Pushing a second result for the same id buries the real tool output
+/// (781/1375 ids had >1 result in a 24h window) and breaks consumers that pair
+/// results to calls by id.
 ///
 /// Fold the advisory into the result that was just pushed; never append a new
 /// element. Returns true when the merge was applied.
@@ -307,23 +173,6 @@ fn postProcessToolResult(
         self.storeToolCache(tu.name, loop_monitor.fuzzyArgsHash(tu.input_json), truncated) catch {};
     }
 
-    if (!is_err) {
-        self.plan.loop_plan_retries = 0;
-        self.plan.plan_execution_pending = false;
-        if (!loop_monitor.isExploratoryToolCall(tu.name, tu.input_json)) {
-            if (try trackPlanToolExecution(self, act_id, tu)) |adv| {
-                try allocated_strings.append(self.alloc, adv);
-                // Issue #96: one tool_use_id must produce exactly ONE tool_result.
-                // Appending a second result for the same id buries the real tool
-                // output (781/1375 ids got >1 result in a 24h window) and breaks
-                // consumers that pair results to calls by id. Fold the advisory
-                // into the result pushed above instead of emitting a new one.
-                const merged = try std.fmt.allocPrint(self.alloc, "{s}\n\n{s}", .{ truncated, adv });
-                try allocated_strings.append(self.alloc, merged);
-                _ = mergeAdvisoryIntoLastResult(results, tu.id, merged);
-            }
-        }
-    }
 }
 
 /// Executes a single tool call, handles caching, snapshot tracking, output truncation, and returns duration.
@@ -338,7 +187,7 @@ pub fn executeSingleTool(
     // PSEUDOCODE:
     // 1. Check dedupe cache for read-only tools
     // 2. Snapshot file if mutating, execute tool
-    // 3. Post-process result, plan tracking, render finish, return duration
+    // 3. Post-process result, render finish, return duration
     if (try checkToolDedupeCache(self, tu, results, allocated_strings)) return 0;
 
     const start_tool_ms = utils.milliTimestamp();
@@ -419,18 +268,6 @@ pub fn dispatchSingleToolUse(
     any_tool_err: *bool,
 ) !struct { dur_ms: u64, should_break: bool } {
     // PSEUDOCODE: dispatch a single tool execution and report duration.
-    // Legacy-plan cleanup: a plain detected plan commitment is dropped as soon
-    // as a non-exploratory tool runs (the commitment is honoured by acting).
-    // A *structured* plan must survive this — its lifecycle is owned by
-    // `trackPlanToolExecution`, which advances steps and persists at
-    // transitions. Clearing it here made `PlanStore.save()` unreachable (D4).
-    if (self.plan.plan_active and self.plan.current_plan == null and
-        !AgentLoop.isPlanOnlyRequest(self.current_user_request) and
-        !loop_monitor.isExploratoryToolCall(tu.name, tu.input_json))
-    {
-        self.plan.clearPlan();
-    }
-
     const dur = try executeSingleTool(self, act_id, tu, results, allocated_strings, any_tool_err);
     return .{ .dur_ms = dur, .should_break = false };
 }
@@ -640,12 +477,12 @@ test "execution: issue #96 - advisory folds into existing result instead of addi
         .is_error = false,
     });
 
-    // The plan advisory must be folded into THAT result, never appended.
-    const applied = mergeAdvisoryIntoLastResult(&results, "call_1", "real tool output\n\n[plan] proposed");
+    // Any advisory must be folded into THAT result, never appended.
+    const applied = mergeAdvisoryIntoLastResult(&results, "call_1", "real tool output\n\n[advisory] note");
 
     try std.testing.expect(applied);
     try std.testing.expectEqual(@as(usize, 1), results.items.len);
-    try std.testing.expectEqualStrings("real tool output\n\n[plan] proposed", results.items[0].content);
+    try std.testing.expectEqualStrings("real tool output\n\n[advisory] note", results.items[0].content);
     try std.testing.expectEqualStrings("call_1", results.items[0].tool_use_id);
 }
 

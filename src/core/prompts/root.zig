@@ -3,13 +3,11 @@
 //! Organizes prompt templates and advisories into functional submodules:
 //!   - `system`   — Default system prompt, meta-knowledge, and skills guidance
 //!   - `loop`     — Action loop checkpoints, warnings, and repetition advisories
-//!   - `plan`     — Structured planning drift feedback, progress, and review templates
 //!   - `memory`   — MemAct expansion, extraction, compaction, and graph directives
 //!   - `recovery` — CodeAct execution errors, thinking hints, and stream continuations
 
 pub const system = @import("system.zig");
 pub const loop = @import("loop.zig");
-pub const plan = @import("plan.zig");
 pub const memory = @import("memory.zig");
 pub const recovery = @import("recovery.zig");
 
@@ -22,32 +20,6 @@ pub const advisory_note_strong = loop.advisory_note_strong;
 pub const empty_response_advisory = loop.empty_response_advisory;
 
 
-// plan.zig re-exports
-pub const plan_wire_format_spec = plan.plan_wire_format_spec;
-pub const plan_wire_format_reminder = plan.plan_wire_format_reminder;
-pub const plan_drift_advisory_prefix = plan.plan_drift_advisory_prefix;
-pub const plan_replan_suggestion_fmt = plan.plan_replan_suggestion_fmt;
-pub const progress_checkpoint_header_fmt = plan.progress_checkpoint_header_fmt;
-pub const progress_drift_warn = plan.progress_drift_warn;
-pub const progress_plan_status_header = plan.progress_plan_status_header;
-pub const progress_tools_header = plan.progress_tools_header;
-pub const progress_next_directive = plan.progress_next_directive;
-pub const plan_drift_significant = plan.plan_drift_significant;
-pub const plan_drift_significant_tool_fmt = plan.plan_drift_significant_tool_fmt;
-pub const plan_drift_minor = plan.plan_drift_minor;
-pub const plan_drift_trivial = plan.plan_drift_trivial;
-pub const plan_step_enforcement_head = plan.plan_step_enforcement_head;
-pub const plan_step_enforcement_directive = plan.plan_step_enforcement_directive;
-pub const plan_step_required_tool_fmt = plan.plan_step_required_tool_fmt;
-pub const post_compact_plan_header = plan.post_compact_plan_header;
-pub const plan_enforcement_directive_fmt = plan.plan_enforcement_directive_fmt;
-pub const plan_awaiting_approval_fmt = plan.plan_awaiting_approval_fmt;
-pub const plan_committed_final_answer_blocked_fmt = plan.plan_committed_final_answer_blocked_fmt;
-pub const plan_final_answer_blocked_fmt = plan.plan_final_answer_blocked_fmt;
-pub const plan_drift_header = plan.plan_drift_header;
-pub const plan_dispatch_review_step_fmt = plan.plan_dispatch_review_step_fmt;
-pub const plan_dispatch_review_batch_intro = plan.plan_dispatch_review_batch_intro;
-pub const plan_dispatch_review_verdict_block = plan.plan_dispatch_review_verdict_block;
 
 // memory.zig re-exports
 pub const pg_no_recovery_note = memory.pg_no_recovery_note;
@@ -86,7 +58,6 @@ const std = @import("std");
 test {
     _ = system;
     _ = loop;
-    _ = plan;
     _ = memory;
     _ = recovery;
 }
@@ -96,21 +67,18 @@ test "prompts: modular subpackages and symbols are accessible" {
     // 1. Verify submodule namespaces exist
     try testing.expect(@hasDecl(@This(), "system"));
     try testing.expect(@hasDecl(@This(), "loop"));
-    try testing.expect(@hasDecl(@This(), "plan"));
     try testing.expect(@hasDecl(@This(), "memory"));
     try testing.expect(@hasDecl(@This(), "recovery"));
 
     // 2. Verify submodule declarations
     try testing.expect(system.default_system_prompt.len > 0);
     try testing.expect(loop.empty_response_advisory.len > 0);
-    try testing.expect(plan.plan_drift_header.len > 0);
     try testing.expect(memory.pg_orbit_break_directive.len > 0);
     try testing.expect(recovery.codeact_js_error_header.len > 0);
 
     // 3. Verify backward-compatible re-exports
     try testing.expectEqualStrings(system.default_system_prompt, default_system_prompt);
     try testing.expectEqualStrings(loop.empty_response_advisory, empty_response_advisory);
-    try testing.expectEqualStrings(plan.plan_drift_header, plan_drift_header);
     try testing.expectEqualStrings(memory.pg_orbit_break_directive, pg_orbit_break_directive);
     try testing.expectEqualStrings(recovery.codeact_js_error_header, codeact_js_error_header);
     try testing.expectEqualStrings(loop.advisory_note_strong, advisory_note_strong);

@@ -250,19 +250,6 @@ pub const Sink = struct {
                     .ts_ms = event.timestamp,
                 });
             },
-            // Plan-methodology events. Three distinct types share `plan_event`;
-            // `event_type` is what keeps their counts separable (2.A.6).
-            .plan_phase_changed, .plan_step_verified, .plan_review_outcome, .plan_verification_result, .plan_commit_outcome, .plan_looper_decision => {
-                self.writer.planEvent(.{
-                    .session_uid = session_uid,
-                    .ts_ms = event.timestamp,
-                    .phase = null,
-                    .steps = null,
-                    // The transition / verdict text is the event description.
-                    .reason = event.description,
-                    .event_type = @tagName(event.event_type),
-                });
-            },
             // Error-shaped events: recorded immediately as single rows so a
             // crash mid-act preserves them (RFC 002 §3.4).
             //

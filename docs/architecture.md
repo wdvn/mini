@@ -9,12 +9,12 @@ The system is implemented entirely in **Zig 0.16.0** using the standard library 
 - **SQLite** (statically linked `libsqlite3`): Structured session telemetry and metrics aggregation (`~/.mini/metrics.db`).
 - **Pure Zig HTTP/TLS** (`std.http.Client` & `src/lib/http_request.zig`): High-performance, streaming HTTP/1.1 and TLS transport built into the Zig standard library with zero external networking dependencies (no `libcurl`).
 
-All runtime functionality—including the REPL line editor with bracketed paste, event-sourced memory, DAG-based plan orchestration, durable task checkpoints, and an Agent Client Protocol (ACP) server—compiles into a single self-contained binary with zero external runtime dependencies.
+All runtime functionality—including the REPL line editor with bracketed paste, event-sourced memory, durable task checkpoints, and an Agent Client Protocol (ACP) server—compiles into a single self-contained binary with zero external runtime dependencies.
 
 ```
 src/
 ├── main.zig              # Composition root: CLI parsing, DI wiring, execution dispatcher
-├── core/                 # Agent loop, config, history, metrics, journaling, CAS, tasks, planning
+├── core/                 # Agent loop, config, history, metrics, journaling, CAS, tasks
 ├── runtime/              # QuickJS engine, JS bindings (mini.*), background process manager
 ├── tools/                # Native tool implementations (bash, file, grep, http, image_attach, subagents)
 ├── tooling/              # Tool registry, multi-tier policy guards, MCP client
@@ -154,21 +154,12 @@ Context awareness is sustained across long sessions through two complementary me
    - Detects cycles via three-color DFS and automatically repairs them.
    - Learns frequent tool transitions ($N \ge 3$) automatically across sessions.
 
-### 3.6. Structured Planning Engine (`src/core/plan/`)
-
-For complex engineering tasks, `mini-agent` uses a Directed Acyclic Graph (DAG) planning system:
-
-- **Dual-Format Parser (`parser.zig`)**: Extracts structured step lists from Markdown checklists or JSON DAG blocks.
-- **Plan Store (`store.zig`)**: Persists active plans with optimistic concurrency control (CAS) at `~/.mini/plans/`.
-- **Plan Monitor (`monitor.zig`)**: Tracks progress, flags execution drift when actions diverge from planned steps, and soft-enforces dependencies.
-- **Plan Dispatcher (`dispatch.zig`)**: Dispatches independent plan steps to parallel subagents when configured.
-
-### 3.7. Durable Task Layer (`src/core/task/`)
+### 3.6. Durable Task Layer (`src/core/task/`)
 
 Following RFC-030, tasks survive crashes, interruptions, and power loss:
 
 - **Checkpoint Persistence**: Durable task checkpoints (`~/.mini/tasks/<task_id>/`) and atomic per-act session JSON checkpoints (`src/core/history/backup.zig`) preserve completed acts across crashes or `SIGTERM`/`SIGINT` termination.
-- **Resumption**: Running `mini --resume <task_id>` or `mini --continue` loads the full conversation history up to the last successful act and continues without redundant re-planning.
+- **Resumption**: Running `mini --resume <task_id>` or `mini --continue` loads the full conversation history up to the last successful act and continues without redundant work.
 - **Atomic Journaling & SQLite Metrics**: `journal_<pid>.jsonl` records structured act events while `~/.mini/metrics.db` (`src/core/metrics/`) aggregates sessions, acts, token usage, tool error telemetry, and latencies.
 
 ### 3.8. Two-Tier Configuration & Context Discovery (`src/core/config/`)

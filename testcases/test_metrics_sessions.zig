@@ -2,7 +2,7 @@
 //! (`list` / `detail` served from the store, journals retained as fallback).
 //!
 //! The acceptance criterion of Phase 2.2 is not "a query returns something": it
-//! is *"the same output as today for an existing PID, including the plan and
+//! is *"the same output as today for an existing PID, including the skill and
 //! thinking-profile sections"*. These tests encode that literally — the same
 //! events are written once through the real `ActJournal` (so the JSONL file is
 //! what production writes) and mirrored by the real `Sink` (so the rows are what
@@ -143,7 +143,7 @@ const Fixture = struct {
         }) catch {};
 
         j.recordEvent(io, 2, .skill_loaded, "systematic-debugging") catch {};
-        j.recordEvent(io, 2, .post_compact_reinject, "post-compact plan/skill/task re-injected") catch {};
+        j.recordEvent(io, 2, .post_compact_reinject, "post-compact skill/task re-injected") catch {};
         j.recordEvent(io, 2, .rollback_completed, "Rollback state due to terminal error") catch {};
         j.recordEvent(io, 0, .task_failed, "Task failed") catch {};
     }
@@ -343,9 +343,9 @@ test "detailSession renders from the store and names the same journal path" {
     const report = try session_diag.detailSession(alloc, io, my_pid);
     defer alloc.free(report);
 
-    // Sections 2.2 must not drop: the plan counters and the thinking profile.
+    // Sections 2.2 must not drop: the counters and the thinking profile.
     try std.testing.expect(std.mem.indexOf(u8, report, "Session Diagnostic Report PID") != null);
-    try std.testing.expect(std.mem.indexOf(u8, report, "Plan Methodology") != null);
+    try std.testing.expect(std.mem.indexOf(u8, report, "Context Methodology") != null);
     try std.testing.expect(std.mem.indexOf(u8, report, "Skills read") != null);
     try std.testing.expect(std.mem.indexOf(u8, report, "Thinking Profile") != null);
     try std.testing.expect(std.mem.indexOf(u8, report, "Recent Events") != null);

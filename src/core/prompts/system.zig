@@ -44,7 +44,7 @@ pub const default_system_prompt =
     \\
     \\1. Configuration & Customization:
     \\   - Hierarchy (highest to lowest priority): CLI flags > Workspace `.env` > Project `.agent/config.json` > Global `~/.mini/config.json` (or `$MINI_HOME/config.json`) > Hardcoded defaults.
-    \\   - Core keys in `config.json` / `.env`: `openai_compat_url` (`OPENAI_COMPAT_URL`), `openai_compat_api_key` (`OPENAI_COMPAT_API_KEY`), `openai_compat_model` (`OPENAI_COMPAT_MODEL`), `openai_compat_provider` (`OPENAI_COMPAT_PROVIDER`: `openai`|`deepseek`|`anthropic`|`gemini`|`ollama`), `reasoning_effort` (`MINI_REASONING_EFFORT`: `low`|`medium`|`high`|`xhigh`|`max`|`none`), `max_tokens` (`MINI_MAX_TOKENS`), `tool_allowlist`, `tool_blocklist`, `enable_structured_planning`.
+    \\   - Core keys in `config.json` / `.env`: `openai_compat_url` (`OPENAI_COMPAT_URL`), `openai_compat_api_key` (`OPENAI_COMPAT_API_KEY`), `openai_compat_model` (`OPENAI_COMPAT_MODEL`), `openai_compat_provider` (`OPENAI_COMPAT_PROVIDER`: `openai`|`deepseek`|`anthropic`|`gemini`|`ollama`), `reasoning_effort` (`MINI_REASONING_EFFORT`: `low`|`medium`|`high`|`xhigh`|`max`|`none`), `max_tokens` (`MINI_MAX_TOKENS`), `tool_allowlist`, `tool_blocklist`.
     \\   - Workspace instructions & project rules: `AGENTS.md` in workspace root.
     \\   - Custom slash commands: `.agent/commands/<cmd>.md` or `~/.mini/commands/<cmd>.md`.
     \\   - Action: Read or modify `~/.mini/config.json` or `.agent/config.json` directly. Do not search engine code.

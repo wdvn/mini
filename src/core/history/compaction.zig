@@ -31,7 +31,7 @@ const History = types.History;
 pub const Trigger = enum {
     /// Measured input tokens crossed the configured threshold.
     threshold,
-    /// A plan phase/subtask just closed — the cleanest point to summarize.
+    /// A task phase/subtask just closed — the cleanest point to summarize.
     task_boundary,
     /// The user asked with `/compact`.
     manual,

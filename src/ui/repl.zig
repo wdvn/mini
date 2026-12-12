@@ -301,7 +301,6 @@ fn printHelp(io: std.Io) void {
         \\  /config thinking <on|off>               Toggle dynamic thinking governor
         \\  /config reasoning <auto|low|med|high|none> Set reasoning effort
         \\  /stats [--project|--model|--tool|--since] Aggregate telemetry from metrics.db
-        \\  /plan on/off/status/approve/reject/list  Structured planning control
         \\  /artifact [list]    View session artifacts list
         \\  /artifact show <fn> Read an artifact content
         \\  /terminal-setup     Inspect & configure Shift+Enter / multiline terminal support
@@ -517,45 +516,12 @@ fn handleStatsSlash(alloc: Allocator, io: std.Io, args_raw: []const u8) void {
     main.stdoutPrint("{s}\n", .{rendered});
 }
 
-fn handlePlanSlash(agent: *agent_mod.AgentLoop, sub_raw: []const u8) void {
-    // PSEUDOCODE:
-    // 1. Trim sub-command.
-    // 2. If empty or "status", print current status.
-    // 3. If "on", enable structured planning; if "off", disable.
-    const sub = std.mem.trim(u8, sub_raw, " \t");
-    if (sub.len == 0 or std.mem.eql(u8, sub, "status")) {
-        main.stdoutPrint("[plan] Structured planning: {s}\n", .{if (agent.plan.enable_structured_planning) "ON" else "OFF"});
-    } else if (std.mem.eql(u8, sub, "on") or std.mem.eql(u8, sub, "true") or std.mem.eql(u8, sub, "1")) {
-        agent.plan.enable_structured_planning = true;
-        main.stdoutPrint("[plan] Structured planning enabled.\n", .{});
-    } else if (std.mem.eql(u8, sub, "off") or std.mem.eql(u8, sub, "false") or std.mem.eql(u8, sub, "0")) {
-        agent.plan.enable_structured_planning = false;
-        main.stdoutPrint("[plan] Structured planning disabled.\n", .{});
-    } else if (std.mem.eql(u8, sub, "approve") or std.mem.eql(u8, sub, "yes")) {
-        if (agent.approvePlan()) {
-            main.stdoutPrint("[plan] Plan approved — execution active.\n", .{});
-        } else {
-            main.stdoutPrint("[plan] No active plan to approve.\n", .{});
-        }
-    } else if (std.mem.eql(u8, sub, "reject") or std.mem.eql(u8, sub, "no")) {
-        if (agent.rejectPlan()) {
-            main.stdoutPrint("[plan] Plan rejected.\n", .{});
-        } else {
-            main.stdoutPrint("[plan] No active plan to reject.\n", .{});
-        }
-    } else if (std.mem.eql(u8, sub, "list")) {
-        _ = agent.plan.listPlans(); // prints summary / error to stderr
-    } else {
-        main.stdoutPrint("Usage: /plan on | off | status | approve | reject | list\n", .{});
-    }
-}
-
 /// Process slash command. Returns true to continue, false to exit.
 pub fn handleSlashCommand(alloc: Allocator, io: std.Io, agent: *agent_mod.AgentLoop, input: []const u8) bool {
     // PSEUDOCODE:
     // 1. Check for quit/exit command prefixes.
     // 2. Check for clear command.
-    // 3. Dispatch to sub-command handlers (artifact, provider, help, terminal, model, config, plan).
+    // 3. Dispatch to sub-command handlers (artifact, provider, help, terminal, model, config).
     // 4. Fallback to custom slash commands or print invalid command.
     if (std.mem.eql(u8, input, "/quit") or std.mem.eql(u8, input, "/exit") or std.mem.eql(u8, input, "/q")) return false;
     if (std.mem.eql(u8, input, "/clear")) {
@@ -585,10 +551,6 @@ pub fn handleSlashCommand(alloc: Allocator, io: std.Io, agent: *agent_mod.AgentL
     }
     if (std.mem.eql(u8, input, "/config") or std.mem.startsWith(u8, input, "/config ")) {
         handleConfigSlash(agent, io, input["/config".len..]);
-        return true;
-    }
-    if (std.mem.startsWith(u8, input, "/plan")) {
-        handlePlanSlash(agent, input["/plan".len..]);
         return true;
     }
     if (std.mem.eql(u8, input, "/stats") or std.mem.startsWith(u8, input, "/stats ")) {
@@ -676,15 +638,6 @@ fn printConfig(agent: *agent_mod.AgentLoop) void {
     const dynamic_thinking_str: []const u8 = if (agent.dynamic_thinking) "enabled (Cognitive Governor)" else "disabled";
     const memact_str: []const u8 = if (agent.config.memact_enabled) "enabled" else "disabled";
     const pg_str: []const u8 = if (agent.config.memact_pg_enabled) "enabled" else "disabled";
-    var plan_buf: [128]u8 = undefined;
-    const planning_str: []const u8 = if (agent.plan.enable_structured_planning)
-        std.fmt.bufPrint(
-            &plan_buf,
-            "on (max {d} steps)",
-            .{agent.config.plan_max_steps},
-        ) catch "on"
-    else "off";
-
     var iin_buf: [48]u8 = undefined;
     const image_input_str = std.fmt.bufPrint(
         &iin_buf,
@@ -741,7 +694,6 @@ fn printConfig(agent: *agent_mod.AgentLoop) void {
             "  \x1b[1mReasoning Effort:\x1b[0m {s}\n" ++
             "  \x1b[1mMemAct:\x1b[0m           {s}\n" ++
             "  \x1b[1mProcedural Graph:\x1b[0m {s}\n" ++
-            "  \x1b[1mPlanning:\x1b[0m          {s}\n" ++
             "  \x1b[1mImage Input:\x1b[0m        {s}\n" ++
             "  \x1b[1mTools:\x1b[0m             {s}\n" ++
             "  \x1b[1mHooks:\x1b[0m             {s}\n" ++
@@ -761,7 +713,6 @@ fn printConfig(agent: *agent_mod.AgentLoop) void {
             reasoning_str,
             memact_str,
             pg_str,
-            planning_str,
             image_input_str,
             tools_str,
             if (agent.config.hooks_config_path) |p| p else "none",
@@ -837,11 +788,6 @@ fn printAdvancedConfigHelp(io: std.Io) void {
         \\  MINI_IMAGE_INPUT_ENABLED      Enable @image:path parsing ("0" to disable)
         \\  MINI_IMAGE_INPUT_MAX_PER_TURN Max image attachments per turn (default: 5)
         \\  MINI_IMAGE_INPUT_MAX_BYTES    Max image file size in bytes (default: 10MB)
-        \\
-        \\### Structured Planning
-        \\  MINI_ENABLE_STRUCTURED_PLANNING Enable LLM-driven planning ("0" to disable, default: on)
-        \\  MINI_PLAN_MAX_STEPS              Max plan steps per task (default: 20)
-        \\  MINI_PLANS_DIR                    Plan persistence directory
         \\
         \\### MCP, Hooks & Sessions
         \\  MINI_MCP_CONFIG       Path to mcp.json server configuration

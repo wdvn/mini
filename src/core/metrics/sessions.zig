@@ -93,10 +93,7 @@ pub const StoreSession = struct {
     last_error_name: ?[]const u8 = null,
     last_error_msg: ?[]const u8 = null,
 
-    // Plan-methodology counters, the SQL equivalents of `scanJournalLines`.
-    plan_phase_changed: i64 = 0,
-    plan_step_verified: i64 = 0,
-    plan_review_outcome: i64 = 0,
+    // Context-methodology counters, the SQL equivalents of `scanJournalLines`.
     skill_loaded: i64 = 0,
     post_compact_reinject: i64 = 0,
 
@@ -329,9 +326,6 @@ pub fn loadSession(db: *db_mod.Db, alloc: std.mem.Allocator, pid: i32) !?StoreSe
             fn each(ctx: *@This(), r: *db_mod.RowReader) anyerror!void {
                 const ev = r.text(0);
                 const n = r.int(1);
-                if (std.mem.eql(u8, ev, "plan_phase_changed")) ctx.s.plan_phase_changed = n;
-                if (std.mem.eql(u8, ev, "plan_step_verified")) ctx.s.plan_step_verified = n;
-                if (std.mem.eql(u8, ev, "plan_review_outcome")) ctx.s.plan_review_outcome = n;
                 if (std.mem.eql(u8, ev, "skill_loaded")) ctx.s.skill_loaded = n;
                 if (std.mem.eql(u8, ev, "post_compact_reinject")) ctx.s.post_compact_reinject = n;
             }
@@ -339,8 +333,7 @@ pub fn loadSession(db: *db_mod.Db, alloc: std.mem.Allocator, pid: i32) !?StoreSe
         var ctx = Ctx{ .s = &self };
         try db.queryEach(
             "SELECT event_type, count(*) FROM event_log WHERE session_uid = ? " ++
-                "AND event_type IN ('plan_phase_changed','plan_step_verified','plan_review_outcome'," ++
-                "'skill_loaded','post_compact_reinject') GROUP BY event_type;",
+                "AND event_type IN ('skill_loaded','post_compact_reinject') GROUP BY event_type;",
             &.{.{ .text = self.session_uid }},
             alloc,
             &ctx,

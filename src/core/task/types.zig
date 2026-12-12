@@ -51,7 +51,7 @@ pub const HistoryLineType = enum {
 pub const TaskRecord = struct {
     /// Unique task id (32-char lowercase hex uuid4).
     task_id: []const u8 = "",
-    /// FNV-1a hash of cwd (project identity), links to memory/plan stores.
+    /// FNV-1a hash of cwd (project identity), links to the memory store.
     project_hash: u64 = 0,
     /// FNV-1a hash of the user request (links to PlanStore).
     request_hash: u64 = 0,

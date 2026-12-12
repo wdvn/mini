@@ -59,11 +59,9 @@ This document complements the sections above, focusing on **analysis, root cause
 - **Memory & History**: `src/core/history/`, `src/core/memact/`.
 - **Tools & Registry**: `src/tooling/registry.zig` (16 exposed built-in tools + internal file/search dispatch + MCP dispatcher), `src/tools/session_diagnostics.zig`, `src/core/skills.zig`.
 
-## 4. Tool Execution & Structured Planning Guidelines
+## 4. Tool Execution Guidelines
 
-1. **Dual Execution Modes**:
-   - **Reactive Execution (Default)**: For simple queries, exploratory searches, single-step commands, or quick inspections. Call appropriate tools directly (`bash`, `file_read`, `file_edit`, `codeact`, etc.) without multi-step planning overhead.
-   - **Proactive Planning Mode**: For complex or multi-step tasks (>= 2 steps, architectural refactors, multi-file edits). Formulate a structured plan or numbered checklist on turn 1, then execute each step sequentially with progress tracking.
+1. **Execution Mode**: Call the appropriate tools directly (`bash`, `file_read`, `file_edit`, `codeact`, etc.). For complex or multi-step tasks, outline the steps in your own reasoning before acting, then execute them sequentially.
 2. **Grounding in Active Code**:
    - Always verify facts against the active codebase using inspection tools (`file_read`, `grep`, `glob`, `bash`).
    - Never guess file contents, function signatures, types, or configuration keys.

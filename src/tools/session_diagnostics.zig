@@ -63,10 +63,7 @@ pub const SessionSummary = struct {
     last_error_msg_buf: [256]u8 = [_]u8{0} ** 256,
     last_error_msg_len: usize = 0,
 
-    // Plan-methodology event counts (scanned from journal lines).
-    plan_phase_changed: usize = 0,
-    plan_step_verified: usize = 0,
-    plan_review_outcome: usize = 0,
+    // Context-methodology event counts (scanned from journal lines).
     skill_loaded: usize = 0,
     post_compact_reinject: usize = 0,
 
@@ -195,7 +192,7 @@ fn evaluateExitedState(summary: *SessionSummary, last_ev: []const u8) void {
 
 fn scanJournalLines(summary: *SessionSummary, content: []const u8) struct { last_line: ?[]const u8, err_line: ?[]const u8 } {
     // PSEUDOCODE: Scan lines to count events, errors, and extract last lines.
-    // Also count plan-methodology events by matching "event_type":"<name>".
+    // Also count context-methodology events by matching "event_type":"<name>".
     var line_it = std.mem.splitScalar(u8, content, '\n');
     var last_non_empty: ?[]const u8 = null;
     var last_err: ?[]const u8 = null;
@@ -211,10 +208,7 @@ fn scanJournalLines(summary: *SessionSummary, content: []const u8) struct { last
             last_err = trimmed;
         }
 
-        // Tally plan-methodology events for the diagnostics section.
-        if (std.mem.indexOf(u8, trimmed, "\"event_type\":\"plan_phase_changed\"") != null) summary.plan_phase_changed += 1;
-        if (std.mem.indexOf(u8, trimmed, "\"event_type\":\"plan_step_verified\"") != null) summary.plan_step_verified += 1;
-        if (std.mem.indexOf(u8, trimmed, "\"event_type\":\"plan_review_outcome\"") != null) summary.plan_review_outcome += 1;
+        // Tally context-methodology events for the diagnostics section.
         if (std.mem.indexOf(u8, trimmed, "\"event_type\":\"skill_loaded\"") != null) summary.skill_loaded += 1;
         if (std.mem.indexOf(u8, trimmed, "\"event_type\":\"post_compact_reinject\"") != null) summary.post_compact_reinject += 1;
     }
@@ -308,9 +302,6 @@ fn summaryFromStore(alloc: Allocator, io: std.Io, pid: i32, stored: *const metri
         .last_timestamp = stored.last_ts orelse 0,
         .error_count = @intCast(@max(stored.error_count, 0)),
         .total_events = @intCast(@max(stored.total_events, 0)),
-        .plan_phase_changed = @intCast(@max(stored.plan_phase_changed, 0)),
-        .plan_step_verified = @intCast(@max(stored.plan_step_verified, 0)),
-        .plan_review_outcome = @intCast(@max(stored.plan_review_outcome, 0)),
         .skill_loaded = @intCast(@max(stored.skill_loaded, 0)),
         .post_compact_reinject = @intCast(@max(stored.post_compact_reinject, 0)),
     };
@@ -883,18 +874,11 @@ pub fn detailSession(alloc: Allocator, io: std.Io, pid: i32) ![]u8 {
     }
     try w.print("- **Journal path**: `{s}`\n\n", .{full_path});
 
-    // Plan-methodology telemetry section. Only shown when the session has any
-    // plan/skill/reinject activity, so legacy sessions stay unchanged.
-    const has_plan_activity = summary.plan_phase_changed > 0 or
-        summary.plan_step_verified > 0 or
-        summary.plan_review_outcome > 0 or
-        summary.skill_loaded > 0 or
-        summary.post_compact_reinject > 0;
-    if (has_plan_activity) {
-        try w.writeAll("## Plan Methodology\n");
-        try w.print("- **Plan phase changes**: {d}\n", .{summary.plan_phase_changed});
-        try w.print("- **Step verifications**: {d}\n", .{summary.plan_step_verified});
-        try w.print("- **Review outcomes**: {d}\n", .{summary.plan_review_outcome});
+    // Context-methodology telemetry section. Only shown when the session has
+    // skill/reinject activity, so legacy sessions stay unchanged.
+    const has_context_activity = summary.skill_loaded > 0 or summary.post_compact_reinject > 0;
+    if (has_context_activity) {
+        try w.writeAll("## Context Methodology\n");
         try w.print("- **Skills read**: {d}\n", .{summary.skill_loaded});
         try w.print("- **Post-compact reinjections**: {d}\n\n", .{summary.post_compact_reinject});
     }

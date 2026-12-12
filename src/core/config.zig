@@ -97,33 +97,6 @@ test "JsonConfig parsing" {
     try std.testing.expectEqual(true, parsed.value.memact_pg_enabled.?);
 }
 
-test "JsonConfig parsing planning fields" {
-    const alloc = std.testing.allocator;
-    const json_str =
-        \\{
-        \\  "enable_structured_planning": true,
-        \\  "plan_max_steps": 15,
-        \\  "plans_dir": "/tmp/custom_plans"
-        \\}
-    ;
-
-    var parsed = try std.json.parseFromSlice(JsonConfig, alloc, json_str, .{ .ignore_unknown_fields = true });
-    defer parsed.deinit();
-
-    try std.testing.expectEqual(true, parsed.value.enable_structured_planning.?);
-    try std.testing.expectEqual(@as(usize, 15), parsed.value.plan_max_steps.?);
-    try std.testing.expectEqualStrings("/tmp/custom_plans", parsed.value.plans_dir.?);
-}
-
-test "Config structured planning defaults on when env unset" {
-    const alloc = std.testing.allocator;
-    var env_map = std.process.Environ.Map.init(alloc);
-    defer env_map.deinit();
-
-    const settings = Config.resolvePlanningSettings(&env_map);
-    try std.testing.expectEqual(true, settings.enable_structured_planning);
-}
-
 test "Config default memact_pg_enabled is true" {
     const alloc = std.testing.allocator;
     var env_map = std.process.Environ.Map.init(alloc);

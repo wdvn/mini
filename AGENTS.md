@@ -71,6 +71,29 @@ When writing or modifying code, follow this 3-step workflow:
 
 **Failure mode prevented**: This workflow prevents "guess-and-check" loops that cause action-loop timeouts.
 
+## Debug & Bench Discipline
+
+Hard rules for investigation work (crash/leak/perf benches, bug reproductions):
+
+1. **Reproduce, don't re-confirm.** A bug report may come from an older tree. If the
+   symptom does not reproduce on the current checkout after **at most 3 attempts**,
+   stop trying: build the pre-fix commit in a throw-away worktree (`git worktree add
+   --detach /tmp/wt-before <sha>`) and reproduce there. Record the outcome and move on
+   — never spend a session re-verifying a baseline.
+2. **Gate cost matches the phase.** While iterating use the cheapest check
+   (`zig build test-<suite>`, `-Dunit-filter=<name>`). Run the aggregate gate
+   (`zig build test`) **once**, at the end. Never run it before the first edit.
+3. **No blind retries.** If a command is cut by its budget (`killed_by_budget`), read
+   the partial output, then either raise `"timeout_ms"` deliberately or narrow the
+   command. Re-issuing the identical command with only a different pipe suffix is a
+   loop, not progress.
+4. **Isolate concurrent runs.** Test fixtures use `/tmp` paths and the mock LLM server
+   defaults to port 8399 — run parallel suites/benches with `-Dtest-port=<port>` and
+   a per-run `MINI_HOME` (`/tmp/bench-<slot>/home`), or the two runs will corrupt each
+   other's fixtures and report false failures.
+5. **Report evidence, not guesses.** Any "root cause" claim in a summary must carry a
+   `file:line` and a before/after measurement (e.g. `grep -c leaked` = 16 → 0).
+
 ## Architecture Notes
 
 - Tool calls preferentially pass through the JS VM (`runtime/js_bindings.zig`) rather than introducing new JSON tool-calling paths.

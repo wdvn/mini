@@ -70,6 +70,9 @@ const MAX_OUTPUT = 128 * 1024;
 pub const ToolOutcome = struct {
     output: []u8,
     is_error: bool,
+    /// How the call ended (A3): lets the registry/model tell a real failure
+    /// apart from a deadline kill without re-parsing the message text.
+    termination: tool_timeout.Termination = .completed,
 };
 
 /// Execute the bash tool, returning both formatted output and error status.
@@ -362,6 +365,26 @@ fn formatCommandOutput(alloc: Allocator, stdout_slice: []const u8, stderr_slice:
     return result.toOwnedSlice();
 }
 
+/// PSEUDOCODE:
+/// 1. Assemble whatever stdout/stderr was captured before the deadline
+///    (same layout as `formatCommandOutput`, no bogus exit code).
+/// 2. Append the budget status as its own trailing paragraph so the model knows
+///    the payload is partial and why — previously the payload was thrown away
+///    and the model re-ran the identical command.
+/// 3. If nothing was captured, fall back to the plain timeout message.
+fn formatBudgetKilledOutput(alloc: Allocator, stdout_slice: []const u8, stderr_slice: []const u8, stdout_truncated: bool, stderr_truncated: bool, budget_ms: u64) ![]u8 {
+    if (stdout_slice.len == 0 and stderr_slice.len == 0) {
+        return tool_timeout.formatTimeoutError(alloc, "bash", budget_ms);
+    }
+    const partial = try formatCommandOutput(alloc, stdout_slice, stderr_slice, 0, stdout_truncated, stderr_truncated);
+    defer alloc.free(partial);
+    var out = utils.BufWriter.init(alloc);
+    errdefer out.deinit();
+    try out.writeAll(partial);
+    try tool_timeout.appendBudgetStatus(&out, "bash", budget_ms, .killed_by_budget);
+    return out.toOwnedSlice();
+}
+
 fn executeCommandWithStatus(alloc: Allocator, io: std.Io, command: []const u8, stdin_str: ?[]const u8) !ToolOutcome {
     // PSEUDOCODE:
     // 1. Spawn shell child and track pid.
@@ -396,11 +419,13 @@ fn executeCommandWithStatus(alloc: Allocator, io: std.Io, command: []const u8, s
         forceKillCurrent();
     }
 
+    const budget_ms = if (tool_timeout.currentDeadline()) |d| d.budget_ms else 0;
     const term = child.wait(io) catch |e| {
         if (timed_out) {
             return .{
-                .output = try tool_timeout.formatTimeoutError(alloc, "bash", tool_timeout.currentDeadline().?.budget_ms),
+                .output = try formatBudgetKilledOutput(alloc, stdout_buf[0..stdolen], stderr_buf[0..stdelen], stdout_trunc, stderr_trunc, budget_ms),
                 .is_error = true,
+                .termination = .killed_by_budget,
             };
         }
         if (signals.isInterrupted()) return error.Interrupted;
@@ -414,8 +439,9 @@ fn executeCommandWithStatus(alloc: Allocator, io: std.Io, command: []const u8, s
     _ = process_manager.reapOrphanZombies();
     if (timed_out) {
         return .{
-            .output = try tool_timeout.formatTimeoutError(alloc, "bash", tool_timeout.currentDeadline().?.budget_ms),
+            .output = try formatBudgetKilledOutput(alloc, stdout_buf[0..stdolen], stderr_buf[0..stdelen], stdout_trunc, stderr_trunc, budget_ms),
             .is_error = true,
+            .termination = .killed_by_budget,
         };
     }
     if (signals.isInterrupted()) return error.Interrupted;
@@ -425,11 +451,13 @@ fn executeCommandWithStatus(alloc: Allocator, io: std.Io, command: []const u8, s
         .signal => |sig| return .{
             .output = try std.fmt.allocPrint(alloc, "Killed by signal {d}", .{@intFromEnum(sig)}),
             .is_error = true,
+            .termination = .signalled,
         },
         else => 1,
     };
     return .{
         .output = try formatCommandOutput(alloc, stdout_buf[0..stdolen], stderr_buf[0..stdelen], exit_code, stdout_trunc, stderr_trunc),
         .is_error = exit_code != 0,
+        .termination = if (exit_code != 0) .failed else .completed,
     };
 }

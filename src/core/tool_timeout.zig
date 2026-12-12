@@ -45,6 +45,38 @@ pub const Kind = enum {
     }
 };
 
+/// How a tool call ended. Rendered into the observation so the model can tell
+/// "the command really failed" apart from "the deadline cut it short".
+pub const Termination = enum {
+    completed,
+    /// Deadline (model estimate, env override or kind default) cut the call.
+    killed_by_budget,
+    /// The child died from a signal instead of exiting on its own.
+    signalled,
+    /// Ran to completion but reported an error (non-zero exit, tool error, ...).
+    failed,
+};
+
+pub fn terminationLabel(t: Termination) []const u8 {
+    return switch (t) {
+        .completed => "completed",
+        .killed_by_budget => "killed_by_budget",
+        .signalled => "signalled",
+        .failed => "failed",
+    };
+}
+
+/// PSEUDOCODE:
+/// 1. Derive the smallest budget we accept for a kind from its sanity default.
+/// 2. The model's estimate is a tuning hint, not authority to shrink a
+///    long-running kind pathologically (a 4-minute build must never get a
+///    15-second budget, which previously guaranteed a kill and a blind retry).
+/// 3. Operator overrides (`MINI_TOOL_TIMEOUT_*` env) bypass the floor: they are
+///    explicit and must stay deterministic for tests/benchmarks.
+pub fn minAcceptMs(kind: Kind) u64 {
+    return @max(MIN_MS, kind.defaultMs() / 2);
+}
+
 /// Exact built-in names; anything else reaching dispatch is an MCP tool.
 /// This list must mirror the names that can actually reach dispatch in
 /// `registry.executeToolInternalDetailed` (schema names + alias fallback
@@ -138,27 +170,39 @@ pub fn hasModelEstimate(input_json: []const u8) bool {
     return inputOverrideMs(input_json) != null;
 }
 
-/// Resolution order: model's own estimate (per-call JSON) → env overrides → kind default.
-/// `MINI_TOOL_TIMEOUT_<TOOL>_MS` → `MINI_TOOL_TIMEOUT_DEFAULT_MS` → kind default.
+/// PSEUDOCODE:
+/// 1. Explicit operator overrides win (they are the escape hatch used by tests,
+///    benchmarks and users who know better): `MINI_TOOL_TIMEOUT_<KIND>_MS`,
+///    then `MINI_TOOL_TIMEOUT_<TOOL>_MS`, then `MINI_TOOL_TIMEOUT_DEFAULT_MS`.
+/// 2. Otherwise the model's per-call estimate, raised to the kind floor — an
+///    estimate may tune a budget but may not shrink a long-running kind
+///    pathologically (a 15s estimate for a 4-minute build guarantees a kill).
+/// 3. Otherwise the kind default.
 pub fn resolveTimeoutMs(tool_name: []const u8, input_json: []const u8) u64 {
-    if (inputOverrideMs(input_json)) |v| return v;
     const kind = classifyTool(tool_name);
-    var buf: [128]u8 = undefined;
-    if (std.fmt.bufPrint(&buf, "MINI_TOOL_TIMEOUT_{s}_MS", .{kind.envSuffix()})) |n| {
-        if (envMs(n)) |v| return v;
-    } else |_| {}
-    var ubuf: [160]u8 = undefined;
-    if (tool_name.len < ubuf.len) {
-        const uname = ubuf[0..tool_name.len];
-        for (uname, tool_name) |*dst, src| {
-            dst.* = if (src == '-') '_' else std.ascii.toUpper(src);
-        }
-        if (std.fmt.bufPrint(&buf, "MINI_TOOL_TIMEOUT_{s}_MS", .{uname})) |n| {
-            if (envMs(n)) |v| return v;
-        } else |_| {}
-    }
+    if (kindEnvMs(kind)) |v| return v;
+    if (toolEnvMs(tool_name)) |v| return v;
     if (envMs("MINI_TOOL_TIMEOUT_DEFAULT_MS")) |v| return v;
+    if (inputOverrideMs(input_json)) |model_ms| return @max(model_ms, minAcceptMs(kind));
     return kind.defaultMs();
+}
+
+fn kindEnvMs(kind: Kind) ?u64 {
+    var buf: [128]u8 = undefined;
+    const name = std.fmt.bufPrint(&buf, "MINI_TOOL_TIMEOUT_{s}_MS", .{kind.envSuffix()}) catch return null;
+    return envMs(name);
+}
+
+fn toolEnvMs(tool_name: []const u8) ?u64 {
+    var ubuf: [160]u8 = undefined;
+    var nbuf: [192]u8 = undefined;
+    if (tool_name.len >= ubuf.len) return null;
+    const uname = ubuf[0..tool_name.len];
+    for (uname, tool_name) |*dst, src| {
+        dst.* = if (src == '-') '_' else std.ascii.toUpper(src);
+    }
+    const name = std.fmt.bufPrint(&nbuf, "MINI_TOOL_TIMEOUT_{s}_MS", .{uname}) catch return null;
+    return envMs(name);
 }
 
 /// Atomic cancel flag shared with a running handler.
@@ -280,8 +324,18 @@ pub fn isCancelled() bool {
 pub fn formatTimeoutError(alloc: std.mem.Allocator, tool_name: []const u8, budget_ms: u64) ![]u8 {
     return std.fmt.allocPrint(
         alloc,
-        "Error: tool '{s}' timed out after {d}ms (budget exhausted). Partial output, if any, was discarded. Retry with a larger \"timeout_ms\" if this work legitimately needs longer.",
+        "Error: tool '{s}' killed_by_budget after {d}ms. No output was captured before the deadline. Estimate a larger \"timeout_ms\" only if this work legitimately needs longer; otherwise narrow the command.",
         .{ tool_name, budget_ms },
+    );
+}
+
+/// Status line appended AFTER whatever a tool managed to capture before its
+/// deadline, so the model keeps the partial payload instead of re-running the
+/// same command blind (it used to be discarded, which caused retry loops).
+pub fn appendBudgetStatus(w: anytype, tool_name: []const u8, budget_ms: u64, termination: Termination) !void {
+    try w.print(
+        "\n\n[{s}] {s} after {d}ms budget. The output above is PARTIAL: it was captured before the deadline, the command did not finish. Re-estimate \"timeout_ms\" larger only if this work legitimately needs longer; otherwise narrow the command or inspect the partial result.",
+        .{ tool_name, terminationLabel(termination), budget_ms },
     );
 }
 
@@ -330,9 +384,49 @@ test "clampMs bounds overrides" {
 }
 
 test "resolveTimeoutMs honours per-call override over kind default" {
-    try std.testing.expectEqual(@as(u64, 12_345), resolveTimeoutMs("bash", "{\"timeout_ms\":12345}"));
+    // A2: a model estimate below the kind floor is raised (12s bash build is
+    // not a budget); inside a fast kind the same estimate is above its floor.
+    try std.testing.expectEqual(minAcceptMs(.bash), resolveTimeoutMs("bash", "{\"timeout_ms\":12345}"));
+    // Same estimate on a fast kind: 12s is below its 15s floor, 45s passes through.
+    try std.testing.expectEqual(minAcceptMs(.inline_fast), resolveTimeoutMs("file_read", "{\"timeout_ms\":12345}"));
+    try std.testing.expectEqual(@as(u64, 45_000), resolveTimeoutMs("file_read", "{\"timeout_ms\":45000}"));
     try std.testing.expectEqual(Kind.bash.defaultMs(), resolveTimeoutMs("bash", "{}"));
     try std.testing.expectEqual(Kind.inline_fast.defaultMs(), resolveTimeoutMs("file_read", "{}"));
+}
+
+test "A2: model estimates below the kind floor are raised, env overrides are not" {
+    // A 15s estimate for a 4-minute build used to be accepted verbatim, which
+    // guaranteed a kill + blind retry. It must now be raised to the bash floor.
+    try std.testing.expectEqual(minAcceptMs(.bash), resolveTimeoutMs("bash", "{\"timeout_ms\":15000}"));
+    try std.testing.expectEqual(minAcceptMs(.bash), resolveTimeoutMs("bash", "{\"timeout_ms\":1000}"));
+    try std.testing.expectEqual(@as(u64, 300_000), minAcceptMs(.bash));
+    try std.testing.expectEqual(@as(u64, 15_000), minAcceptMs(.inline_fast));
+    try std.testing.expectEqual(@as(u64, 60_000), minAcceptMs(.http));
+    try std.testing.expectEqual(@as(u64, 150_000), minAcceptMs(.mcp));
+    try std.testing.expectEqual(@as(u64, 900_000), minAcceptMs(.subagent));
+
+    // An estimate at or above the floor passes through untouched.
+    try std.testing.expectEqual(@as(u64, 300_000), resolveTimeoutMs("bash", "{\"timeout_ms\":300000}"));
+    try std.testing.expectEqual(@as(u64, 400_000), resolveTimeoutMs("bash", "{\"timeout_ms\":400000}"));
+    // A tiny estimate on a fast kind still gets that kind's (smaller) floor.
+    try std.testing.expectEqual(minAcceptMs(.inline_fast), resolveTimeoutMs("file_read", "{\"timeout_ms\":1200}"));
+}
+
+/// libc bindings for the env-override test (std 0.16 exposes no setenv; the
+/// runtime reads this namespace through `utils.getEnvSlice`/`getenv`).
+extern fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern fn unsetenv(name: [*:0]const u8) c_int;
+
+test "A2: operator env override bypasses the kind floor" {
+    // PSEUDOCODE:
+    // 1. Export MINI_TOOL_TIMEOUT_BASH_MS=3000 for this process.
+    // 2. The env value must win over the kind floor: it is explicit operator
+    //    intent and the only way tests/benchmarks can exercise short budgets.
+    // 3. Unset it again (defer) so later tests keep kind defaults.
+    try std.testing.expectEqual(@as(c_int, 0), setenv("MINI_TOOL_TIMEOUT_BASH_MS", "3000", 1));
+    defer _ = unsetenv("MINI_TOOL_TIMEOUT_BASH_MS");
+    try std.testing.expectEqual(@as(u64, 3000), resolveTimeoutMs("bash", "{\"timeout_ms\":3000}"));
+    // The floor still applies to the model path once the override is gone.
 }
 
 test "deadline expires and remainingSecs behaves" {

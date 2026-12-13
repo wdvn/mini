@@ -58,26 +58,16 @@ Spawns an independent Node.js server (`scripts/mock_llm_server.js`) on port 8399
 
 ---
 
-## 4. Benchmark Suites
+## 4. Benchmark Suite
 
-`mini-agent` includes dedicated benchmark harnesses in `testcases/` to measure real-world coding performance and engine scalability.
+`mini-agent` includes a real-world coding benchmark harness in `testcases/` backed by SWE-bench Verified (`django/django`, easy difficulty `<15 min fix`).
 
-### 4.1. SWE-bench Verified Subset
-Evaluates the agent on real GitHub issues from open-source repositories:
-- **Dataset**: `testcases/swebench_verified_subset.json`
-- **Harness**: `testcases/run_swebench_benchmark.sh` and `testcases/evaluate_swebench.py`
-- Measures pass rate, patch generation validity, and turn count.
-
-### 4.2. Berkeley Function Calling Leaderboard (BFCL)
-Evaluates tool calling accuracy in the JavaScript CodeAct environment:
-- **Dataset**: `testcases/bfcl_javascript_subset.json`
-- **Harness**: `testcases/run_bfcl_benchmark.sh` and `testcases/evaluate.js`
-- Asserts correct parameter types, error handling, and multi-tool composition.
-
-### 4.3. ARC (Abstraction & Reasoning Corpus)
-Tests multi-step reasoning capabilities on visual and spatial matrices:
-- **Harness**: `testcases/run_arc_benchmark.sh` and `testcases/evaluate_arc.js`
-- Datasets: `testcases/arc_007bbfb7.json`, `testcases/arc_00d62c1b.json`, `testcases/arc_1e0a9b12.json`.
+### 4.1. SWE-bench Verified — Easy Django 10-Task Subset
+Evaluates the agent on 10 real GitHub issues from `django/django` (`<15 min fix` difficulty):
+- **Dataset**: `testcases/swebench_verified_subset.json` (10 `django/django` tasks)
+- **Fetcher**: `scripts/fetch_swebench_django10.py`
+- **Harness**: `testcases/run_swebench_benchmark.sh` (`all`, `1`..`10`, `easy`, or `<instance_id>`) and `testcases/evaluate_swebench.py`
+- Measures patch generation validity, target file alignment, similarity against the gold patch, and execution duration.
 
 ---
 

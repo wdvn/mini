@@ -26,8 +26,6 @@ if [ -z "$OPENAI_COMPAT_URL" ] && [ -z "$ANTHROPIC_API_KEY" ] && [ -f "$HOME/.ba
     eval "$(grep -E "^export (OPENAI_COMPAT_|ANTHROPIC_|CLAUDE_)" "$HOME/.bashrc" 2>/dev/null || true)"
 fi
 
-export MINI_ENABLE_STRUCTURED_PLANNING="${MINI_ENABLE_STRUCTURED_PLANNING:-1}"
-
 if [ ! -f "$MINI_BIN" ]; then
     echo "Building mini binary..."
     zig build
@@ -35,13 +33,13 @@ fi
 
 if [ ! -f "$SUBSET_FILE" ]; then
     echo "Subset file $SUBSET_FILE not found. Fetching..."
-    python3 "$ROOT_DIR/scripts/fetch_swebench_9tasks.py"
+    python3 "$ROOT_DIR/scripts/fetch_swebench_django10.py"
 fi
 
 TARGET_ARG="${1:-1}"
 
 # Determine which tasks to run:
-# Can be index 1..9, or task instance_id, or "all", or difficulty ("easy", "medium", "hard")
+# Can be index 1..N (1..10), or task instance_id, or "all", or difficulty ("easy", "medium", "hard")
 TASKS_JSON=$(python3 -c "
 import json, sys
 
@@ -145,10 +143,10 @@ Instructions:
     echo "  Executing mini on task (no timeout, runs until completion)..." | tee -a "$REPORT_FILE"
     start_time=$(date +%s%3N)
     
-    # Run mini inside the target workspace directory with Plan Mode enabled.
-    # Default MINI_TOOL_BLOCKLIST is empty so all planned tools (file_edit, bash, grep, etc.) can operate.
+    # Run mini inside the target workspace directory.
+    # Default MINI_TOOL_BLOCKLIST is empty so all tools (file_edit, bash, codeact, etc.) can operate.
     TOOL_BLOCKLIST="${MINI_TOOL_BLOCKLIST:-}"
-    (cd "$task_dir" && MINI_ENABLE_STRUCTURED_PLANNING="$MINI_ENABLE_STRUCTURED_PLANNING" MINI_TOOL_BLOCKLIST="$TOOL_BLOCKLIST" "$MINI_BIN" -e "$prompt" 2>&1 | tee -a "$REPORT_FILE" || true)
+    (cd "$task_dir" && MINI_TOOL_BLOCKLIST="$TOOL_BLOCKLIST" "$MINI_BIN" -e "$prompt" 2>&1 | tee -a "$REPORT_FILE" || true)
     
     end_time=$(date +%s%3N)
     duration=$((end_time - start_time))

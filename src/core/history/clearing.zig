@@ -17,10 +17,11 @@
 const std = @import("std");
 const proto = @import("../protocol.zig");
 const types = @import("types.zig");
+const prompts_mod = @import("../prompts.zig");
 const History = types.History;
 
 /// Prefix used to recognise an already-cleared result (idempotency marker).
-pub const cleared_marker = "[Old tool result cleared";
+pub const cleared_marker = prompts_mod.cleared_tool_result_marker;
 
 pub const default_exclude_tools = "memory_write,compact";
 
@@ -196,13 +197,13 @@ pub fn clearOldToolResults(self: *History, cfg: Config, input_tokens: u64, est: 
             const ph = (if (extractOffloadPath(block.tool_result.content)) |offload_path|
                 std.fmt.allocPrint(
                     self.alloc,
-                    cleared_marker ++ " to save context ({d} tokens freed). Full output still on disk: {s} — read/grep it instead of guessing or re-fetching.]",
+                    prompts_mod.cleared_tool_result_disk_fmt,
                     .{ t, offload_path },
                 )
             else
                 std.fmt.allocPrint(
                     self.alloc,
-                    cleared_marker ++ " to save context ({d} tokens freed). Re-run the tool if the data is needed again.]",
+                    prompts_mod.cleared_tool_result_rerun_fmt,
                     .{t},
                 )) catch {
                 new_blocks[bi] = block;

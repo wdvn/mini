@@ -54,3 +54,25 @@ test "prompts: meta-knowledge includes Provider Adapters and JS Extensions" {
     try testing.expect(std.mem.indexOf(u8, sp, "mini.skill") != null);
     try testing.expect(std.mem.indexOf(u8, sp, "mini.media") != null);
 }
+
+test "prompts: centralized framing, compaction, graph seeds and runtime markers re-export cleanly" {
+    // System-prompt assembly framing belongs in prompts/system.zig and is re-exported by prompts_mod
+    try testing.expectEqualStrings(prompts_mod.system.workspace_context_open, prompts_mod.workspace_context_open);
+    try testing.expectEqualStrings(prompts_mod.system.agent_rules_wrapper_fmt, prompts_mod.agent_rules_wrapper_fmt);
+    try testing.expectEqualStrings(prompts_mod.system.skills_index_entry_fmt, prompts_mod.skills_index_entry_fmt);
+    try testing.expect(std.mem.indexOf(u8, prompts_mod.agent_rules_wrapper_fmt, "<RULE[AGENTS.md]>") != null);
+
+    // Runtime prompts & context markers belong in agent/messages.zig and are re-exported by prompts_mod
+    try testing.expectEqualStrings(prompts_mod.agent_messages.compaction_default_instruction, prompts_mod.compaction_default_instruction);
+    try testing.expectEqualStrings(prompts_mod.agent_messages.task_resumed_note_fmt, prompts_mod.task_resumed_note_fmt);
+    try testing.expectEqualStrings(prompts_mod.agent_messages.truncate_offload_marker_fmt, prompts_mod.truncate_offload_marker_fmt);
+    try testing.expectEqualStrings(prompts_mod.agent_messages.cleared_tool_result_disk_fmt, prompts_mod.cleared_tool_result_disk_fmt);
+    try testing.expectEqualStrings(prompts_mod.agent_messages.shrunk_tool_result_fmt, prompts_mod.shrunk_tool_result_fmt);
+    try testing.expectEqualStrings(prompts_mod.agent_messages.orphan_tool_call_note_fmt, prompts_mod.orphan_tool_call_note_fmt);
+    try testing.expectEqualStrings(prompts_mod.agent_messages.tool_timeout_error_fmt, prompts_mod.tool_timeout_error_fmt);
+    try testing.expectEqualStrings(prompts_mod.agent_messages.codeact_output_header, prompts_mod.codeact_output_header);
+    try testing.expectEqualStrings(prompts_mod.agent_messages.decisions_request_questions_json, prompts_mod.decisions_request_questions_json);
+    try testing.expectEqualStrings(prompts_mod.agent_messages.system_event_envelope_fmt, prompts_mod.system_event_envelope_fmt);
+    try testing.expect(prompts_mod.pg_default_nodes.len == 10);
+    try testing.expect(prompts_mod.pg_default_edges.len == 7);
+}

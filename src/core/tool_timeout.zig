@@ -9,6 +9,7 @@
 const std = @import("std");
 const json = @import("json.zig");
 const utils = @import("utils.zig");
+const prompts_mod = @import("prompts.zig");
 
 /// Fastest allowed per-call budget and the hard ceiling for any override.
 pub const MIN_MS: u64 = 1_000;
@@ -324,7 +325,7 @@ pub fn isCancelled() bool {
 pub fn formatTimeoutError(alloc: std.mem.Allocator, tool_name: []const u8, budget_ms: u64) ![]u8 {
     return std.fmt.allocPrint(
         alloc,
-        "Error: tool '{s}' killed_by_budget after {d}ms. No output was captured before the deadline. Estimate a larger \"timeout_ms\" only if this work legitimately needs longer; otherwise narrow the command.",
+        prompts_mod.tool_timeout_error_fmt,
         .{ tool_name, budget_ms },
     );
 }
@@ -334,7 +335,7 @@ pub fn formatTimeoutError(alloc: std.mem.Allocator, tool_name: []const u8, budge
 /// same command blind (it used to be discarded, which caused retry loops).
 pub fn appendBudgetStatus(w: anytype, tool_name: []const u8, budget_ms: u64, termination: Termination) !void {
     try w.print(
-        "\n\n[{s}] {s} after {d}ms budget. The output above is PARTIAL: it was captured before the deadline, the command did not finish. Re-estimate \"timeout_ms\" larger only if this work legitimately needs longer; otherwise narrow the command or inspect the partial result.",
+        prompts_mod.tool_timeout_partial_status_fmt,
         .{ tool_name, terminationLabel(termination), budget_ms },
     );
 }

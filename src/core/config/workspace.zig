@@ -127,28 +127,28 @@ pub fn formatWorkspaceContext(
     var bw = utils.BufWriter.init(alloc);
     defer bw.deinit();
 
-    bw.print("<workspace_context>\n", .{}) catch return null;
-    bw.print("- Working Directory: {s}\n- Project Name: {s}\n", .{ root, prj_name }) catch return null;
+    bw.print(prompts_mod.workspace_context_open, .{}) catch return null;
+    bw.print(prompts_mod.workspace_context_dir_name_fmt, .{ root, prj_name }) catch return null;
 
     if (types.len > 0) {
-        bw.print("- Project Type: ", .{}) catch return null;
+        bw.print(prompts_mod.workspace_context_type_label, .{}) catch return null;
         for (types, 0..) |t, idx| {
             if (idx > 0) bw.print(", ", .{}) catch return null;
             bw.print("{s}", .{t}) catch return null;
         }
         bw.print("\n", .{}) catch return null;
     }
-    if (branch) |b| bw.print("- Git Branch: {s}\n", .{b}) catch return null;
+    if (branch) |b| bw.print(prompts_mod.workspace_context_branch_fmt, .{b}) catch return null;
 
     if (entries.len > 0) {
-        bw.print("- Workspace Entries: ", .{}) catch return null;
+        bw.print(prompts_mod.workspace_context_entries_label, .{}) catch return null;
         for (entries, 0..) |item, idx| {
             if (idx > 0) bw.print(", ", .{}) catch return null;
             bw.print("{s}", .{item}) catch return null;
         }
         bw.print("\n", .{}) catch return null;
     }
-    bw.print("</workspace_context>\n", .{}) catch return null;
+    bw.print(prompts_mod.workspace_context_close, .{}) catch return null;
     return bw.toOwnedSlice() catch null;
 }
 
@@ -388,7 +388,7 @@ pub fn loadSystemPrompt(alloc: Allocator, env_map: *const std.process.Environ.Ma
 
     if (collectAgentRules(alloc, env_map, io)) |rules| {
         defer alloc.free(rules);
-        const combined = std.fmt.allocPrint(alloc, "{s}\n\n<RULE[AGENTS.md]>\n{s}</RULE[AGENTS.md]>\n", .{ result.text, rules }) catch return appendSkillsBlock(alloc, env_map, io, result);
+        const combined = std.fmt.allocPrint(alloc, prompts_mod.agent_rules_wrapper_fmt, .{ result.text, rules }) catch return appendSkillsBlock(alloc, env_map, io, result);
         if (result.buf) |b| alloc.free(b);
         result = .{ .buf = combined, .text = combined };
     }

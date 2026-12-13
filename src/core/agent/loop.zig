@@ -1305,14 +1305,14 @@ fn recordSkillLoaded(self: *AgentLoop, tool_name: []const u8, input_json: ?[]con
         defer prompt.deinit(self.alloc);
         try prompt.appendSlice(self.alloc, prompts_mod.memact_extraction_user_prompt_head);
         if (self.current_user_request) |req| try prompt.appendSlice(self.alloc, req);
-        try prompt.appendSlice(self.alloc, "\n\nTools executed:\n");
+        try prompt.appendSlice(self.alloc, prompts_mod.memact_extraction_tools_header);
         for (self.recent_tools.items) |t| {
             try prompt.appendSlice(self.alloc, "- ");
             try prompt.appendSlice(self.alloc, t);
             try prompt.appendSlice(self.alloc, "\n");
         }
         if (self.last_agent_message) |msg| {
-            try prompt.appendSlice(self.alloc, "\nFinal response (tail):\n");
+            try prompt.appendSlice(self.alloc, prompts_mod.memact_extraction_response_header);
             const tail = if (msg.len > 400) msg[msg.len - 400 ..] else msg;
             try prompt.appendSlice(self.alloc, tail);
         }
@@ -1338,7 +1338,7 @@ fn recordSkillLoaded(self: *AgentLoop, tool_name: []const u8, input_json: ?[]con
             if (state_count > 0) {
                 try prompt.appendSlice(
                     self.alloc,
-                    "\n\nExisting active project_state records (set \"supersedes\" to an id below if updated or rejected):\n",
+                    prompts_mod.memact_extraction_existing_states_header,
                 );
                 for (state_indices[0..state_count]) |entry_idx| {
                     const e = existing_entries[entry_idx];
@@ -1749,7 +1749,7 @@ fn recordSkillLoaded(self: *AgentLoop, tool_name: []const u8, input_json: ?[]con
         }
 
         if (count > 0) {
-            try mem_buf.writeAll("[/MemAct Semantic Memory]\n");
+            try mem_buf.writeAll(prompts_mod.memact_memory_footer);
             const mem_str = try mem_buf.toOwnedSlice();
             defer alloc.free(mem_str);
             return try std.fmt.allocPrint(alloc, "{s}{s}", .{ current_prompt, mem_str });
@@ -2027,18 +2027,7 @@ fn recordSkillLoaded(self: *AgentLoop, tool_name: []const u8, input_json: ?[]con
             try out.appendSlice(self.alloc, custom);
             return;
         }
-        try out.appendSlice(self.alloc,
-            \\Summarize the conversation so far so work can continue in a fresh context window.
-            \\Do not call any tools. Write only the summary.
-            \\
-            \\Keep: current goal, key decisions and why,
-            \\failing tests and the current error, files currently being edited,
-            \\user messages that are still binding, what was tried and what failed.
-            \\
-            \\Drop: verbatim tool output that can be re-fetched, redundant reasoning.
-            \\
-            \\End with a section "User messages (verbatim)" copying binding user instructions.
-        );
+        try out.appendSlice(self.alloc, prompts_mod.compaction_default_instruction);
     }
 
     /// Record a successful compaction and rewrite history around the boundary.

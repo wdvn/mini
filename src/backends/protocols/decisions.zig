@@ -8,6 +8,7 @@ const Allocator = std.mem.Allocator;
 const proto = @import("../../core/protocol.zig");
 const json = @import("../../core/json.zig");
 const utils = @import("../../core/utils.zig");
+const prompts_mod = @import("../../core/prompts.zig");
 const mod = @import("mod.zig");
 const StreamCtx = mod.StreamCtx;
 
@@ -91,12 +92,7 @@ pub fn buildRequestBody(
         first_prop = false;
     }
 
-    try w.writeAll(
-        \\},"questions":{
-        \\"action":{"type":"choice","instructions":"Select the primary action to handle this request","criteria":{"final_answer":"Deliver direct resolution or answer","continue":"Requires subsequent multi-turn execution","stalled":"Cannot proceed"}},
-        \\"actionable":{"type":"noul","instructions":"Is this request clear and actionable?","criteria":{"true":"Clear and actionable","false":"Ambiguous or requires clarification"}}
-        \\}}
-    );
+    try w.writeAll(prompts_mod.decisions_request_questions_json);
 
     return buf.toOwnedSlice();
 }
@@ -114,7 +110,7 @@ pub fn parseDecisionsResponse(ctx: *StreamCtx, raw_json: []const u8, model: []co
     var out = utils.BufWriter.init(ctx.alloc);
     errdefer out.deinit();
 
-    try out.print("[Decision Model Output: {s}]\n", .{model});
+    try out.print(prompts_mod.decisions_output_header_fmt, .{model});
 
     if (parsed.value.object.get("error")) |err_val| {
         if (err_val == .object) {
@@ -182,7 +178,7 @@ pub fn parseDecisionsResponse(ctx: *StreamCtx, raw_json: []const u8, model: []co
         }
     }
 
-    try out.writeAll("\n(Decision model executed in structured evaluation mode)");
+    try out.writeAll(prompts_mod.decisions_output_footer);
 
     const text_dup = try out.toOwnedSlice();
     try ctx.response.content.append(ctx.alloc, .{ .text = text_dup });

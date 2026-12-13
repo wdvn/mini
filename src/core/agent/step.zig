@@ -413,7 +413,7 @@ fn handleCodeActSuccess(loop: *AgentLoop, res: ExecutionResult, dur_ms: u64) !St
     var out_buf = utils.BufWriter.init(loop.alloc);
     defer out_buf.deinit();
 
-    try out_buf.writeAll("[CodeAct Execution Output]\n");
+    try out_buf.writeAll(prompts_mod.codeact_output_header);
     if (res.stdout.len > 0) {
         try out_buf.print("stdout:\n{s}\n", .{res.stdout});
     }
@@ -421,7 +421,7 @@ fn handleCodeActSuccess(loop: *AgentLoop, res: ExecutionResult, dur_ms: u64) !St
         try out_buf.print("return value:\n{s}\n", .{ret});
     }
     if (res.stdout.len == 0 and res.return_value_json == null) {
-        try out_buf.writeAll("(Code executed successfully with no output)\n");
+        try out_buf.writeAll(prompts_mod.codeact_output_empty_notice);
     }
 
     const turn_attached = image_attach_tool.getTurnAttachments();

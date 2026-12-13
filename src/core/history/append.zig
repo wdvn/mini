@@ -3,6 +3,7 @@
 const std = @import("std");
 const proto = @import("../protocol.zig");
 const types = @import("types.zig");
+const prompts_mod = @import("../prompts.zig");
 const History = types.History;
 
 /// Appends user message.
@@ -293,7 +294,7 @@ pub fn addSystemErrorObservation(self: *History, err_msg: []const u8) !void {
 //    so OpenAI-compat backends (e.g. DeepSeek) treat it as a user-side
 //    observation instead of an assistant-prefix continuation.
 pub fn addSystemEventObservation(self: *History, text: []const u8) !void {
-    const wrapped = try std.fmt.allocPrint(self.alloc, "<system-event>\n{s}\n</system-event>", .{text});
+    const wrapped = try std.fmt.allocPrint(self.alloc, prompts_mod.system_event_envelope_fmt, .{text});
     errdefer self.alloc.free(wrapped);
     const blocks = try self.alloc.alloc(proto.ContentBlock, 1);
     errdefer self.alloc.free(blocks);

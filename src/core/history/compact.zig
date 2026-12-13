@@ -4,6 +4,7 @@ const std = @import("std");
 const proto = @import("../protocol.zig");
 const main = @import("../../main.zig");
 const utils = @import("../utils.zig");
+const prompts_mod = @import("../prompts.zig");
 const types = @import("types.zig");
 const History = types.History;
 
@@ -74,7 +75,7 @@ pub fn compactMemAct(self: *History, act_id: usize, summary: []const u8) !void {
     // No-op: nothing to compact (haven't progressed past original prompt)
     if (self.msgs.items.len <= 1) return;
 
-    const summary_text = try std.fmt.allocPrint(self.alloc, "[MemAct Context Summary]\n{s}", .{summary});
+    const summary_text = try std.fmt.allocPrint(self.alloc, prompts_mod.memact_context_summary_fmt, .{summary});
     errdefer self.alloc.free(summary_text);
     const blocks = try self.alloc.alloc(proto.ContentBlock, 1);
     errdefer self.alloc.free(blocks);

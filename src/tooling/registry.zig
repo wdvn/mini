@@ -50,6 +50,7 @@ const skills_mod = @import("../core/skills.zig");
 const quickjs = @import("../runtime/quickjs_engine.zig");
 const signals = @import("../core/signals.zig");
 const tool_timeout = @import("../core/tool_timeout.zig");
+const prompts_mod = @import("../core/prompts.zig");
 
 // ---------------------------------------------------------------------------
 // Global state (single-threaded)
@@ -162,7 +163,7 @@ fn executeToolInternalDetailed(alloc: Allocator, io: std.Io, name: []const u8, i
     return .{
         .output = try std.fmt.allocPrint(
             alloc,
-            "Tool does not exist: '{s}'. Use 'skills' tool to view available tools.",
+            prompts_mod.tool_not_found_fmt,
             .{name},
         ),
         .is_error = true,
@@ -181,7 +182,7 @@ fn executeCodeActToolDetailed(alloc: Allocator, io: std.Io, input_json: []const 
     defer out_buf.deinit();
 
     if (!res.is_error) {
-        try out_buf.writeAll("[CodeAct Execution Output]\n");
+        try out_buf.writeAll(prompts_mod.codeact_output_header);
         if (res.stdout.len > 0) {
             try out_buf.print("stdout:\n{s}\n", .{res.stdout});
         }
@@ -189,14 +190,14 @@ fn executeCodeActToolDetailed(alloc: Allocator, io: std.Io, input_json: []const 
             try out_buf.print("return value:\n{s}\n", .{ret});
         }
         if (res.stdout.len == 0 and res.return_value_json == null) {
-            try out_buf.writeAll("(Code executed successfully with no output)\n");
+            try out_buf.writeAll(prompts_mod.codeact_output_empty_notice);
         }
         return .{ .output = try alloc.dupe(u8, out_buf.list.items), .is_error = false };
     } else {
         return .{
             .output = try std.fmt.allocPrint(
                 alloc,
-                "[CodeAct Error]: {s}\n{s}",
+                prompts_mod.codeact_tool_error_fmt,
                 .{ res.error_message orelse "JS execution error", res.stdout },
             ),
             .is_error = true,
@@ -224,7 +225,7 @@ fn cancelForTool(name: []const u8) void {
 pub fn executeToolDetailed(alloc: Allocator, io: std.Io, name: []const u8, input_json: []const u8) !ToolExecOutcome {
     // Policy check
     if (!isPermitted(name)) {
-        const err_msg = try std.fmt.allocPrint(alloc, "Tool '{s}' is denied by current policy.", .{name});
+        const err_msg = try std.fmt.allocPrint(alloc, prompts_mod.tool_denied_by_policy_fmt, .{name});
         hooks.dispatch(alloc, io, .{
             .event = "post-tool-use",
             .tool_name = name,
@@ -820,7 +821,7 @@ fn toolSearchAlreadyVisible(alloc: Allocator, query: []const u8, matches: []cons
     defer out.deinit();
     try out.writeAll("{\"already_visible\":true,\"hint\":\"");
     try out.print(
-        "every tool matching '{s}' is already in your tool list; call it by name (no schema attached)",
+        prompts_mod.tool_search_already_visible_hint_fmt,
         .{query},
     );
     try out.writeAll("\",\"names\":[");
@@ -1018,7 +1019,7 @@ fn toolSearchNoMatch(alloc: Allocator, query: []const u8, candidates: []const pr
     var out = utils.BufWriter.init(alloc);
     defer out.deinit();
     try out.writeAll("{\"no_match\":true,\"hint\":\"");
-    try out.print("no hidden tool matches '{s}': search by tool-name prefix or keyword, then call the tool by its full name", .{query});
+    try out.print(prompts_mod.tool_search_no_match_hint_fmt, .{query});
     try out.writeAll("\",\"closest_names\":[");
     const show = @min(ranked.items.len, 5);
     for (ranked.items[0..show], 0..) |r, i| {
@@ -1301,7 +1302,7 @@ fn formatSkillDetail(alloc: Allocator, io: std.Io, s: *const skills_mod.SkillInf
         if (s.has_references) try appendSubdirFiles(&buf, io, s.dir_path, "references");
         if (s.has_templates) try appendSubdirFiles(&buf, io, s.dir_path, "templates");
         if (s.has_scripts) try appendSubdirFiles(&buf, io, s.dir_path, "scripts");
-        try buf.writeAll("*(To view any sub-resource, call `skills` with `operation=\"detail\"` and `file_path=\"<relative-path>\"`)*\n\n");
+        try buf.writeAll(prompts_mod.skills_subresource_hint);
     }
 
     try buf.writeAll(content);
@@ -1392,7 +1393,7 @@ fn executeSkillList(alloc: Allocator) ![]u8 {
 
     if (skills_mod.getSkills()) |skills| {
         try w.writeAll("## Skills (~/.mini/skills)\n\n");
-        try w.writeAll("Skill = conventions/instructions (SKILL.md). Use 'skills' operation=detail to view content, or file_read directly.\n\n");
+        try w.writeAll(prompts_mod.skills_list_intro);
         for (skills) |s| {
             try w.print("  📄 **{s}** — {s}\n  ↳ `{s}`\n", .{ s.name, s.description, s.path });
         }
@@ -1442,7 +1443,7 @@ fn executeSkillSearch(alloc: Allocator, input_json: []const u8) ![]u8 {
     if (matches.items.len == 0) {
         return std.fmt.allocPrint(
             alloc,
-            "{{\"no_match\":true,\"hint\":\"no skills match '{s}': search by skill-name prefix or keyword, then load with operation=detail\",\"closest_names\":[]}}",
+            prompts_mod.skills_search_no_match_fmt,
             .{query},
         );
     }

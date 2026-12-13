@@ -3,6 +3,7 @@
 const std = @import("std");
 const proto = @import("../protocol.zig");
 const types = @import("types.zig");
+const prompts_mod = @import("../prompts.zig");
 const History = types.History;
 
 /// Ensures history compatibility with Claude API (first message must have .user role).
@@ -60,7 +61,7 @@ pub fn convertOrphanToolCalls(self: *History, valid_result_ids: *const std.Strin
                 // models do not imitate pseudo-tool-call syntax as plain text.
                 const formatted = std.fmt.allocPrint(
                     self.alloc,
-                    "(Note: an earlier '{s}' tool call was interrupted before producing a result; input was: {s})",
+                    prompts_mod.orphan_tool_call_note_fmt,
                     .{ block.tool_use.name, block.tool_use.input_json },
                 ) catch {
                     new_blocks[bi] = block;
@@ -100,7 +101,7 @@ pub fn convertOrphanToolResults(self: *History, valid_tool_ids: *const std.Strin
         var new_blocks = self.alloc.alloc(proto.ContentBlock, msg.content.len) catch continue;
         for (msg.content, 0..) |block, bi| {
             if (block == .tool_result and !valid_tool_ids.contains(block.tool_result.tool_use_id)) {
-                const formatted = std.fmt.allocPrint(self.alloc, "[Observation]: {s}", .{block.tool_result.content}) catch {
+                const formatted = std.fmt.allocPrint(self.alloc, prompts_mod.orphan_tool_result_fmt, .{block.tool_result.content}) catch {
                     new_blocks[bi] = block;
                     continue;
                 };

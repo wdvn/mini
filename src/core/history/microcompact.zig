@@ -27,11 +27,12 @@
 const std = @import("std");
 const proto = @import("../protocol.zig");
 const types = @import("types.zig");
+const prompts_mod = @import("../prompts.zig");
 const History = types.History;
 
 /// Prefix that marks a body shrunk by this layer. Distinct from clearing's
 /// marker so `/context` can report the two layers separately.
-pub const shrunk_marker = "[Large tool result shrunk";
+pub const shrunk_marker = prompts_mod.shrunk_tool_result_marker;
 
 /// Re-fetchable tools: the result is an observation that can be reproduced.
 pub const re_fetchable = [_][]const u8{ "read", "bash", "grep", "glob", "webfetch", "web_search", "http_request" };
@@ -181,7 +182,7 @@ pub fn shrinkOversizedToolResults(
             };
             const replacement = std.fmt.allocPrint(
                 self.alloc,
-                shrunk_marker ++ ": {s} result ({d} tokens) removed to keep context small. Re-run the tool if the data is needed again.]",
+                prompts_mod.shrunk_tool_result_fmt,
                 .{ name, freed },
             ) catch {
                 rebuilt[bi] = b;

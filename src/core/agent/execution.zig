@@ -45,7 +45,7 @@ pub fn closeOrphanedToolUses(self: *AgentLoop, response: *const proto.Response) 
             .tool_use => |tu| {
                 const msg = try std.fmt.allocPrint(
                     self.alloc,
-                    "[interrupted: this tool call was truncated before execution — do NOT re-issue it; continue from where the response stopped]",
+                    prompts_mod.tool_truncated_interrupted_notice,
                     .{},
                 );
                 try allocated.append(self.alloc, msg);
@@ -124,7 +124,7 @@ pub fn checkToolDedupeCache(
     const cached = self.lookupToolCache(tu.name, cache_hash) orelse return false;
 
     main.stderrPrint("\x1b[33m[duplicate: serving cached result]\x1b[0m\n", .{});
-    const note = try std.fmt.allocPrint(self.alloc, "[duplicate: identical call already executed this turn — cached result below]\n{s}", .{cached});
+    const note = try std.fmt.allocPrint(self.alloc, prompts_mod.tool_duplicate_turn_fmt, .{cached});
     try allocated_strings.append(self.alloc, note);
     try results.append(self.alloc, .{ .tool_use_id = tu.id, .content = note, .is_error = false });
     return true;
@@ -328,7 +328,7 @@ fn appendInterruptedToolResults(
     // 2. Append an error ToolResult for each so every tool_use has a matching result
     for (remaining_blocks) |block| {
         if (block == .tool_use) {
-            const msg = try alloc.dupe(u8, "[interrupted: tool execution was aborted before completion]");
+            const msg = try alloc.dupe(u8, prompts_mod.tool_aborted_interrupted_notice);
             try allocated_strings.append(alloc, msg);
             try results.append(alloc, .{
                 .tool_use_id = block.tool_use.id,
@@ -393,7 +393,7 @@ pub fn executeTools(self: *AgentLoop, act_id: usize, response: *const proto.Resp
                 if (is_dup) {
                     const note = try std.fmt.allocPrint(
                         self.alloc,
-                        "[duplicate: identical call already executed in this response — result above]",
+                        prompts_mod.tool_duplicate_response_notice,
                         .{},
                     );
                     try allocated_strings.append(self.alloc, note);

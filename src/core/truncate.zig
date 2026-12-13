@@ -19,6 +19,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const utils = @import("utils.zig");
 const offload = @import("offload.zig");
+const prompts_mod = @import("prompts.zig");
 
 /// Default cap: 16 KB.
 pub const DEFAULT_CAP: usize = 16 * 1024;
@@ -73,12 +74,12 @@ pub fn smartTruncate(
 
     const marker: []const u8 = if (offload_path) |p| blk: {
         const s = try std.fmt.allocPrint(alloc,
-            "[... {d} bytes omitted · full output: {s}]\n[· hint: grep ERROR|WARN|fail {s} to recover the middle ...]",
+            prompts_mod.truncate_offload_marker_fmt,
             .{ omitted, p, p });
         break :blk s;
     } else blk: {
         const s = try std.fmt.allocPrint(alloc,
-            "[... {d} bytes omitted (offload unavailable) ...]",
+            prompts_mod.truncate_unavailable_marker_fmt,
             .{ omitted });
         break :blk s;
     };

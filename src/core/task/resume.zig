@@ -20,6 +20,7 @@ const HistoryLog = history_log_mod.HistoryLog;
 const History = @import("../history.zig").History;
 const proto = @import("../protocol.zig");
 const utils = @import("../utils.zig");
+const prompts_mod = @import("../prompts.zig");
 
 /// Resolves the tasks base dir for the current project
 /// (`$MINI_HOME|~/.mini/tasks/<project_hash>`). Caller owns the result.
@@ -47,11 +48,11 @@ pub fn restoreTaskHistory(alloc: Allocator, io: std.Io, tasks_base: []const u8, 
 /// caller when available.
 pub fn buildInterruptionNote(alloc: Allocator, rec: *const TaskRecord) ![]u8 {
     const status_line: []const u8 = switch (rec.status) {
-        .interrupted => "The previous session was interrupted (crash or Ctrl+C).",
-        .failed => "The previous session ended in a failure.",
-        .stalled => "The previous session stalled without reaching a final answer.",
-        .running => "The previous session exited while running (crash or termination).",
-        .completed => "The previous session was completed.",
+        .interrupted => prompts_mod.resume_status_interrupted,
+        .failed => prompts_mod.resume_status_failed,
+        .stalled => prompts_mod.resume_status_stalled,
+        .running => prompts_mod.resume_status_running,
+        .completed => prompts_mod.resume_status_completed,
     };
-    return std.fmt.allocPrint(alloc, "[Task Resumed — {s}]\n{s} Your full conversation history up to the last completed step has been restored above. The completion state of any in-flight work at the moment of interruption is unknown — verify before relying on prior outcomes, then continue the task from where it stopped.\n", .{ rec.task_id, status_line });
+    return std.fmt.allocPrint(alloc, prompts_mod.task_resumed_note_fmt, .{ rec.task_id, status_line });
 }

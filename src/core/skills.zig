@@ -321,7 +321,7 @@ pub fn buildSkillsBlock(alloc: Allocator) !?[]u8 {
         // Issue #9: compact index — name + path only. Descriptions are omitted from
         // the per-turn static prefix and surfaced on demand via `skills` (operation="search").
         // SkillInfo.description stays populated for detail/search consumers.
-        try buf.print("- **{s}** — read `{s}`\n", .{ s.name, s.path });
+        try buf.print(prompts_mod.skills_index_entry_fmt, .{ s.name, s.path });
     }
 
     return try buf.toOwnedSlice();

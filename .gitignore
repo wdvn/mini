@@ -29,3 +29,4 @@ media
 releases/
 .tools/
 /.agent/config.json
+.openidea/.gitignore

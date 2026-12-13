@@ -141,7 +141,7 @@ test "expandPaths substitutes both tokens and copies when absent" {
 }
 
 // ---------------------------------------------------------------------------
-// Skills guidance block
+// Skills guidance block & system prompt assembly framing
 // ---------------------------------------------------------------------------
 
 /// Header injected above the "Available skills" list in the system prompt.
@@ -152,3 +152,19 @@ pub const skills_guidance_header =
     \\Compact index (name + path only). `skills` operation="search" matches a keyword against skill names and descriptions and returns name + description + path; `skills` operation="detail", name=<skill> returns the full SKILL.md. Project skills (`{{AGENT_DIR}}/skills/`) precede global ones (`{{MINI_HOME}}/skills/`) with the same name.
     \\
 ;
+
+/// Line format for each compact skill index entry in the system prompt.
+/// Format args: {s} = skill name, {s} = expanded skill file path.
+pub const skills_index_entry_fmt = "- **{s}** — read `{s}`\n";
+
+/// Dynamic workspace context framing appended to the base system prompt.
+pub const workspace_context_open = "<workspace_context>\n";
+pub const workspace_context_dir_name_fmt = "- Working Directory: {s}\n- Project Name: {s}\n";
+pub const workspace_context_type_label = "- Project Type: ";
+pub const workspace_context_branch_fmt = "- Git Branch: {s}\n";
+pub const workspace_context_entries_label = "- Workspace Entries: ";
+pub const workspace_context_close = "</workspace_context>\n";
+
+/// Wrapper formatting collected AGENTS.md / CLAUDE.md instructions into the system prompt.
+/// Format args: {s} = current prompt text, {s} = collected rules text.
+pub const agent_rules_wrapper_fmt = "{s}\n\n<RULE[AGENTS.md]>\n{s}</RULE[AGENTS.md]>\n";

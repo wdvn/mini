@@ -138,20 +138,7 @@ pub const PGraphStore = struct {
 
     fn seedDefaultNodes(self: *PGraphStore, io: std.Io) !void {
         // PSEUDOCODE: Append default core tool nodes to graph.
-        const default_nodes = [_]struct { name: []const u8, desc: []const u8 }{
-            .{ .name = "bash", .desc = "Run shell commands, execute compiler, run tests" },
-            .{ .name = "file_read", .desc = "Read and view file content" },
-            .{ .name = "file_write", .desc = "Create or overwrite file" },
-            .{ .name = "file_edit", .desc = "Perform precise single contiguous code replacement" },
-            .{ .name = "multi_file_edit", .desc = "Perform multiple non-contiguous edits in a file" },
-            .{ .name = "glob", .desc = "Find files by pattern matching" },
-            .{ .name = "grep", .desc = "Search text or regex pattern across codebase" },
-            .{ .name = "list_dir", .desc = "List directory contents" },
-            .{ .name = "session_diagnostics", .desc = "Inspect session logs, subprocesses, and audit journals" },
-            .{ .name = "subagent", .desc = "Spawn subagent for isolated subtasks" },
-        };
-
-        for (default_nodes) |dn| {
+        for (prompts_mod.pg_default_nodes) |dn| {
             const nid = try self.nextId("pgn");
             defer self.alloc.free(nid);
             const line = try std.fmt.allocPrint(self.alloc,
@@ -162,77 +149,9 @@ pub const PGraphStore = struct {
         }
     }
 
-    const DefaultEdgeDef = struct {
-        src: []const u8,
-        rel: []const u8,
-        dst: []const u8,
-        cond: []const u8,
-        guid: []const u8,
-        pitfalls: []const u8,
-    };
-
-    const default_edges = [_]DefaultEdgeDef{
-        .{
-            .src = "grep",
-            .rel = "LEADS_TO",
-            .dst = "file_read",
-            .cond = "match located in file",
-            .guid = "Inspect the exact file and line range discovered by grep to understand context.",
-            .pitfalls = "Do not modify code without viewing its surrounding context first.",
-        },
-        .{
-            .src = "glob",
-            .rel = "LEADS_TO",
-            .dst = "file_read",
-            .cond = "target files identified",
-            .guid = "Read the target file before making any edits.",
-            .pitfalls = "Do not make blind assumptions on file structure.",
-        },
-        .{
-            .src = "file_edit",
-            .rel = "LEADS_TO",
-            .dst = "bash",
-            .cond = "code edit applied",
-            .guid = "Run tests or compiler checks immediately after editing code.",
-            .pitfalls = "Do not leave scratch test files outside testcases/ or unvalidated edits.",
-        },
-        .{
-            .src = "multi_file_edit",
-            .rel = "LEADS_TO",
-            .dst = "bash",
-            .cond = "multi-chunk edits applied",
-            .guid = "Run test suite to verify code compiles and passes validation.",
-            .pitfalls = "Ensure all chunks match uniquely without leaving syntax errors.",
-        },
-        .{
-            .src = "file_write",
-            .rel = "LEADS_TO",
-            .dst = "bash",
-            .cond = "new file written",
-            .guid = "Run build or tests to verify newly created module.",
-            .pitfalls = "Ensure parent directories exist and build targets compile.",
-        },
-        .{
-            .src = "bash",
-            .rel = "TRIGGERS",
-            .dst = "grep",
-            .cond = "compiler error or test failure",
-            .guid = "Search codebase for failing symbol or error message to diagnose root cause.",
-            .pitfalls = "Do not mutate code before understanding exact error cause.",
-        },
-        .{
-            .src = "bash",
-            .rel = "TRIGGERS",
-            .dst = "session_diagnostics",
-            .cond = "crash, timeout, or unexpected failure",
-            .guid = "Inspect session logs and audit journal in ~/.mini/sessions to review telemetry.",
-            .pitfalls = "Do not guess backend errors without checking raw_snippet.",
-        },
-    };
-
     fn seedDefaultEdges(self: *PGraphStore, io: std.Io) !void {
         // PSEUDOCODE: Append default procedural transitions to graph.
-        for (default_edges) |de| {
+        for (prompts_mod.pg_default_edges) |de| {
             const eid = try self.nextId("pge");
             defer self.alloc.free(eid);
             const line = try std.fmt.allocPrint(self.alloc,
@@ -297,7 +216,7 @@ pub const PGraphStore = struct {
         // `toOwnedSlice` empties `body` (its `deinit` is then a no-op).
         const body_text = try body.toOwnedSlice();
         defer alloc.free(body_text);
-        return std.fmt.allocPrint(alloc, "[Procedural Context ({s})]\n{s}", .{ node_name, body_text }) catch return null;
+        return std.fmt.allocPrint(alloc, prompts_mod.pg_context_header_fmt, .{ node_name, body_text }) catch return null;
     }
 
     /// Match tool action string to known node ID (with common alias normalization).
@@ -519,29 +438,29 @@ pub const PGraphStore = struct {
         var bw = utils.BufWriter.init(alloc);
         errdefer bw.deinit();
 
-        try bw.writeAll("[Procedural 3D Map Checkpoint & Trajectory Recap]\n");
-        try bw.print("📍 Waypoint: 3D Trajectory Orbit Detected (circling pattern: ", .{});
+        try bw.writeAll(prompts_mod.pg_orbit_header);
+        try bw.writeAll(prompts_mod.pg_orbit_waypoint_prefix);
         for (orbit.orbit_nodes) |on| {
             try bw.print("`{s}` → ", .{on});
         }
-        try bw.print("`{s}`, period={d}, revolutions={d})\n\n", .{ act_str, orbit.period, orbit.revolutions });
+        try bw.print(prompts_mod.pg_orbit_waypoint_tail_fmt, .{ act_str, orbit.period, orbit.revolutions });
 
-        try bw.writeAll("🗺️ Explored Territory Recap:\n");
+        try bw.writeAll(prompts_mod.pg_orbit_recap_header);
         for (orbit.orbit_nodes) |on| {
             const dom = ToolDomain3D.fromToolName(on);
             const desc = if (self.matchNode(on)) |nid| self.graph.nodes.items[nid].desc else "";
             try bw.print("- `{s}` [{s}]: {s}\n", .{ on, dom.label(), desc });
         }
 
-        try bw.writeAll("\n⚠️ Navigation Checkpoint (ΔZ = 0, zero code mutation in orbit):\n");
-        try bw.print("You have scouted this region of the procedural map. All immediate forward paths from `{s}` have already been explored in this trajectory.\n\n", .{act_str});
+        try bw.writeAll(prompts_mod.pg_orbit_nav_checkpoint_header);
+        try bw.print(prompts_mod.pg_orbit_nav_checkpoint_fmt, .{act_str});
 
-        try bw.writeAll("\n⚡ Orbit Break Directive:\n");
+        try bw.writeAll(prompts_mod.pg_orbit_directive_header);
         try bw.writeAll(prompts_mod.pg_orbit_break_directive);
 
         if (user_request) |req| {
             const trunc = if (req.len > 180) req[0..180] ++ "..." else req;
-            try bw.print("🎯 Your task: \"{s}\"\n\n", .{trunc});
+            try bw.print(prompts_mod.pg_orbit_task_fmt, .{trunc});
         }
 
         try bw.writeAll(prompts_mod.pg_orbit_must_list);
@@ -587,12 +506,12 @@ pub const PGraphStore = struct {
         var bw = utils.BufWriter.init(alloc);
         errdefer bw.deinit();
 
-        try bw.writeAll("[Procedural Advisory (Optional Suggestions)]\n");
+        try bw.writeAll(prompts_mod.pg_advisory_header);
         if (last_failed) {
-            try bw.writeAll("Notice: Previous action reported a non-zero exit code or failure. Consider these heuristic suggestions if helpful (you are NOT required to follow them):\n");
+            try bw.writeAll(prompts_mod.pg_advisory_failure_notice);
         }
         const current_node_name = self.graph.nodes.items[start_node_id].name;
-        try bw.print("Current Action: `{s}`\nObserved Pattern Suggestions (h={d}-hop neighborhood):\n", .{ current_node_name, max_hops });
+        try bw.print(prompts_mod.pg_advisory_pattern_header_fmt, .{ current_node_name, max_hops });
 
         var printed_edges: usize = 0;
         for (neighborhood.edges) |eid| {
@@ -674,8 +593,8 @@ pub const PGraphStore = struct {
         defer self.alloc.free(eid);
 
         const line = try std.fmt.allocPrint(self.alloc,
-            \\{{"ev":"add_edge","id":"{s}","edge":{{"src":"{s}","rel":"LEADS_TO","dst":"{s}","guidance":"Observed frequent transition (frequency >= 3)","condition":"frequent workflow pattern"}}}}
-        , .{ eid, src_name, dst_name });
+            \\{{"ev":"add_edge","id":"{s}","edge":{{"src":"{s}","rel":"LEADS_TO","dst":"{s}","guidance":"{s}","condition":"{s}"}}}}
+        , .{ eid, src_name, dst_name, prompts_mod.pg_promoted_edge_guidance, prompts_mod.pg_promoted_edge_condition });
         defer self.alloc.free(line);
 
         try self.appendEvent(io, line);

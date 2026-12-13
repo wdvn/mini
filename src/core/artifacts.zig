@@ -12,6 +12,7 @@ const json = @import("json.zig");
 const utils = @import("utils.zig");
 const main = @import("../main.zig");
 const hooks = @import("hooks.zig");
+const prompts_mod = @import("prompts.zig");
 
 var g_session_id: ?[]const u8 = null;
 
@@ -178,9 +179,9 @@ pub fn expandArtifactReferences(alloc: Allocator, io: std.Io, prompt: []const u8
                 defer if (content) |c| alloc.free(c);
 
                 if (content) |c| {
-                    try result.print("\n\n--- [Artifact: {s}] ---\n{s}\n--- [End of Artifact: {s}] ---\n\n", .{ art_name, c, art_name });
+                    try result.print(prompts_mod.artifact_block_fmt, .{ art_name, c, art_name });
                 } else {
-                    try result.print("@artifact:{s} (not found)", .{art_name});
+                    try result.print(prompts_mod.artifact_not_found_fmt, .{art_name});
                 }
             } else {
                 try result.writeAll(prefix);

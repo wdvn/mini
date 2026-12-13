@@ -58,7 +58,6 @@ pub const storeToolCache = loop_monitor.storeToolCache;
 
 // Step & Turn helpers
 pub const StepResult = step.StepResult;
-pub const GuidanceProgressContext = step.GuidanceProgressContext;
 pub const executeStep = step.executeStep;
 
 pub const nextActAttempt = turn.nextActAttempt;

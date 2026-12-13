@@ -1839,9 +1839,12 @@ fn recordSkillLoaded(self: *AgentLoop, tool_name: []const u8, input_json: ?[]con
 
         main.stderrPrint("\x1b[33m[agent] Summarizing context (MemAct compaction)...\x1b[0m\n", .{});
 
+        var instr = std.ArrayList(u8).empty;
+        defer instr.deinit(self.alloc);
+        try self.compactionInstruction(&instr);
+
         if (self.config.memact_enabled) {
-            const memact_prompt = prompts_mod.memact_compaction_prompt;
-            if (try self.requestContextSummary(act_id, memact_prompt)) |summary| {
+            if (try self.requestContextSummary(act_id, instr.items)) |summary| {
                 defer self.alloc.free(summary);
                 try self.history.compactMemAct(act_id, summary);
             } else {
@@ -1850,8 +1853,7 @@ fn recordSkillLoaded(self: *AgentLoop, tool_name: []const u8, input_json: ?[]con
             }
         } else {
             main.stderrPrint("\n\x1b[33m[agent] History too long (MemAct disabled), compacting using legacy method...\x1b[0m\n", .{});
-            const legacy_prompt = prompts_mod.legacy_compaction_prompt;
-            if (try self.requestContextSummary(act_id, legacy_prompt)) |summary| {
+            if (try self.requestContextSummary(act_id, instr.items)) |summary| {
                 defer self.alloc.free(summary);
                 try self.history.compactWithSummary(summary);
             } else {

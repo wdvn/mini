@@ -1,32 +1,10 @@
 //! messages.zig — Runtime messages injected around model turns.
 //!
-//! Advisories, continuation prompts, compaction/memory/graph prompts, tool
-//! timeout/truncation/dedupe notices, and discovery hints injected into or
-//! around model turns. They live here, outside `core/prompts/`, because
-//! `core/prompts/` documents the mini source tree (see `prompts/system.zig`)
-//! and carries no operative text; `core/prompts.zig` re-exports all of them.
-
-// ===========================================================================
-// Loop advisories
-// ===========================================================================
-
-// ---------------------------------------------------------------------------
-// Advisory notes
-// ---------------------------------------------------------------------------
-
-/// Strong advisory note appended to loop checkpoints (act now, decision is yours).
-pub const advisory_note_strong =
-    "⚠️ Advisory Note: these suggestions are heuristics from past workflows, not hard rules — you stay in control of the decision, but staying in the loop has priority over repeating it.";
-
-// ---------------------------------------------------------------------------
-// Continuation advisories (injected as user messages)
-// ---------------------------------------------------------------------------
-
-/// Empty-response continuation advisory (injected as user message).
-pub const empty_response_advisory =
-    "[System] Your previous response was empty (whitespace only), which makes no progress. Continue now with EXACTLY ONE of:\n" ++
-    "  - a well-formed tool call to execute the required action, or\n" ++
-    "  - a substantive Final Answer text for the user.";
+//! Recovery/continuation notices, compaction/memory framing, and tool
+//! timeout/truncation/dedupe notices injected into or around model turns.
+//! They live here, outside `core/prompts/`, because `core/prompts/` documents
+//! the mini source tree (see `prompts/system.zig`) and carries no operative
+//! text; `core/prompts.zig` re-exports all of them.
 
 // ===========================================================================
 // CodeAct errors, response recovery & continuation prompts
@@ -48,9 +26,7 @@ pub const codeact_tool_error_fmt = "[CodeAct Error]: {s}\n{s}";
 
 /// CodeAct VM failure message.
 /// Format args: {s} = error name.
-pub const codeact_system_error_fmt =
-    "[CodeAct System Error]: {s} — the CodeAct VM failed to execute the script.\n" ++
-    "✅ Required next action: inspect the error, fix the script (syntax, unsupported API, or bad arguments), and run a corrected version. If the VM cannot run the task, switch to standard tool calling.";
+pub const codeact_system_error_fmt = "[CodeAct System Error]: {s}";
 
 /// Header for CodeAct JavaScript error report.
 pub const codeact_js_error_header = "[CodeAct JavaScript Error]\n";
@@ -58,10 +34,6 @@ pub const codeact_js_error_header = "[CodeAct JavaScript Error]\n";
 /// Notice injected when 3 consecutive JavaScript errors occur.
 pub const codeact_js_consecutive_errors_notice =
     "Notice: 3 consecutive JavaScript execution errors occurred. You may fall back to standard tool calling or simplify your code.\n";
-
-/// Prompt instructing the model to retry after JavaScript error.
-pub const codeact_js_retry_prompt =
-    "Please analyze the error and retry by outputting corrected JavaScript code inside ```js ... ``` block.\n";
 
 // ---------------------------------------------------------------------------
 // Tool execution, truncation, history recovery & budget notices
@@ -130,12 +102,12 @@ pub const system_event_envelope_fmt = "<system-event>\n{s}\n</system-event>";
 /// Message returned when a tool hits its budget deadline with no captured output.
 /// Format args: {s} = tool name, {d} = budget ms.
 pub const tool_timeout_error_fmt =
-    "Error: tool '{s}' killed_by_budget after {d}ms. No output was captured before the deadline. Estimate a larger \"timeout_ms\" only if this work legitimately needs longer; otherwise narrow the command.";
+    "Error: tool '{s}' killed_by_budget after {d}ms. No output was captured before the deadline.";
 
 /// Trailing paragraph appended after partial output captured before budget expiry.
 /// Format args: {s} = tool name, {s} = termination label, {d} = budget ms.
 pub const tool_timeout_partial_status_fmt =
-    "\n\n[{s}] {s} after {d}ms budget. The output above is PARTIAL: it was captured before the deadline, the command did not finish. Re-estimate \"timeout_ms\" larger only if this work legitimately needs longer; otherwise narrow the command or inspect the partial result.";
+    "\n\n[{s}] {s} after {d}ms budget (partial output captured before the deadline).";
 
 // ---------------------------------------------------------------------------
 // Response recovery & continuation prompts
@@ -171,176 +143,25 @@ pub const recovery_advisory_truncated_tool_call =
 pub const max_tokens_continuation_fmt =
     "[System] The previous response was truncated due to reaching the max_tokens limit (attempt {d}). Please continue EXACTLY from where it stopped — do not repeat already written content, do not re-introduce. If a tool call was in progress, complete the remainder.";
 
-/// Continuation prompt on idle stream timeout stop.
-pub const idle_stream_continuation =
-    "[System] The previous response was interrupted because the model stream went silent (idle watchdog). Continue concisely from where it stopped, or split into a smaller step.";
-
-/// Continuation prompt on wall-clock deadline stream abort.
-pub const deadline_stream_continuation =
-    "[System] The previous response was cut off at the stream wall-clock deadline. Continue concisely in smaller steps rather than repeating the entire generation.";
-
-/// Continuation prompt on controlled stop sequence boundary.
-pub const stop_sequence_continuation =
-    "[System] The response stopped at a controlled sequence boundary. Continue from that boundary without repeating prior output.";
-
-/// Continuation prompt on explicit stop boundary.
-pub const explicit_stop_continuation =
-    "[System] The response ended at an explicit stop boundary. Continue from that boundary without repeating prior output.";
+/// Continuation prompt when a response ended at a stop sequence or incomplete stream boundary.
+pub const incomplete_response_continuation =
+    "[System] The previous response ended before completing. Continue from where it stopped without repeating prior output.";
 
 // ===========================================================================
 // Memory, MemAct & compaction prompts
 // ===========================================================================
 
 // ---------------------------------------------------------------------------
-// Procedural graph (MemAct) advisory notes
+// Procedural graph & post-compact reminders
 // ---------------------------------------------------------------------------
 
 /// Prompt framing for procedural context enrichment on a memory node.
 /// Format args: {s} = node name, {s} = formatted edge guidance lines.
 pub const pg_context_header_fmt = "[Procedural Context ({s})]\n{s}";
 
-/// Checkpoint header when an exploratory trajectory orbit is detected.
-pub const pg_orbit_header = "[Procedural 3D Map Checkpoint & Trajectory Recap]\n";
-pub const pg_orbit_waypoint_prefix = "📍 Waypoint: 3D Trajectory Orbit Detected (circling pattern: ";
-
-/// Orbit waypoint summary suffix.
-/// Format args: {s} = current action name, {d} = period, {d} = revolutions.
-pub const pg_orbit_waypoint_tail_fmt = "`{s}`, period={d}, revolutions={d})\n\n";
-pub const pg_orbit_recap_header = "🗺️ Explored Territory Recap:\n";
-pub const pg_orbit_nav_checkpoint_header = "\n⚠️ Navigation Checkpoint (ΔZ = 0, zero code mutation in orbit):\n";
-
-/// Navigation checkpoint explanation line.
-/// Format args: {s} = current action name.
-pub const pg_orbit_nav_checkpoint_fmt = "You have scouted this region of the procedural map. All immediate forward paths from `{s}` have already been explored in this trajectory.\n\n";
-pub const pg_orbit_directive_header = "\n⚡ Orbit Break Directive:\n";
-
-/// Task reminder header in orbit checkpoint.
-/// Format args: {s} = truncated user request.
-pub const pg_orbit_task_fmt = "🎯 Your task: \"{s}\"\n\n";
-
-/// Neighborhood advisory block header & notices.
-pub const pg_advisory_header = "[Procedural Advisory (Optional Suggestions)]\n";
-pub const pg_advisory_failure_notice = "Notice: Previous action reported a non-zero exit code or failure. Consider these heuristic suggestions if helpful (you are NOT required to follow them):\n";
-
-/// Format args: {s} = node name, {d} = max hops.
-pub const pg_advisory_pattern_header_fmt = "Current Action: `{s}`\nObserved Pattern Suggestions (h={d}-hop neighborhood):\n";
-
-/// Auto-promoted procedural edge metadata text.
-pub const pg_promoted_edge_guidance = "Observed frequent transition (frequency >= 3)";
-pub const pg_promoted_edge_condition = "frequent workflow pattern";
-
-/// Default node entry for procedural graph seeding.
-pub const PgDefaultNode = struct { name: []const u8, desc: []const u8 };
-
-/// Default foundational tool action nodes seeded into new procedural graphs.
-pub const pg_default_nodes = [_]PgDefaultNode{
-    .{ .name = "bash", .desc = "Run shell commands, execute compiler, run tests" },
-    .{ .name = "file_read", .desc = "Read and view file content" },
-    .{ .name = "file_write", .desc = "Create or overwrite file" },
-    .{ .name = "file_edit", .desc = "Perform precise single contiguous code replacement" },
-    .{ .name = "multi_file_edit", .desc = "Perform multiple non-contiguous edits in a file" },
-    .{ .name = "glob", .desc = "Find files by pattern matching" },
-    .{ .name = "grep", .desc = "Search text or regex pattern across codebase" },
-    .{ .name = "list_dir", .desc = "List directory contents" },
-    .{ .name = "session_diagnostics", .desc = "Inspect session logs, subprocesses, and audit journals" },
-    .{ .name = "subagent", .desc = "Spawn subagent for isolated subtasks" },
-};
-
-/// Default directed procedural transition entry seeded into new procedural graphs.
-pub const PgDefaultEdge = struct {
-    src: []const u8,
-    rel: []const u8,
-    dst: []const u8,
-    cond: []const u8,
-    guid: []const u8,
-    pitfalls: []const u8,
-};
-
-/// Default workflow transition guidance & pitfalls seeded into new procedural graphs.
-pub const pg_default_edges = [_]PgDefaultEdge{
-    .{
-        .src = "grep",
-        .rel = "LEADS_TO",
-        .dst = "file_read",
-        .cond = "match located in file",
-        .guid = "Inspect the exact file and line range discovered by grep to understand context.",
-        .pitfalls = "Do not modify code without viewing its surrounding context first.",
-    },
-    .{
-        .src = "glob",
-        .rel = "LEADS_TO",
-        .dst = "file_read",
-        .cond = "target files identified",
-        .guid = "Read the target file before making any edits.",
-        .pitfalls = "Do not make blind assumptions on file structure.",
-    },
-    .{
-        .src = "file_edit",
-        .rel = "LEADS_TO",
-        .dst = "bash",
-        .cond = "code edit applied",
-        .guid = "Run tests or compiler checks immediately after editing code.",
-        .pitfalls = "Do not leave scratch test files outside testcases/ or unvalidated edits.",
-    },
-    .{
-        .src = "multi_file_edit",
-        .rel = "LEADS_TO",
-        .dst = "bash",
-        .cond = "multi-chunk edits applied",
-        .guid = "Run test suite to verify code compiles and passes validation.",
-        .pitfalls = "Ensure all chunks match uniquely without leaving syntax errors.",
-    },
-    .{
-        .src = "file_write",
-        .rel = "LEADS_TO",
-        .dst = "bash",
-        .cond = "new file written",
-        .guid = "Run build or tests to verify newly created module.",
-        .pitfalls = "Ensure parent directories exist and build targets compile.",
-    },
-    .{
-        .src = "bash",
-        .rel = "TRIGGERS",
-        .dst = "grep",
-        .cond = "compiler error or test failure",
-        .guid = "Search codebase for failing symbol or error message to diagnose root cause.",
-        .pitfalls = "Do not mutate code before understanding exact error cause.",
-    },
-    .{
-        .src = "bash",
-        .rel = "TRIGGERS",
-        .dst = "session_diagnostics",
-        .cond = "crash, timeout, or unexpected failure",
-        .guid = "Inspect session logs and audit journal in ~/.mini/sessions to review telemetry.",
-        .pitfalls = "Do not guess backend errors without checking raw_snippet.",
-    },
-};
-
-/// No-recovery-steps note for the procedural neighborhood block.
-pub const pg_no_recovery_note =
-    "- No new untried recovery steps found in the procedural neighborhood.\n" ++
-    "⚠️ Note: the standard exploratory tools have already been attempted for this failure.\n" ++
-    "✅ Required next action: do NOT repeat previous searches — formulate a direct fix and execute a mutation now.\n";
-
-/// Task reminder line appended to procedural guidance.
+/// Task reminder line appended on post-compact context reinjection.
 /// Format args: {s} = truncated user request.
 pub const pg_task_reminder_fmt = "\n🎯 Current task reminder: \"{s}\" — tailor your next step to make direct progress on this task.\n";
-
-// ---------------------------------------------------------------------------
-// Procedural 3D map orbit-break directive (graph_store)
-// ---------------------------------------------------------------------------
-
-/// Orbit-break directive header + rule lines for the 3D map checkpoint.
-pub const pg_orbit_break_directive =
-    "Do NOT repeat this exploratory cycle — the gathered context is already in your window.\n";
-
-/// Mandatory next-step list for the 3D map orbit-break checkpoint.
-pub const pg_orbit_must_list =
-    "You MUST:\n" ++
-    "1. Summarize the key findings from your exploration in 1-2 sentences.\n" ++
-    "2. Use those findings to make DIRECT PROGRESS on the task — e.g. edit code with `file_edit`/`file_write`, run a targeted test, or conclude with a direct answer.\n" ++
-    "3. Execute the first concrete step NOW — do NOT output another exploratory tool call.\n" ++
-    "4. If you already have enough information, skip further exploration and answer the user's question directly.\n";
 
 // ---------------------------------------------------------------------------
 // MemAct query expansion & memory extraction prompts
@@ -414,16 +235,6 @@ pub const compaction_default_instruction =
 /// Format args: {s} = summary text.
 pub const memact_context_summary_fmt = "[MemAct Context Summary]\n{s}";
 
-/// System prompt for MemAct JSON context compaction.
-pub const memact_compaction_prompt =
-    "SYSTEM: You are the MemAct memory engine. Concisely summarize the preceding conversation into JSON, strictly adhering to this stencil:\n" ++
-    "{\n  \"type\": \"context_summary\",\n  \"iteration_range\": [1, 99],\n  \"task_state\": \"progress description\",\n  \"decisions\": [\"decision 1\"],\n  \"open_questions\": [],\n  \"learned_errors\": [],\n  \"files_touched\": [],\n  \"next_step\": \"next step\"\n}\n" ++
-    "If the input conversation already contains a \"[MemAct Context Summary]\" block, merge the previous summary into the new summary, retaining critical details while preserving the JSON stencil above.\nOutput JSON only, with no additional markdown text.";
-
-/// Legacy summary prompt when MemAct is disabled.
-pub const legacy_compaction_prompt =
-    "SYSTEM: History is full. Please summarize the current task state (what has been done, results, next steps). Do not call tools, return summary text only.";
-
 /// Prefix for post-compact read skills reinjection.
 pub const post_compact_skills_prefix = "\n[Skills already read this session] ";
 
@@ -463,8 +274,6 @@ pub const tool_search_no_match_hint_fmt =
 /// Format args: {s} = search query.
 pub const skills_search_no_match_fmt =
     "{{\"no_match\":true,\"hint\":\"no skills match '{s}': search by skill-name prefix or keyword, then load with operation=detail\",\"closest_names\":[]}}";
-pub const skills_list_intro =
-    "Skill = conventions/instructions (SKILL.md). Use 'skills' operation=detail to view content, or file_read directly.\n\n";
 pub const skills_subresource_hint =
     "*(To view any sub-resource, call `skills` with `operation=\"detail\"` and `file_path=\"<relative-path>\"`)*\n\n";
 

@@ -1393,7 +1393,6 @@ fn executeSkillList(alloc: Allocator) ![]u8 {
 
     if (skills_mod.getSkills()) |skills| {
         try w.writeAll("## Skills (~/.mini/skills)\n\n");
-        try w.writeAll(prompts_mod.skills_list_intro);
         for (skills) |s| {
             try w.print("  📄 **{s}** — {s}\n  ↳ `{s}`\n", .{ s.name, s.description, s.path });
         }

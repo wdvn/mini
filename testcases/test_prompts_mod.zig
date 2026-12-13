@@ -23,16 +23,29 @@ test "prompts: modular subpackages and symbols are accessible" {
 
     // 2. Verify submodule declarations
     try testing.expect(prompts_mod.system.default_system_prompt.len > 0);
-    try testing.expect(prompts_mod.agent_messages.empty_response_advisory.len > 0);
-    try testing.expect(prompts_mod.agent_messages.pg_orbit_break_directive.len > 0);
+    try testing.expect(prompts_mod.agent_messages.incomplete_response_continuation.len > 0);
     try testing.expect(prompts_mod.agent_messages.codeact_js_error_header.len > 0);
 
     // 3. Verify backward-compatible re-exports on router
     try testing.expectEqualStrings(prompts_mod.system.default_system_prompt, prompts_mod.default_system_prompt);
-    try testing.expectEqualStrings(prompts_mod.agent_messages.empty_response_advisory, prompts_mod.empty_response_advisory);
-    try testing.expectEqualStrings(prompts_mod.agent_messages.pg_orbit_break_directive, prompts_mod.pg_orbit_break_directive);
+    try testing.expectEqualStrings(prompts_mod.agent_messages.incomplete_response_continuation, prompts_mod.incomplete_response_continuation);
     try testing.expectEqualStrings(prompts_mod.agent_messages.codeact_js_error_header, prompts_mod.codeact_js_error_header);
-    try testing.expectEqualStrings(prompts_mod.agent_messages.advisory_note_strong, prompts_mod.advisory_note_strong);
+
+    // 4. Verify removed Group 1/2/3 prompts are not exposed
+    try testing.expect(!@hasDecl(prompts_mod, "empty_response_advisory"));
+    try testing.expect(!@hasDecl(prompts_mod, "idle_stream_continuation"));
+    try testing.expect(!@hasDecl(prompts_mod, "deadline_stream_continuation"));
+    try testing.expect(!@hasDecl(prompts_mod, "pg_orbit_break_directive"));
+    try testing.expect(!@hasDecl(prompts_mod, "pg_advisory_header"));
+    try testing.expect(!@hasDecl(prompts_mod, "pg_default_nodes"));
+    try testing.expect(!@hasDecl(prompts_mod, "pg_default_edges"));
+    try testing.expect(!@hasDecl(prompts_mod, "advisory_note_strong"));
+    try testing.expect(!@hasDecl(prompts_mod, "memact_compaction_prompt"));
+    try testing.expect(!@hasDecl(prompts_mod, "legacy_compaction_prompt"));
+    try testing.expect(!@hasDecl(prompts_mod, "codeact_js_retry_prompt"));
+    try testing.expect(!@hasDecl(prompts_mod, "skills_list_intro"));
+    try testing.expect(!@hasDecl(prompts_mod, "stop_sequence_continuation"));
+    try testing.expect(!@hasDecl(prompts_mod, "explicit_stop_continuation"));
 }
 
 test "prompts: meta-knowledge includes Provider Adapters and JS Extensions" {
@@ -55,7 +68,7 @@ test "prompts: meta-knowledge includes Provider Adapters and JS Extensions" {
     try testing.expect(std.mem.indexOf(u8, sp, "mini.media") != null);
 }
 
-test "prompts: centralized framing, compaction, graph seeds and runtime markers re-export cleanly" {
+test "prompts: centralized framing, compaction and runtime markers re-export cleanly" {
     // System-prompt assembly framing belongs in prompts/system.zig and is re-exported by prompts_mod
     try testing.expectEqualStrings(prompts_mod.system.workspace_context_open, prompts_mod.workspace_context_open);
     try testing.expectEqualStrings(prompts_mod.system.agent_rules_wrapper_fmt, prompts_mod.agent_rules_wrapper_fmt);
@@ -73,6 +86,6 @@ test "prompts: centralized framing, compaction, graph seeds and runtime markers 
     try testing.expectEqualStrings(prompts_mod.agent_messages.codeact_output_header, prompts_mod.codeact_output_header);
     try testing.expectEqualStrings(prompts_mod.agent_messages.decisions_request_questions_json, prompts_mod.decisions_request_questions_json);
     try testing.expectEqualStrings(prompts_mod.agent_messages.system_event_envelope_fmt, prompts_mod.system_event_envelope_fmt);
-    try testing.expect(prompts_mod.pg_default_nodes.len == 10);
-    try testing.expect(prompts_mod.pg_default_edges.len == 7);
+    try testing.expectEqualStrings(prompts_mod.agent_messages.pg_context_header_fmt, prompts_mod.pg_context_header_fmt);
+    try testing.expectEqualStrings(prompts_mod.agent_messages.pg_task_reminder_fmt, prompts_mod.pg_task_reminder_fmt);
 }

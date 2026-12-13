@@ -1,11 +1,9 @@
 //! Step execution logic for AgentLoop.
 //!
 //! Decomposes single-step execution (executeStep) into focused, testable lifecycle phases:
-//! - GuidanceProgressContext: injects Procedural Graph & Plan progress
 //! - modulateReasoningEffort: dynamic thinking / reasoning effort selection
 //! - scanResponseContent: analyzes tokens, meaningful text, tool blocks
 //! - executeCodeActBlock: handles QuickJS evaluation, action loop trips, and output formatting
-//! - dispatchStopReason: dispatches end_turn, max_tokens, tool_use, stream_aborted, unknown
 
 const std = @import("std");
 const proto = @import("../protocol.zig");
@@ -26,66 +24,6 @@ const agent_loop_monitor = @import("loop_monitor.zig");
 const capabilities = @import("../../backends/capabilities.zig");
 
 pub const StepResult = proto.ActTransition;
-
-/// Manages ephemeral allocations and content blocks for Procedural Graph and Plan progress guidance.
-pub const GuidanceProgressContext = struct {
-    ephemeral_guidance: ?[]u8 = null,
-    ephemeral_blocks: ?[]proto.ContentBlock = null,
-    progress_text: ?[]u8 = null,
-    progress_blocks: ?[]proto.ContentBlock = null,
-
-    pub fn init() GuidanceProgressContext {
-        return .{};
-    }
-
-    pub fn deinit(self: *GuidanceProgressContext, alloc: std.mem.Allocator) void {
-        if (self.ephemeral_guidance) |g| alloc.free(g);
-        if (self.ephemeral_blocks) |b| alloc.free(b);
-        if (self.progress_text) |t| alloc.free(t);
-        if (self.progress_blocks) |b| alloc.free(b);
-        self.* = .{};
-    }
-
-    /// Injects Procedural Graph guidance blocks into the temporary input message list.
-    pub fn inject(
-        self: *GuidanceProgressContext,
-        loop: *AgentLoop,
-        act_id: usize,
-        temp_input_msgs: *std.ArrayListUnmanaged(proto.Message),
-    ) !void {
-        _ = act_id;
-        // Procedural Graph: Prepare ephemeral situational guidance block
-        {
-            if (loop.pg_store) |pg| {
-                if (loop.config.memact_pg_advisory) {
-                    const traj_slice: []const []const u8 = if (loop.turn_tool_trajectory.items.len > 0)
-                        loop.turn_tool_trajectory.items
-                    else
-                        loop.recent_tools.items;
-
-                    self.ephemeral_guidance = pg.serializeGuidance(
-                        loop.alloc,
-                        loop.last_executed_tool,
-                        traj_slice,
-                        loop.last_act_failed,
-                        loop.config.memact_pg_h,
-                        loop.current_user_request,
-                    ) catch null;
-
-                    if (self.ephemeral_guidance) |guidance_text| {
-                        const blocks = try loop.alloc.alloc(proto.ContentBlock, 1);
-                        blocks[0] = .{ .text = guidance_text };
-                        self.ephemeral_blocks = blocks;
-                        try temp_input_msgs.append(loop.alloc, .{
-                            .role = .user,
-                            .content = blocks,
-                        });
-                    }
-                }
-            }
-        }
-    }
-};
 
 /// PSEUDOCODE: Cap thinking budget at 85% of max_tokens so at least 15%
 /// headroom remains for the final answer / tool-call payload (same
@@ -462,8 +400,6 @@ fn handleCodeActScriptError(loop: *AgentLoop, res: ExecutionResult, dur_ms: u64)
     }
     if (loop.js_retry_count >= 3) {
         try err_buf.writeAll(prompts_mod.codeact_js_consecutive_errors_notice);
-    } else {
-        try err_buf.writeAll(prompts_mod.codeact_js_retry_prompt);
     }
 
     try loop.history.addUser(err_buf.list.items);
@@ -793,22 +729,21 @@ fn handleResponseRecovery(
             _ = try loop.history.addAssistantResponse(response);
         }
 
-        try loop.history.addSystemEventObservation(advisory);
+        // P0-B: when a thinking-only response was truncated at max_tokens, inject only
+        // the tail-hint observation when available so we do not emit duplicate
+        // <system-event> blocks back-to-back.
+        const thinking_tail = if (recovery_class == .thinking_only and gen_stop == .max_tokens)
+            buildThinkingTailHint(loop.alloc, response, 512)
+        else
+            null;
+        if (thinking_tail) |hint| {
+            defer loop.alloc.free(hint);
+            try loop.history.addSystemEventObservation(hint);
+        } else {
+            try loop.history.addSystemEventObservation(advisory);
+        }
         if (!utils.isSubagent()) {
             main.stderrPrint("\x1b[33m[agent] ⚠️ {s}\x1b[0m\n", .{advisory});
-        }
-
-        // P0-B: when a thinking-only response was truncated at max_tokens, append a
-        // short UTF-8-safe tail of the reasoning so the model resumes instead of
-        // re-deriving completed analysis. Only when there is no verification
-        // signature (a signature implies a complete thinking block we should not
-        // fragment) and when the tail is non-empty after trimming.
-        if (recovery_class == .thinking_only and gen_stop == .max_tokens) {
-            const thinking_tail = buildThinkingTailHint(loop.alloc, response, 512);
-            if (thinking_tail) |hint| {
-                defer loop.alloc.free(hint);
-                try loop.history.addSystemEventObservation(hint);
-            }
         }
 
         const backoff_s = responseRecoveryBackoffSeconds(recovery_class, loop.turn_recovery_attempts);
@@ -884,78 +819,6 @@ fn handleMaxTokensStop(
     return proto.ActTransition{ .next_act = {} };
 }
 
-fn handleToolUseStop(
-    loop: *AgentLoop,
-    act_id: usize,
-    input_msgs_count: usize,
-    tool_defs: []const proto.ToolDefinition,
-    response: *const proto.Response,
-    has_tool_use_blocks: bool,
-) !StepResult {
-    if (has_tool_use_blocks) {
-        const exec_summary = try loop.executeTools(act_id, response);
-        loop.last_act_exec_ms = exec_summary.total_dur_ms;
-        loop.logActDebug(act_id, input_msgs_count, tool_defs, response, null, .{
-            .exec_type = "tool_call",
-            .is_error = exec_summary.any_tool_err,
-            .duration_ms = exec_summary.total_dur_ms,
-        });
-        main.stderrPrint("\n", .{});
-        return .continue_loop;
-    }
-    loop.logActDebug(act_id, input_msgs_count, tool_defs, response, null, .{ .exec_type = "none" });
-    loop.last_turn_outcome = .stalled;
-    return .exit_stalled;
-}
-
-fn handleStreamAbortedStop(
-    loop: *AgentLoop,
-    act_id: usize,
-    input_msgs_count: usize,
-    tool_defs: []const proto.ToolDefinition,
-    response: *const proto.Response,
-) !StepResult {
-    const is_deadline = response.stream_deadline_exceeded;
-    loop.logActDebug(act_id, input_msgs_count, tool_defs, response, null, .{
-        .exec_type = if (is_deadline) "stream_deadline_exceeded" else "stream_idle_timeout",
-        .is_error = true,
-        .error_message = if (is_deadline) "stream aborted at wall-clock deadline" else "stream aborted by idle detector",
-    });
-    var has_tool_use = false;
-    for (response.content.items) |block| {
-        if (block == .tool_use) {
-            has_tool_use = true;
-            break;
-        }
-    }
-    if (has_tool_use) {
-        loop.last_act_failed = true;
-        const exec_summary = try loop.executeTools(act_id, response);
-        loop.last_act_exec_ms = exec_summary.total_dur_ms;
-        loop.logActDebug(act_id, input_msgs_count, tool_defs, response, null, .{
-            .exec_type = "tool_call",
-            .is_error = exec_summary.any_tool_err,
-            .duration_ms = exec_summary.total_dur_ms,
-        });
-        return .continue_loop;
-    }
-    if (response.content.items.len == 0) {
-        loop.last_act_failed = true;
-        main.stderrPrint("\n\x1b[33m[agent] ⚠️ Stream {s}, retrying...\x1b[0m\n", .{
-            if (is_deadline) "exceeded wall-clock deadline" else "stalled (idle watchdog)",
-        });
-        return error.LLMProviderUnavailable;
-    }
-    loop.last_act_failed = true;
-    main.stderrPrint("\n\x1b[33m[agent] ⚠️ Stream interrupted mid-response ({s}), requesting continuation...\x1b[0m\n", .{
-        if (is_deadline) "wall-clock deadline" else "idle watchdog",
-    });
-    try loop.closeOrphanedToolUses(response);
-    const note = if (is_deadline) prompts_mod.deadline_stream_continuation else prompts_mod.idle_stream_continuation;
-    try loop.history.addSystemEventObservation(note);
-    return .continue_loop;
-}
-
 fn checkContextExceededHttp(raw: []const u8) !void {
     const is_param_max_tokens = std.mem.indexOf(u8, raw, "\"param\":\"max_tokens\"") != null or
         std.mem.indexOf(u8, raw, "\"param\": \"max_tokens\"") != null or
@@ -1001,79 +864,6 @@ fn checkRoleCompatibilityHttp400(loop: *AgentLoop, raw: []const u8) ?StepResult 
     return null;
 }
 
-fn handleUnknownStopReason(
-    loop: *AgentLoop,
-    act_id: usize,
-    input_msgs_count: usize,
-    tool_defs: []const proto.ToolDefinition,
-    response: *const proto.Response,
-) !StepResult {
-    loop.logActDebug(act_id, input_msgs_count, tool_defs, response, null, .{
-        .exec_type = "error",
-        .is_error = true,
-        .error_message = response.raw_debug_info,
-    });
-    if (response.http_code >= 400) {
-        loop.setLastErrorContext(response.http_code, response.raw_debug_info);
-    }
-    if (response.http_code == 401 or response.http_code == 403) return error.LLMAuthenticationError;
-    if (response.http_code == 429) return error.LLMRateLimitExceeded;
-    if (response.http_code >= 500 and response.http_code < 600) return error.LLMProviderUnavailable;
-
-    if (response.http_code == 400 or response.http_code == 422) {
-        if (response.raw_debug_info) |raw| {
-            try checkContextExceededHttp(raw);
-            if (response.http_code == 400) {
-                if (checkRoleCompatibilityHttp400(loop, raw)) |step_res| {
-                    return step_res;
-                }
-            }
-        }
-    }
-
-    if (response.raw_debug_info) |raw| {
-        if (std.mem.indexOf(u8, raw, "rate_limit") != null) return error.LLMRateLimitExceeded;
-    }
-
-    if (main.ui_repl.current_renderer) |r| {
-        r.stopWaiting();
-        if (r.is_thinking) r.endThinking();
-        r.ensureNewline();
-    }
-    main.stderrPrint("[agent] Warning: unknown stop_reason (HTTP {d})\n", .{response.http_code});
-    AgentLoop.printRawBackendResponse(response.raw_debug_info, response.http_code);
-    loop.setLastErrorContext(response.http_code, response.raw_debug_info);
-    return error.UnknownStopReason;
-}
-
-/// Dispatches stop reasons (.end_turn, .max_tokens, .tool_use, .stream_aborted, .unknown)
-pub fn dispatchStopReason(
-    loop: *AgentLoop,
-    act_id: usize,
-    input_msgs_count: usize,
-    tool_defs: []const proto.ToolDefinition,
-    response: *const proto.Response,
-    has_tool_use_blocks: bool,
-) !StepResult {
-    switch (response.stop_reason) {
-        .end_turn => {
-            if (loop.last_response_validity == .thinking_only or
-                loop.last_response_validity == .whitespace_only or
-                loop.last_response_validity == .empty)
-            {
-                return handleResponseRecovery(loop, act_id, input_msgs_count, tool_defs, response, loop.last_response_validity, loop.last_generation_stop, loop.act_history_checkpoint);
-            }
-            return handleEndTurnStop(loop, act_id, input_msgs_count, tool_defs, response);
-        },
-        .missing_terminal_event => return handleResponseRecovery(loop, act_id, input_msgs_count, tool_defs, response, loop.last_response_validity, loop.last_generation_stop, loop.act_history_checkpoint),
-        .stop_sequence => return handleResponseRecovery(loop, act_id, input_msgs_count, tool_defs, response, .partial_text, loop.last_generation_stop, loop.act_history_checkpoint),
-        .max_tokens => return handleMaxTokensStop(loop, act_id, input_msgs_count, tool_defs, response),
-        .tool_use => return handleToolUseStop(loop, act_id, input_msgs_count, tool_defs, response, has_tool_use_blocks),
-        .stream_aborted => return handleStreamAbortedStop(loop, act_id, input_msgs_count, tool_defs, response),
-        .content_filter, .provider_error, .unknown => return handleUnknownStopReason(loop, act_id, input_msgs_count, tool_defs, response),
-    }
-}
-
 fn renderStepHeader(self: *AgentLoop, act_id: usize) !void {
     if (signals.isInterrupted()) return error.Interrupted;
 
@@ -1094,7 +884,7 @@ fn prepareStepInputMessages(
     act_id: usize,
     temp_msgs: *std.ArrayListUnmanaged(proto.Message),
     input_msgs_count: *usize,
-) !GuidanceProgressContext {
+) !void {
     // Layer 1 clearing runs BEFORE the sanitizers and before the request is
     // built: it rewrites tool-result content in place, so doing it after
     // `input_msgs_count` is captured would leave the count stale and doing it
@@ -1114,10 +904,7 @@ fn prepareStepInputMessages(
     const input_msgs = self.history.messages()[0..input_msgs_count.*];
     try temp_msgs.appendSlice(self.alloc, input_msgs);
 
-    var guidance_ctx = GuidanceProgressContext.init();
-    try guidance_ctx.inject(self, act_id, temp_msgs);
     modulateReasoningEffort(self, act_id);
-    return guidance_ctx;
 }
 
 fn extractAssistantText(alloc: std.mem.Allocator, response: *const proto.Response) ?[]u8 {
@@ -1197,8 +984,7 @@ pub fn executeStep(
     var temp_input_msgs = std.ArrayListUnmanaged(proto.Message).empty;
     defer temp_input_msgs.deinit(self.alloc);
 
-    var guidance_ctx = try prepareStepInputMessages(self, act_id, &temp_input_msgs, &input_msgs_count);
-    defer guidance_ctx.deinit(self.alloc);
+    try prepareStepInputMessages(self, act_id, &temp_input_msgs, &input_msgs_count);
 
     // Step-scoped subagent dispatch + two-stage review gate.
     const gen_start_ms = utils.milliTimestamp();
@@ -1356,7 +1142,7 @@ pub fn executeStep(
                 // PSEUDOCODE:
                 // 1. Keep partial text in history for a safe resume boundary.
                 // 2. Bound controlled continuations and stall on repeated boundaries.
-                try self.history.addUser(prompts_mod.stop_sequence_continuation);
+                try self.history.addUser(prompts_mod.incomplete_response_continuation);
                 const transition = stopSequenceContinuation(&self.stop_sequence_continues);
                 if (transition == .stall) {
                     self.last_step_outcome = .continuation_requested;
@@ -1364,7 +1150,7 @@ pub fn executeStep(
                 }
                 return transition;
             }
-            try self.history.addUser(prompts_mod.explicit_stop_continuation);
+            try self.history.addUser(prompts_mod.incomplete_response_continuation);
             return proto.ActTransition{ .next_act = {} };
         },
         .deliver_final_answer => {

@@ -14,10 +14,7 @@ const RelationType = graph_mod.RelationType;
 const NodeType = graph_mod.NodeType;
 const EdgeAttributes = graph_mod.EdgeAttributes;
 const EdgeRecord = graph_mod.EdgeRecord;
-const NeighborhoodResult = graph_mod.NeighborhoodResult;
-const traverseNeighborhood = graph_mod.traverseNeighborhood;
 const repairCycles = graph_mod.repairCycles;
-const checkTerminalReachability = graph_mod.checkTerminalReachability;
 const applyEventJson = graph_mod.applyEventJson;
 const utils = @import("../utils.zig");
 const prompts_mod = @import("../prompts.zig");
@@ -136,27 +133,56 @@ pub const PGraphStore = struct {
         try file.writePositionalAll(io, write_buf, end_offset);
     }
 
+    const default_tool_names = [_][]const u8{
+        "bash",
+        "file_read",
+        "file_write",
+        "file_edit",
+        "multi_file_edit",
+        "glob",
+        "grep",
+        "list_dir",
+        "session_diagnostics",
+        "subagent",
+    };
+
+    const DefaultEdgeSeed = struct {
+        src: []const u8,
+        rel: []const u8,
+        dst: []const u8,
+    };
+
+    const default_edge_seeds = [_]DefaultEdgeSeed{
+        .{ .src = "grep", .rel = "LEADS_TO", .dst = "file_read" },
+        .{ .src = "glob", .rel = "LEADS_TO", .dst = "file_read" },
+        .{ .src = "file_edit", .rel = "LEADS_TO", .dst = "bash" },
+        .{ .src = "multi_file_edit", .rel = "LEADS_TO", .dst = "bash" },
+        .{ .src = "file_write", .rel = "LEADS_TO", .dst = "bash" },
+        .{ .src = "bash", .rel = "TRIGGERS", .dst = "grep" },
+        .{ .src = "bash", .rel = "TRIGGERS", .dst = "session_diagnostics" },
+    };
+
     fn seedDefaultNodes(self: *PGraphStore, io: std.Io) !void {
-        // PSEUDOCODE: Append default core tool nodes to graph.
-        for (prompts_mod.pg_default_nodes) |dn| {
+        // PSEUDOCODE: Append default core tool nodes structurally without behavioral rules.
+        for (default_tool_names) |name| {
             const nid = try self.nextId("pgn");
             defer self.alloc.free(nid);
             const line = try std.fmt.allocPrint(self.alloc,
-                \\{{"ev":"add_node","id":"{s}","node":{{"name":"{s}","type":"tool_action","desc":"{s}"}}}}
-            , .{ nid, dn.name, dn.desc });
+                \\{{"ev":"add_node","id":"{s}","node":{{"name":"{s}","type":"tool_action"}}}}
+            , .{ nid, name });
             defer self.alloc.free(line);
             try self.appendEvent(io, line);
         }
     }
 
     fn seedDefaultEdges(self: *PGraphStore, io: std.Io) !void {
-        // PSEUDOCODE: Append default procedural transitions to graph.
-        for (prompts_mod.pg_default_edges) |de| {
+        // PSEUDOCODE: Append default procedural edge topology without behavioral rules.
+        for (default_edge_seeds) |de| {
             const eid = try self.nextId("pge");
             defer self.alloc.free(eid);
             const line = try std.fmt.allocPrint(self.alloc,
-                \\{{"ev":"add_edge","id":"{s}","edge":{{"src":"{s}","rel":"{s}","dst":"{s}","condition":"{s}","guidance":"{s}","pitfalls":"{s}"}}}}
-            , .{ eid, de.src, de.rel, de.dst, de.cond, de.guid, de.pitfalls });
+                \\{{"ev":"add_edge","id":"{s}","edge":{{"src":"{s}","rel":"{s}","dst":"{s}"}}}}
+            , .{ eid, de.src, de.rel, de.dst });
             defer self.alloc.free(line);
             try self.appendEvent(io, line);
         }
@@ -269,213 +295,10 @@ pub const PGraphStore = struct {
         return false;
     }
 
-    /// 3D functional domains for procedural state space navigation.
-    pub const ToolDomain3D = enum {
-        explore,
-        mutate,
-        verify,
-        meta,
-
-        pub fn fromToolName(name: []const u8) ToolDomain3D {
-            if (std.mem.eql(u8, name, "file_edit") or
-                std.mem.eql(u8, name, "multi_file_edit") or
-                std.mem.eql(u8, name, "file_write"))
-            {
-                return .mutate;
-            }
-            if (std.mem.eql(u8, name, "subagent") or
-                std.mem.eql(u8, name, "codeact") or
-                std.mem.eql(u8, name, "batch_subagent"))
-            {
-                return .meta;
-            }
-            if (std.mem.eql(u8, name, "bash") or
-                std.mem.eql(u8, name, "http"))
-            {
-                return .verify;
-            }
-            // Explicit explore tools
-            if (std.mem.eql(u8, name, "grep") or
-                std.mem.eql(u8, name, "glob") or
-                std.mem.eql(u8, name, "list_dir") or
-                std.mem.eql(u8, name, "session_diagnostics") or
-                std.mem.eql(u8, name, "file_read") or
-                std.mem.eql(u8, name, "artifact") or
-                std.mem.eql(u8, name, "image_attach"))
-            {
-                return .explore;
-            }
-            return .explore;
-        }
-
-        pub fn label(self: ToolDomain3D) []const u8 {
-            return switch (self) {
-                .explore => "EXPLORE",
-                .mutate => "MUTATE",
-                .verify => "VERIFY",
-                .meta => "META",
-            };
-        }
-    };
-
-    pub const OrbitInfo = struct {
-        period: usize,
-        revolutions: usize,
-        orbit_nodes: []const []const u8,
-    };
-
-    fn isCycleNodesDistinct(cycle: []const []const u8) bool {
-        for (cycle, 0..) |n1, a| {
-            for (cycle[a + 1 ..]) |n2| {
-                if (std.mem.eql(u8, n1, n2)) return false;
-            }
-        }
-        return true;
-    }
-
-    fn hasMutationNode(cycle: []const []const u8) bool {
-        for (cycle) |node_name| {
-            if (ToolDomain3D.fromToolName(node_name) == .mutate) return true;
-        }
-        return false;
-    }
-
-    fn countMultiRevolutions(trajectory: []const []const u8, p: usize) usize {
-        var revs: usize = 2;
-        var offset: usize = 3 * p;
-        while (trajectory.len >= offset) : (offset += p) {
-            var rev_match = true;
-            var j: usize = 0;
-            while (j < p) : (j += 1) {
-                if (!std.mem.eql(u8, trajectory[trajectory.len - p + j], trajectory[trajectory.len - offset + j])) {
-                    rev_match = false;
-                    break;
-                }
-            }
-            if (rev_match) revs += 1 else break;
-        }
-        return revs;
-    }
-
-    fn checkMultiRevolutionOrbit(trajectory: []const []const u8) ?OrbitInfo {
-        var p: usize = 2;
-        while (p <= 5) : (p += 1) {
-            if (trajectory.len < 2 * p) continue;
-            var matches = true;
-            var i: usize = 0;
-            while (i < p) : (i += 1) {
-                const idx1 = trajectory.len - p + i;
-                const idx2 = trajectory.len - 2 * p + i;
-                if (!std.mem.eql(u8, trajectory[idx1], trajectory[idx2])) {
-                    matches = false;
-                    break;
-                }
-            }
-            if (!matches) continue;
-            const cycle = trajectory[trajectory.len - p .. trajectory.len];
-            if (!isCycleNodesDistinct(cycle) or hasMutationNode(cycle)) continue;
-
-            return OrbitInfo{
-                .period = p,
-                .revolutions = countMultiRevolutions(trajectory, p),
-                .orbit_nodes = cycle,
-            };
-        }
-        return null;
-    }
-
-    fn checkFirstClosureOrbit(trajectory: []const []const u8, active_tool: []const u8) ?OrbitInfo {
-        var p: usize = 2;
-        while (p <= 5) : (p += 1) {
-            if (trajectory.len < p + 1) continue;
-            const head = trajectory[trajectory.len - 1];
-            const tail = trajectory[trajectory.len - 1 - p];
-            if (std.mem.eql(u8, head, tail) and std.mem.eql(u8, head, active_tool)) {
-                const cycle = trajectory[trajectory.len - 1 - p .. trajectory.len - 1];
-                if (!isCycleNodesDistinct(cycle) or hasMutationNode(cycle)) continue;
-
-                return OrbitInfo{
-                    .period = p,
-                    .revolutions = 1,
-                    .orbit_nodes = cycle,
-                };
-            }
-        }
-        return null;
-    }
-
-    /// Detects whether the trajectory exhibits signs of orbiting in 3D procedural space.
-    /// An orbit is a repeating closed cycle of length P in [2, 5] with zero code mutation (ΔZ = 0).
-    pub fn detectTrajectoryOrbit(trajectory: []const []const u8, current_tool: ?[]const u8) ?OrbitInfo {
-        // PSEUDOCODE:
-        // 1. Guard against short trajectory (< 2).
-        // 2. Check for multi-revolution periodic repeating patterns.
-        // 3. Check for first closure of orbit with zero mutation.
-        if (trajectory.len < 2) return null;
-        if (checkMultiRevolutionOrbit(trajectory)) |info| return info;
-        const active_tool = current_tool orelse trajectory[trajectory.len - 1];
-        return checkFirstClosureOrbit(trajectory, active_tool);
-    }
-
     fn isObservationalOrGeneric(name: []const u8) bool {
         return std.mem.eql(u8, name, "bash") or
             std.mem.eql(u8, name, "file_read") or
             std.mem.eql(u8, name, "session_diagnostics");
-    }
-
-    /// Extract h-hop neighborhood subgraph guidance formatted as markdown.
-    /// If an orbit is detected in 3D procedural space, produces a
-    /// Checkpoint & Recap block instead of cyclic forward step suggestions.
-    /// `user_request` is the original task prompt — injected to keep the model anchored
-    /// to its goal rather than drifting into generic exploration.
-    fn formatOrbitCheckpoint(
-        self: *PGraphStore,
-        alloc: Allocator,
-        act_str: []const u8,
-        orbit: OrbitInfo,
-        user_request: ?[]const u8,
-    ) ![]u8 {
-        var bw = utils.BufWriter.init(alloc);
-        errdefer bw.deinit();
-
-        try bw.writeAll(prompts_mod.pg_orbit_header);
-        try bw.writeAll(prompts_mod.pg_orbit_waypoint_prefix);
-        for (orbit.orbit_nodes) |on| {
-            try bw.print("`{s}` → ", .{on});
-        }
-        try bw.print(prompts_mod.pg_orbit_waypoint_tail_fmt, .{ act_str, orbit.period, orbit.revolutions });
-
-        try bw.writeAll(prompts_mod.pg_orbit_recap_header);
-        for (orbit.orbit_nodes) |on| {
-            const dom = ToolDomain3D.fromToolName(on);
-            const desc = if (self.matchNode(on)) |nid| self.graph.nodes.items[nid].desc else "";
-            try bw.print("- `{s}` [{s}]: {s}\n", .{ on, dom.label(), desc });
-        }
-
-        try bw.writeAll(prompts_mod.pg_orbit_nav_checkpoint_header);
-        try bw.print(prompts_mod.pg_orbit_nav_checkpoint_fmt, .{act_str});
-
-        try bw.writeAll(prompts_mod.pg_orbit_directive_header);
-        try bw.writeAll(prompts_mod.pg_orbit_break_directive);
-
-        if (user_request) |req| {
-            const trunc = if (req.len > 180) req[0..180] ++ "..." else req;
-            try bw.print(prompts_mod.pg_orbit_task_fmt, .{trunc});
-        }
-
-        try bw.writeAll(prompts_mod.pg_orbit_must_list);
-
-        return try bw.toOwnedSlice();
-    }
-
-    fn isEdgeSuppressed(self: *PGraphStore, edge: EdgeRecord, start_node_id: usize, recent_actions: []const []const u8) bool {
-        if (!edge.is_active or edge.src == edge.dst) return true;
-        for (recent_actions) |ra| {
-            if (self.matchNode(ra)) |ra_id| {
-                if (ra_id == edge.dst or (edge.src != start_node_id and ra_id == edge.src)) return true;
-            }
-        }
-        return false;
     }
 
     fn formatSuggestedEdge(self: *PGraphStore, bw: *utils.BufWriter, edge: EdgeRecord) !void {
@@ -491,88 +314,6 @@ pub const PGraphStore = struct {
         if (edge.attr.pitfalls) |pit| {
             if (pit.len > 0) try bw.print("  - Pitfalls: {s}\n", .{pit});
         }
-    }
-
-    fn formatNeighborhoodAdvisory(
-        self: *PGraphStore,
-        alloc: Allocator,
-        start_node_id: usize,
-        neighborhood: NeighborhoodResult,
-        recent_actions: []const []const u8,
-        last_failed: bool,
-        user_request: ?[]const u8,
-        max_hops: u32,
-    ) !?[]u8 {
-        var bw = utils.BufWriter.init(alloc);
-        errdefer bw.deinit();
-
-        try bw.writeAll(prompts_mod.pg_advisory_header);
-        if (last_failed) {
-            try bw.writeAll(prompts_mod.pg_advisory_failure_notice);
-        }
-        const current_node_name = self.graph.nodes.items[start_node_id].name;
-        try bw.print(prompts_mod.pg_advisory_pattern_header_fmt, .{ current_node_name, max_hops });
-
-        var printed_edges: usize = 0;
-        for (neighborhood.edges) |eid| {
-            if (eid >= self.graph.edges.items.len) continue;
-            const edge = self.graph.edges.items[eid];
-            if (self.isEdgeSuppressed(edge, start_node_id, recent_actions)) continue;
-            try self.formatSuggestedEdge(&bw, edge);
-            printed_edges += 1;
-        }
-
-        if (printed_edges == 0) {
-            if (!last_failed) {
-                bw.deinit();
-                return null;
-            }
-            try bw.writeAll(prompts_mod.pg_no_recovery_note);
-            return try bw.toOwnedSlice();
-        }
-
-        try bw.writeAll(prompts_mod.advisory_note_strong ++ "\n");
-        if (user_request) |req| {
-            const trunc = if (req.len > 200) req[0..200] ++ "..." else req;
-            try bw.print(prompts_mod.pg_task_reminder_fmt, .{trunc});
-        }
-        return try bw.toOwnedSlice();
-    }
-
-    /// Extract h-hop neighborhood subgraph guidance formatted as markdown.
-    /// If an orbit is detected in 3D procedural space, produces a
-    /// Checkpoint & Recap block instead of cyclic forward step suggestions.
-    /// `user_request` is the original task prompt — injected to keep the model anchored
-    /// to its goal rather than drifting into generic exploration.
-    pub fn serializeGuidance(
-        self: *PGraphStore,
-        alloc: Allocator,
-        last_action: ?[]const u8,
-        recent_actions: []const []const u8,
-        last_failed: bool,
-        max_hops: u32,
-        user_request: ?[]const u8,
-    ) !?[]u8 {
-        const act_str = last_action orelse return null;
-        const start_node_id = self.matchNode(act_str) orelse return null;
-
-        if (detectTrajectoryOrbit(recent_actions, act_str)) |orbit| {
-            return try self.formatOrbitCheckpoint(alloc, act_str, orbit, user_request);
-        }
-
-        const out_edges = if (start_node_id < self.graph.out_adj.items.len) self.graph.out_adj.items[start_node_id].items else &.{};
-        var active_out_count: usize = 0;
-        for (out_edges) |eid| {
-            if (eid < self.graph.edges.items.len and self.graph.edges.items[eid].is_active) {
-                active_out_count += 1;
-            }
-        }
-        if (active_out_count == 0 and !last_failed) return null;
-
-        var neighborhood = try traverseNeighborhood(&self.graph, start_node_id, max_hops, alloc);
-        defer neighborhood.deinit(alloc);
-
-        return try self.formatNeighborhoodAdvisory(alloc, start_node_id, neighborhood, recent_actions, last_failed, user_request, max_hops);
     }
 
     fn hasActiveEdge(graph: *const Graph, src_id: usize, dst_id: usize) bool {
@@ -593,8 +334,8 @@ pub const PGraphStore = struct {
         defer self.alloc.free(eid);
 
         const line = try std.fmt.allocPrint(self.alloc,
-            \\{{"ev":"add_edge","id":"{s}","edge":{{"src":"{s}","rel":"LEADS_TO","dst":"{s}","guidance":"{s}","condition":"{s}"}}}}
-        , .{ eid, src_name, dst_name, prompts_mod.pg_promoted_edge_guidance, prompts_mod.pg_promoted_edge_condition });
+            \\{{"ev":"add_edge","id":"{s}","edge":{{"src":"{s}","rel":"LEADS_TO","dst":"{s}"}}}}
+        , .{ eid, src_name, dst_name });
         defer self.alloc.free(line);
 
         try self.appendEvent(io, line);

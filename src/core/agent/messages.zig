@@ -127,10 +127,10 @@ pub const recovery_advisory_missing_terminal =
     "The model response stream terminated unexpectedly without a terminal event. Please resume and provide the complete tool call or response.";
 
 pub const recovery_advisory_stream_aborted =
-    "[System] The previous response stream was interrupted before completion. Do NOT repeat the exact same oversized generation unchanged — choose one of: (1) SPLIT into a smaller, faster step/tool call, (2) BACKGROUND long-running work, or (3) PIVOT to a more concise approach.";
+    "[System] The previous response stream was interrupted before completion. Do NOT repeat the exact same oversized generation unchanged — SPLIT into a smaller, faster step/tool call.";
 
 pub const recovery_advisory_stream_deadline =
-    "[System] The previous response stream exceeded the maximum wall-clock generation deadline (not an idle timeout). Retrying the same long generation will hit the cap again — choose one of: (1) SPLIT into smaller incremental steps, (2) BACKGROUND long work, or (3) PIVOT to a shorter response or tool call.";
+    "[System] The previous response stream exceeded the maximum wall-clock generation deadline (not an idle timeout). Retrying the same long generation will hit the cap again — choose one of: (1) SPLIT into smaller incremental steps, (2) PIVOT to a shorter response or tool call.";
 
 pub const recovery_advisory_malformed_tool_call =
     "Your previous tool call was malformed (invalid JSON arguments or an empty tool name) and could not be executed. Re-emit exactly ONE well-formed tool call with valid JSON-object arguments. Do not include the malformed block.";

@@ -278,6 +278,10 @@ pub const AcpServer = struct {
             return;
         };
 
+        // setSessionId() copies the value: `session_id` is a slice into the
+        // JSON-RPC params buffer that handleMessage frees on return, so the
+        // previous store-by-reference leaked a dangling global read later
+        // from turn workers (segfault in offload defaultOffloadDir).
         if (self.current_session_id) |old| self.alloc.free(old);
         self.current_session_id = try self.alloc.dupe(u8, session_id);
         artifacts_mod.setSessionId(session_id);

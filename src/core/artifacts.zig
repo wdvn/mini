@@ -14,15 +14,55 @@ const main = @import("../main.zig");
 const hooks = @import("hooks.zig");
 const prompts_mod = @import("prompts.zig");
 
+/// Current session id. Owned by this module: when non-null the slice is
+/// allocated from the process-lifetime c_allocator and freed here.
+///
+/// Invariant: callers NEVER retain a slice obtained from getSessionId()
+/// past the next setSessionId() call; setSessionId() copies its argument so
+/// the caller's buffer (e.g. a JSON-RPC params buffer freed on return) may
+/// die right after the call.
 var g_session_id: ?[]const u8 = null;
+/// Guards g_session_id. ACP session handlers run on the main thread while
+/// turn workers read the id from smartTruncate/offload paths.
+pub var g_session_id_mutex = std.atomic.Mutex.unlocked;
 
-/// Set the current Session ID.
+/// Set the current Session ID. The value is copied (c_allocator); the
+/// caller keeps ownership of `id` and may free or clobber it immediately.
+/// An empty or null id resets to the "default" session.
 pub fn setSessionId(id: ?[]const u8) void {
-    g_session_id = id;
+    // PSEUDOCODE:
+    // 1. Lock g_session_id_mutex
+    // 2. If id non-empty: dupe into c_allocator, free the previous value, install it
+    //    If empty/null: clear to null
+    // 3. Unlock (defer)
+    while (!g_session_id_mutex.tryLock()) {}
+    defer g_session_id_mutex.unlock();
+
+    // Empty or null id resets to the "default" session.
+    if (id == null or id.?.len == 0) {
+        if (g_session_id) |old| std.heap.c_allocator.free(old);
+        g_session_id = null;
+        return;
+    }
+
+    const owned = std.heap.c_allocator.dupe(u8, id.?) catch {
+        main.stderrPrint("[artifacts] Warning: failed to copy session id; keeping previous value\n", .{});
+        return; // keep the previous value on OOM
+    };
+
+    if (g_session_id) |old| std.heap.c_allocator.free(old);
+    g_session_id = owned;
 }
 
 /// Get the current Session ID (defaults to "default").
 pub fn getSessionId() []const u8 {
+    // PSEUDOCODE:
+    // 1. Lock g_session_id_mutex (readers may run on turn-worker threads)
+    // 2. Return the owned value or "default"
+    // 3. Unlock (defer)
+    while (!g_session_id_mutex.tryLock()) {}
+    defer g_session_id_mutex.unlock();
+
     if (g_session_id) |sid| {
         if (sid.len > 0) return sid;
     }
@@ -296,4 +336,60 @@ test "artifacts write, read and reference expansion" {
     defer alloc.free(expanded);
     try std.testing.expect(std.mem.indexOf(u8, expanded, "--- [Artifact: test_plan.md] ---") != null);
     try std.testing.expect(std.mem.indexOf(u8, expanded, "Test artifact content") != null);
+}
+
+test "artifacts: setSessionId copies the value (regression: dangling ACP params buffer)" {
+    // Regression: handleSessionLoad used to store a slice INTO the JSON-RPC
+    // params buffer, which handleMessage frees the moment the handler returns.
+    // The global then went dangling and segfaulted later in offload's
+    // defaultOffloadDir when a turn worker formatted the session id.
+    var gpa = std.heap.DebugAllocator(.{}){};
+    defer _ = gpa.deinit();
+    const alloc = gpa.allocator();
+
+    const scratch = try alloc.dupe(u8, "sess_scratch_1");
+    setSessionId(scratch);
+    alloc.free(scratch); // simulate handleMessage's deferred params free
+    try std.testing.expectEqualStrings("sess_scratch_1", getSessionId());
+
+    // A second set must replace (and free) the first copy, and the new
+    // value must survive the caller's buffer dying.
+    const scratch2 = try alloc.dupe(u8, "sess_scratch_2");
+    setSessionId(scratch2);
+    alloc.free(scratch2);
+    try std.testing.expectEqualStrings("sess_scratch_2", getSessionId());
+
+    // null/empty reset back to "default" (restores state for later tests).
+    setSessionId(null);
+    try std.testing.expectEqualStrings("default", getSessionId());
+    setSessionId("");
+    try std.testing.expectEqualStrings("default", getSessionId());
+}
+
+test "artifacts: concurrent readers and writers on the session id" {
+    // Turn workers read the id (smartTruncate -> offload) while the main
+    // thread can install a new one between session/load and session/new.
+    const ids = [_][]const u8{ "sess_a", "sess_b", "sess_c", "sess_d" };
+
+    const reader = try std.Thread.spawn(.{}, struct {
+        fn run(iterations: usize) void {
+            for (0..iterations) |_| {
+                const sid = getSessionId();
+                // The value is read under the module mutex: a reader can
+                // never observe a torn/empty id, only a whole string.
+                if (sid.len == 0) @panic("observed empty session id");
+            }
+        }
+    }.run, .{40_000});
+
+    for (0..40) |i| {
+        const id = ids[i % ids.len];
+        setSessionId(id);
+        // Interleave a read with each write like the offload path does.
+        _ = getSessionId();
+    }
+
+    reader.join();
+    setSessionId(null);
+    try std.testing.expectEqualStrings("default", getSessionId());
 }

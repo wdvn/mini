@@ -272,6 +272,11 @@ pub fn shrinkOversizedToolResultsWithOffload(
 
 /// Default maximum number of `.image` blocks kept in live history across acts.
 pub const DEFAULT_MAX_HISTORY_IMAGES: usize = 3;
+/// Hysteresis headroom above `max_keep` before batch-pruning triggers.
+/// Avoids pruning 1 image per turn and thrashing the LLM prompt prefix cache.
+pub const DEFAULT_IMAGE_PRUNE_HYSTERESIS: usize = 3;
+/// Safety byte cap across all live history image base64 payloads.
+pub const DEFAULT_IMAGE_PRUNE_MAX_BYTES: usize = 12 * 1024 * 1024;
 
 pub const ImagePruneReport = struct {
     omitted: usize,
@@ -358,6 +363,42 @@ fn extractAttachedImagePath(blocks: []const proto.ContentBlock, image_ordinal: u
         }
     }
     return last_path;
+}
+
+/// Hysteresis wrapper around `pruneOldImages` to prevent per-turn prompt-cache
+/// thrashing and repeated full `history.jsonl` snapshot rewrites.
+///
+/// Leaves history untouched until total image count exceeds `trigger_above` OR
+/// total image payload bytes exceed `max_bytes` (when non-zero); when triggered,
+/// batch-evicts oldest seen images down to `max_keep` in one pass.
+pub fn pruneOldImagesWithTrigger(self: *History, trigger_above: usize, max_keep: usize, max_bytes: usize) ImagePruneReport {
+    // PSEUDOCODE:
+    // 1. Count total_images and sum total_bytes across all .image and .tool_result.images blocks.
+    // 2. If total_images <= trigger_above and (max_bytes == 0 or total_bytes <= max_bytes), return no-op.
+    // 3. Otherwise delegate to pruneOldImages(self, max_keep) to batch-evict down to max_keep.
+    var total_images: usize = 0;
+    var total_bytes: usize = 0;
+    for (self.msgs.items) |msg| {
+        for (msg.content) |b| {
+            switch (b) {
+                .image => |img| {
+                    total_images += 1;
+                    total_bytes += img.data.len;
+                },
+                .tool_result => |tr| {
+                    for (tr.images) |img| {
+                        total_images += 1;
+                        total_bytes += img.data.len;
+                    }
+                },
+                else => {},
+            }
+        }
+    }
+    const over_count = total_images > trigger_above;
+    const over_bytes = max_bytes > 0 and total_bytes > max_bytes;
+    if (!over_count and !over_bytes) return .{ .omitted = 0, .bytes_freed = 0 };
+    return pruneOldImages(self, max_keep);
 }
 
 /// Replace oldest already-seen `.image` blocks (both top-level `.image` and
@@ -825,4 +866,39 @@ test "pruneOldImages prunes tool_result.images partially and fully and protects 
     // Trailing unseen image remains intact.
     const tr3 = h.msgs.items[7].content[0].tool_result;
     try testing.expectEqual(@as(usize, 1), tr3.images.len);
+}
+
+test "pruneOldImagesWithTrigger batches eviction via hysteresis and respects max_bytes" {
+    const alloc = testing.allocator;
+    var h = History.init(alloc);
+    defer h.deinit();
+
+    // Add 6 seen images (100 bytes each): stays <= trigger_above (6) and <= max_bytes (12MB).
+    var i: usize = 0;
+    while (i < 6) : (i += 1) {
+        try addAttachedImageTurn(alloc, &h, "tid", "/tmp/img.png", "image/png", 100);
+        try h.addAssistantText("ok");
+        if (i >= 3) {
+            const rep = pruneOldImagesWithTrigger(&h, 6, 3, DEFAULT_IMAGE_PRUNE_MAX_BYTES);
+            try testing.expectEqual(@as(usize, 0), rep.omitted);
+        }
+    }
+
+    // 7th seen image exceeds trigger_above (6): batch-prunes 4 down to keep 3.
+    try addAttachedImageTurn(alloc, &h, "tid7", "/tmp/img7.png", "image/png", 100);
+    try h.addAssistantText("ok");
+    const batch_rep = pruneOldImagesWithTrigger(&h, 6, 3, DEFAULT_IMAGE_PRUNE_MAX_BYTES);
+    try testing.expectEqual(@as(usize, 4), batch_rep.omitted);
+    try testing.expectEqual(@as(usize, 400), batch_rep.bytes_freed);
+
+    // Byte cap triggers even when count <= trigger_above.
+    var h2 = History.init(alloc);
+    defer h2.deinit();
+    try addAttachedImageTurn(alloc, &h2, "big1", "/tmp/huge1.png", "image/png", 400);
+    try h2.addAssistantText("ok");
+    try addAttachedImageTurn(alloc, &h2, "big2", "/tmp/huge2.png", "image/png", 400);
+    try h2.addAssistantText("ok");
+    const byte_rep = pruneOldImagesWithTrigger(&h2, 6, 1, 500);
+    try testing.expectEqual(@as(usize, 1), byte_rep.omitted);
+    try testing.expectEqual(@as(usize, 400), byte_rep.bytes_freed);
 }

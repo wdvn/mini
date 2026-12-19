@@ -2417,7 +2417,13 @@ pub const AgentLoop = struct {
             }
             break :blk history_mod.microcompact.DEFAULT_MAX_HISTORY_IMAGES;
         };
-        const report = history_mod.microcompact.pruneOldImages(&self.history, max_keep);
+        const trigger_above = if (max_keep == 0) 0 else max_keep + history_mod.microcompact.DEFAULT_IMAGE_PRUNE_HYSTERESIS;
+        const report = history_mod.microcompact.pruneOldImagesWithTrigger(
+            &self.history,
+            trigger_above,
+            max_keep,
+            history_mod.microcompact.DEFAULT_IMAGE_PRUNE_MAX_BYTES,
+        );
         if (report.omitted == 0) return;
 
         if (self.journal) |*j| {

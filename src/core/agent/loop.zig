@@ -49,6 +49,7 @@ const bm25_mod = @import("../memact/bm25.zig");
 const policy_mod = @import("../memact/policy.zig");
 const snapshot_mod = @import("../snapshot.zig");
 const cas_mod = @import("../cas.zig");
+const offload_mod = @import("../offload.zig");
 const prompts_mod = @import("../prompts.zig");
 pub const journal_mod = @import("../journal.zig");
 pub const task_manager_mod = @import("../task/manager.zig");
@@ -372,6 +373,20 @@ pub const AgentLoop = struct {
     read_skills: std.ArrayListUnmanaged([]u8) = .empty,
     /// Action Loop Guard: tool signatures executed in current turn.
     turn_tool_records: std.ArrayListUnmanaged(ToolCallRecord) = .empty,
+    /// Loop guard per-turn command repeat counters (issue #117 §6).
+    turn_cmd_counts: std.ArrayListUnmanaged(agent_loop_monitor.CmdCount) = .empty,
+    turn_total_tool_calls: usize = 0,
+    turn_readonly_tool_calls: usize = 0,
+    turn_write_tool_calls: usize = 0,
+    turn_readonly_warned: bool = false,
+    turn_write_warned: bool = false,
+    turn_compactions: usize = 0,
+    turn_compaction_warned: bool = false,
+    /// Active act ordinal (updated at `main.beginAct`), used by tools like `compress_done`.
+    current_act_id: usize = 0,
+    /// Per-act HTTP 400 overflow retry guards (at most 1 Layer 3 retry + 1 fallback).
+    overflow_compacted_this_act: bool = false,
+    overflow_fallback_this_act: bool = false,
     /// Hard dedupe cache: recent read-only tool results served on exact repeat
     /// instead of re-execution (mechanical replay-loop barrier).
     tool_cache: std.ArrayListUnmanaged(ToolCacheEntry) = .empty,
@@ -776,6 +791,9 @@ pub const AgentLoop = struct {
     pub const isReadOnlyTool = agent_loop_monitor.isReadOnlyTool;
     pub const isMutatingTool = agent_loop_monitor.isMutatingTool;
     pub const isExploratoryToolCall = agent_loop_monitor.isExploratoryToolCall;
+    pub const isMutatingShellCommand = agent_loop_monitor.isMutatingShellCommand;
+    pub const recordLoopGuardToolCall = agent_loop_monitor.recordLoopGuardToolCall;
+    pub const LoopGuardNotice = agent_loop_monitor.LoopGuardNotice;
     pub const clearTurnToolRecords = agent_loop_monitor.clearTurnToolRecords;
     pub const deinitTurnToolRecords = agent_loop_monitor.deinitTurnToolRecords;
     pub const clearToolCache = agent_loop_monitor.clearToolCache;
@@ -1787,86 +1805,516 @@ fn recordSkillLoaded(self: *AgentLoop, tool_name: []const u8, input_json: ?[]con
         }
     }
 
-    /// Requests context summary from LLM for a given prompt, appending conversation history.
-    fn requestContextSummary(self: *AgentLoop, act_id: usize, prompt: []const u8) !?[]const u8 {
-        // PSEUDOCODE:
-        // 1. Build temporary message sequence: history + system summary prompt
-        // 2. Send request to backend and scan response for summary text block
-        var msg_blocks = try self.alloc.alloc(proto.ContentBlock, 1);
-        msg_blocks[0] = .{ .text = try self.alloc.dupe(u8, prompt) };
-        const sys_msg = proto.Message{ .role = .user, .content = msg_blocks };
-        defer {
-            self.alloc.free(sys_msg.content[0].text);
-            self.alloc.free(sys_msg.content);
-        }
-
-        var temp_msgs = std.ArrayListUnmanaged(proto.Message).empty;
-        defer temp_msgs.deinit(self.alloc);
-        try temp_msgs.appendSlice(self.alloc, self.history.messages());
-        try temp_msgs.append(self.alloc, sys_msg);
-
-        var summary_resp = try self.sendToBackend(act_id, self.config.system_prompt, temp_msgs.items, &[_]proto.ToolDefinition{}, null, null);
-        defer summary_resp.deinit();
-
-        for (summary_resp.content.items) |block| {
-            if (block == .text) return try self.alloc.dupe(u8, block.text);
-        }
-        return null;
+    /// Estimate the live conversation history tokens (without system prompt).
+    pub fn estimatedHistoryTokens(self: *AgentLoop) u64 {
+        return @intCast(self.token_estimator.estimateMessages(self.history.messages()));
     }
 
-    /// Public wrapper so `/compact` can drive the same summarizer path the
-    /// reactive compaction uses. Returns an owned slice, or an error when the
-    /// model produced no text block — which §7.5 treats as a failed compaction.
-    pub fn summarizeForCompaction(self: *AgentLoop, instruction: []const u8) ![]const u8 {
-        const summary = (try self.requestContextSummary(0, instruction)) orelse
-            return error.CompactionEmptySummary;
-        return summary;
+    /// Estimate the full outgoing request input tokens (`max(measured, live + system)`).
+    pub fn estimatedContextTokens(self: *AgentLoop) u64 {
+        const live = self.estimatedHistoryTokens();
+        const sys: u64 = @intCast(self.token_estimator.estimate(self.config.system_prompt));
+        return @max(self.last_measured_input_tokens, live + sys);
     }
 
-    /// Performs context compaction (MemAct compaction) when model returns context limit error.
-    pub fn compactContext(self: *AgentLoop, act_id: usize) !void {
-        // PSEUDOCODE:
-        // 1. Early-return if history length <= 2
-        // 2. Dispatch MemAct JSON compaction if enabled; fall back to plain compaction if no summary
-        // 3. Otherwise dispatch legacy summary compaction
-        if (self.history.messages().len <= 2) {
-            // #84: compact() can still shrink (4 msgs -> 2); pin it so
-            // TaskManager.persisted_len stays in sync with history.
-            self.history.compact();
-            if (self.task_mgr) |tm| tm.snapshotAfterCompaction(self.io, &self.history);
-            return;
+    fn appendMessagesToOffloadBuf(alloc: Allocator, bw: *std.ArrayList(u8), msgs: []const proto.Message) !void {
+        for (msgs) |msg| {
+            try bw.appendSlice(alloc, "[role=");
+            try bw.appendSlice(alloc, msg.role.toJson());
+            try bw.appendSlice(alloc, "] ");
+            for (msg.content) |cb| {
+                switch (cb) {
+                    .text => |t| try bw.appendSlice(alloc, t),
+                    .thinking => try bw.appendSlice(alloc, "thinking(omitted)"),
+                    .tool_use => |tu| {
+                        try bw.appendSlice(alloc, tu.name);
+                        try bw.appendSlice(alloc, "(");
+                        try bw.appendSlice(alloc, tu.input_json);
+                        try bw.appendSlice(alloc, ")");
+                    },
+                    .tool_result => |tr| try bw.appendSlice(alloc, tr.content),
+                    .image => try bw.appendSlice(alloc, "image(omitted)"),
+                }
+                try bw.append(alloc, '\n');
+            }
         }
+    }
 
-        main.stderrPrint("\x1b[33m[agent] Summarizing context (MemAct compaction)...\x1b[0m\n", .{});
+    fn offloadDroppedMessages(self: *AgentLoop, plan: history_mod.compaction.Plan, act_id: usize) ?[]u8 {
+        const msgs = self.history.messages();
+        var bw = std.ArrayList(u8).empty;
+        defer bw.deinit(self.alloc);
+        appendMessagesToOffloadBuf(self.alloc, &bw, msgs[0..plan.dropped_prefix_end]) catch return null;
+        appendMessagesToOffloadBuf(self.alloc, &bw, msgs[plan.dropped_mid_start..plan.dropped_mid_end]) catch return null;
+        if (bw.items.len == 0) return null;
 
-        var instr = std.ArrayList(u8).empty;
-        defer instr.deinit(self.alloc);
-        try self.compactionInstruction(&instr);
+        const name = std.fmt.allocPrint(self.alloc, "phase_{d}_{d}_{d}.txt", .{ act_id, msgs.len, utils.milliTimestamp() }) catch return null;
+        defer self.alloc.free(name);
+        return offload_mod.writeOffload(self.alloc, self.io, name, bw.items);
+    }
 
-        if (self.config.memact_enabled) {
-            if (try self.requestContextSummary(act_id, instr.items)) |summary| {
-                defer self.alloc.free(summary);
-                try self.history.compactMemAct(act_id, summary);
+    fn appendSanitizedMsgsForSummary(self: *AgentLoop, bw: *std.ArrayList(u8), msgs: []const proto.Message) !void {
+        const max_tool_result_chars: usize = 2000;
+        for (msgs) |msg| {
+            try bw.appendSlice(self.alloc, "[");
+            try bw.appendSlice(self.alloc, msg.role.toJson());
+            try bw.appendSlice(self.alloc, "]\n");
+            for (msg.content) |cb| {
+                switch (cb) {
+                    .text => |t| {
+                        try bw.appendSlice(self.alloc, utf8Prefix(t, 4000));
+                        try bw.append(self.alloc, '\n');
+                    },
+                    .thinking => {}, // Never serialize thinking into compaction summary input (§3.5).
+                    .tool_use => |tu| {
+                        try bw.appendSlice(self.alloc, "tool_use ");
+                        try bw.appendSlice(self.alloc, tu.name);
+                        try bw.appendSlice(self.alloc, ": ");
+                        try bw.appendSlice(self.alloc, utf8Prefix(tu.input_json, 500));
+                        try bw.append(self.alloc, '\n');
+                    },
+                    .tool_result => |tr| {
+                        try bw.appendSlice(self.alloc, "tool_result: ");
+                        try bw.appendSlice(self.alloc, utf8Prefix(tr.content, max_tool_result_chars));
+                        if (tr.content.len > max_tool_result_chars) {
+                            try bw.appendSlice(self.alloc, "\n...[truncated for summary]");
+                        }
+                        if (history_mod.clearing.extractOffloadPath(tr.content)) |p| {
+                            try bw.appendSlice(self.alloc, " [offload: ");
+                            try bw.appendSlice(self.alloc, p);
+                            try bw.appendSlice(self.alloc, "]");
+                        }
+                        try bw.append(self.alloc, '\n');
+                    },
+                    .image => try bw.appendSlice(self.alloc, "[image omitted]\n"),
+                }
+            }
+        }
+    }
+
+    fn buildCompactionSummaryPrompt(
+        self: *AgentLoop,
+        plan: history_mod.compaction.Plan,
+        req: history_mod.compaction.CompactRequest,
+        offload_path: ?[]const u8,
+        previous_summary: ?[]const u8,
+        out: *std.ArrayList(u8),
+    ) !void {
+        if (req.reason == .manual) {
+            if (req.instruction) |custom| {
+                if (std.mem.trim(u8, custom, " \t\r\n").len > 0) {
+                    try out.appendSlice(self.alloc, custom);
+                } else {
+                    try self.compactionInstruction(out);
+                }
             } else {
-                main.stderrPrint("[agent] Warning: LLM did not return text summary, fallback.\n", .{});
-                self.history.compact();
+                try self.compactionInstruction(out);
             }
         } else {
-            main.stderrPrint("\n\x1b[33m[agent] History too long (MemAct disabled), compacting using legacy method...\x1b[0m\n", .{});
-            if (try self.requestContextSummary(act_id, instr.items)) |summary| {
-                defer self.alloc.free(summary);
-                try self.history.compactWithSummary(summary);
-            } else {
-                self.history.compact();
+            try self.compactionInstruction(out);
+            if (req.reason == .phase) {
+                if (req.instruction) |note| {
+                    if (std.mem.trim(u8, note, " \t\r\n").len > 0) {
+                        try out.appendSlice(self.alloc, "\n\nPhase completion note from model (incorporate and expand into the headings above):\n");
+                        try out.appendSlice(self.alloc, note);
+                    }
+                }
             }
         }
 
-        // RFC-030: compaction changed the history shape — pin a snapshot.
-        if (self.task_mgr) |tm| tm.snapshotAfterCompaction(self.io, &self.history);
+        if (previous_summary) |prev| {
+            try out.appendSlice(self.alloc, "\n\n--- Previous Summary (merge and update; preserve still-valid state) ---\n");
+            try out.appendSlice(self.alloc, prev);
+        }
 
-        // After a successful compaction, re-inject the read-skill names and the
-        // task reminder so the model keeps its bearings.
+        if (offload_path) |p| {
+            try out.appendSlice(self.alloc, "\n\n--- Offload Path (include under `## offload`) ---\n- ");
+            try out.appendSlice(self.alloc, p);
+        }
+
+        const msgs = self.history.messages();
+        try out.appendSlice(self.alloc, "\n\n--- Dropped Messages to Summarize ---\n");
+        try self.appendSanitizedMsgsForSummary(out, msgs[0..plan.dropped_prefix_end]);
+        try self.appendSanitizedMsgsForSummary(out, msgs[plan.dropped_mid_start..plan.dropped_mid_end]);
+    }
+
+    const SummaryCallResult = struct {
+        text: []u8,
+        usage: proto.Usage,
+        gen_ms: u64,
+    };
+
+    fn requestCompactionSummary(self: *AgentLoop, prompt: []const u8) !SummaryCallResult {
+        if (signals.isInterrupted()) return error.Interrupted;
+
+        const msg_blocks = try self.alloc.alloc(proto.ContentBlock, 1);
+        msg_blocks[0] = .{ .text = try self.alloc.dupe(u8, prompt) };
+        const user_msg = proto.Message{ .role = .user, .content = msg_blocks };
+        defer {
+            self.alloc.free(user_msg.content[0].text);
+            self.alloc.free(user_msg.content);
+        }
+
+        const prev_effort = self.backend.client.active_reasoning_effort;
+        const prev_budget = self.backend.client.active_thinking_budget;
+        const cheap = self.config.compaction_cheap_summarizer;
+        if (cheap and !self.config.reasoning_effort_disabled) {
+            self.backend.setReasoningEffort("low");
+            self.backend.setThinkingBudget(1024);
+        }
+        defer {
+            if (cheap and !self.config.reasoning_effort_disabled) {
+                self.backend.setReasoningEffort(prev_effort);
+                self.backend.setThinkingBudget(prev_budget);
+            }
+        }
+
+        const sys_prompt = if (cheap) prompts_mod.compaction_system_prompt else self.config.system_prompt;
+        const t0 = utils.milliTimestamp();
+        var summary_resp = try self.backend.send(sys_prompt, &.{user_msg}, &[_]proto.ToolDefinition{}, null, null);
+        const t1 = utils.milliTimestamp();
+        defer summary_resp.deinit();
+
+        if (summary_resp.http_code >= 400) return error.LLMProviderUnavailable;
+
+        const gen_ms: u64 = if (t1 >= t0) @intCast(t1 - t0) else 0;
+        var out = ArrayList(u8).empty;
+        errdefer out.deinit(self.alloc);
+        for (summary_resp.content.items) |block| {
+            if (block == .text) try out.appendSlice(self.alloc, block.text);
+        }
+        return .{
+            .text = try out.toOwnedSlice(self.alloc),
+            .usage = summary_resp.usage,
+            .gen_ms = gen_ms,
+        };
+    }
+
+    fn hasTrailingPendingToolUse(msgs: []const proto.Message) bool {
+        if (msgs.len == 0) return false;
+        const last = msgs[msgs.len - 1];
+        if (last.role != .assistant) return false;
+        for (last.content) |cb| {
+            if (cb == .tool_use) return true;
+        }
+        return false;
+    }
+
+    /// Public wrapper so `/compact` or callers can drive the summarizer directly.
+    pub fn summarizeForCompaction(self: *AgentLoop, instruction: []const u8) ![]const u8 {
+        const res = try self.requestCompactionSummary(instruction);
+        if (std.mem.trim(u8, res.text, " \t\r\n").len == 0) {
+            self.alloc.free(res.text);
+            return error.CompactionEmptySummary;
+        }
+        return res.text;
+    }
+
+    fn recordCompactionOutcomeJournal(
+        self: *AgentLoop,
+        act_id: usize,
+        reason: history_mod.compaction.CompactReason,
+        outcome: []const u8,
+        failure_reason: ?history_mod.compaction.FailureReason,
+        dropped_msgs: usize,
+        kept_msgs: usize,
+        tokens_before: u64,
+        tokens_after: u64,
+        summary_tokens: u64,
+        gen_ms: u64,
+        usage: ?proto.Usage,
+        offload_path: ?[]const u8,
+    ) void {
+        const j = if (self.journal) |*jp| jp else return;
+        var buf: [512]u8 = undefined;
+        const u_in: u64 = if (usage) |u| u.prompt_tokens else 0;
+        const u_out: u64 = if (usage) |u| u.completion_tokens else 0;
+        const desc = if (failure_reason) |fr|
+            std.fmt.bufPrint(&buf, "Layer 3 compact: outcome={s} reason={s} failure={s} dropped={d} kept={d} tok_before={d} tok_after={d} summary={d} gen_ms={d} usage_in={d} usage_out={d} offload={s}", .{
+                outcome,
+                @tagName(reason),
+                @tagName(fr),
+                dropped_msgs,
+                kept_msgs,
+                tokens_before,
+                tokens_after,
+                summary_tokens,
+                gen_ms,
+                u_in,
+                u_out,
+                offload_path orelse "none",
+            }) catch "Layer 3 compact failed"
+        else
+            std.fmt.bufPrint(&buf, "Layer 3 compact: outcome={s} reason={s} dropped={d} kept={d} tok_before={d} tok_after={d} summary={d} gen_ms={d} usage_in={d} usage_out={d} offload={s}", .{
+                outcome,
+                @tagName(reason),
+                dropped_msgs,
+                kept_msgs,
+                tokens_before,
+                tokens_after,
+                summary_tokens,
+                gen_ms,
+                u_in,
+                u_out,
+                offload_path orelse "none",
+            }) catch "Layer 3 compact";
+        j.recordEvent(self.io, act_id, .context_compacted, desc) catch {};
+    }
+
+    fn recordLayer3Failure(
+        self: *AgentLoop,
+        act_id: usize,
+        reason: history_mod.compaction.CompactReason,
+        fail: history_mod.compaction.FailureReason,
+        tokens_before: u64,
+        gen_ms: u64,
+        usage: ?proto.Usage,
+        offload_path: ?[]const u8,
+    ) void {
+        const cfg = self.compactionConfig();
+        const tripped = self.compaction_state.recordFailure(cfg.max_consecutive_failures);
+        self.recordCompactionOutcomeJournal(act_id, reason, "failed", fail, 0, self.history.len(), tokens_before, tokens_before, 0, gen_ms, usage, offload_path);
+        if (tripped) {
+            self.compaction_state.tripped_logged = true;
+            if (!utils.isSubagent()) main.stderrPrint(
+                "[agent] Compaction circuit breaker TRIPPED after {d} failures ({s}). Auto Layer 3 disabled; fallback ladder active.\n",
+                .{ cfg.max_consecutive_failures, @tagName(fail) },
+            );
+        }
+    }
+
+    /// Unified Layer 3 compaction entry point (issue #117 §3.2):
+    ///   threshold | phase (compress_done) | manual (/compact) | overflow (HTTP 400).
+    /// Pipeline: gate -> plan -> offload -> summarize (with previous_summary merge)
+    /// -> validate -> compactAtPlan -> metrics/log -> snapshot -> post-compact reinject.
+    pub fn compactLayer3(
+        self: *AgentLoop,
+        act_id: usize,
+        req: history_mod.compaction.CompactRequest,
+    ) history_mod.compaction.CompactOutcome {
+        const compaction_mod = history_mod.compaction;
+        const base_cfg = self.compactionConfig();
+        const cfg = compaction_mod.configForRequest(base_cfg, req);
+
+        if (req.reason != .manual and !cfg.enabled) {
+            return .{ .noop = .disabled };
+        }
+        if (req.reason != .manual and !self.compaction_state.autoAllowed()) {
+            if (!self.compaction_state.tripped_logged) {
+                self.compaction_state.tripped_logged = true;
+                if (!utils.isSubagent()) main.stderrPrint(
+                    "[agent] Compaction circuit breaker OPEN after {d} consecutive failures — auto Layer 3 paused; fallback ladder active. Use /compact to force.\n",
+                    .{cfg.max_consecutive_failures},
+                );
+            }
+            return .{ .noop = .breaker_open };
+        }
+        if (self.history.len() < 3) {
+            return .{ .noop = .too_short };
+        }
+
+        const tokens_before = self.estimatedContextTokens();
+        if (req.reason == .threshold and !compaction_mod.shouldCompactReason(cfg, &self.compaction_state, .threshold, tokens_before)) {
+            return .{ .noop = .below_threshold };
+        }
+
+        const est = struct {
+            fn f(ctx: *anyopaque, text: []const u8) u64 {
+                const e: *tokens_mod.TokenEstimator = @ptrCast(@alignCast(ctx));
+                return @intCast(e.estimate(text));
+            }
+        }.f;
+
+        const plan = compaction_mod.planCompaction(&self.history, cfg, est, @ptrCast(&self.token_estimator));
+        if (plan.dropped == 0) {
+            return .{ .noop = .nothing_to_drop };
+        }
+
+        const previous_summary = compaction_mod.extractPreviousSummary(&self.history);
+        const offload_path = self.offloadDroppedMessages(plan, act_id);
+        var keep_offload = false;
+        defer if (!keep_offload) {
+            if (offload_path) |p| self.alloc.free(p);
+        };
+
+        var prompt_buf = ArrayList(u8).empty;
+        defer prompt_buf.deinit(self.alloc);
+        self.buildCompactionSummaryPrompt(plan, req, offload_path, previous_summary, &prompt_buf) catch {
+            self.recordLayer3Failure(act_id, req.reason, .provider_error, tokens_before, 0, null, offload_path);
+            return .{ .failed = .provider_error };
+        };
+
+        const sum_res = self.requestCompactionSummary(prompt_buf.items) catch |e| {
+            const fr: compaction_mod.FailureReason = if (e == error.Interrupted) .aborted else .provider_error;
+            if (fr == .provider_error) {
+                self.recordLayer3Failure(act_id, req.reason, fr, tokens_before, 0, null, offload_path);
+            } else {
+                self.recordCompactionOutcomeJournal(act_id, req.reason, "failed", fr, 0, self.history.len(), tokens_before, tokens_before, 0, 0, null, offload_path);
+            }
+            return .{ .failed = fr };
+        };
+        defer self.alloc.free(sum_res.text);
+
+        var final_summary_buf = ArrayList(u8).empty;
+        defer final_summary_buf.deinit(self.alloc);
+        final_summary_buf.appendSlice(self.alloc, std.mem.trim(u8, sum_res.text, " \t\r\n")) catch {
+            self.recordLayer3Failure(act_id, req.reason, .provider_error, tokens_before, sum_res.gen_ms, sum_res.usage, offload_path);
+            return .{ .failed = .provider_error };
+        };
+        if (offload_path) |p| {
+            if (std.mem.indexOf(u8, final_summary_buf.items, p) == null) {
+                final_summary_buf.appendSlice(self.alloc, "\n\n## offload\n- ") catch {};
+                final_summary_buf.appendSlice(self.alloc, p) catch {};
+            }
+        }
+
+        const summary_tokens: u64 = @intCast(self.token_estimator.estimate(final_summary_buf.items));
+        const has_custom = std.mem.trim(u8, self.config.compaction_custom_instruction, " \t\r\n").len > 0;
+        const require_schema = (req.reason != .manual and !has_custom);
+        const enforce_progress = (req.reason != .manual);
+        if (compaction_mod.validateSummary(cfg, final_summary_buf.items, summary_tokens, plan.dropped_tokens, enforce_progress, require_schema)) |fail| {
+            self.recordLayer3Failure(act_id, req.reason, fail, tokens_before, sum_res.gen_ms, sum_res.usage, offload_path);
+            return .{ .failed = fail };
+        }
+
+        history_mod.compact.compactAtPlan(&self.history, plan, final_summary_buf.items) catch {
+            self.recordLayer3Failure(act_id, req.reason, .provider_error, tokens_before, sum_res.gen_ms, sum_res.usage, offload_path);
+            return .{ .failed = .provider_error };
+        };
+
+        if (act_id > 0) self.history.last_compaction_act_id = act_id;
+        self.act_history_checkpoint = self.history.len();
+        self.last_measured_input_tokens = 0;
+
+        const tokens_after = self.estimatedHistoryTokens() + @as(u64, @intCast(self.token_estimator.estimate(self.config.system_prompt)));
+        const kept_msgs = self.history.len();
+        self.compaction_state.recordReasonSuccess(req.reason, summary_tokens, plan.dropped, tokens_before, tokens_after);
+        self.turn_compactions += 1;
+
+        self.recordCompactionOutcomeJournal(
+            act_id,
+            req.reason,
+            "ok",
+            null,
+            plan.dropped,
+            kept_msgs,
+            tokens_before,
+            tokens_after,
+            summary_tokens,
+            sum_res.gen_ms,
+            sum_res.usage,
+            offload_path,
+        );
+
+        if (!utils.isSubagent()) main.stderrPrint(
+            "[agent] Layer 3 compacted: reason={s} dropped={d} kept={d} tok: before={d} after={d} summary={d} gen_ms={d} offload={s}\n",
+            .{ @tagName(req.reason), plan.dropped, kept_msgs, tokens_before, tokens_after, summary_tokens, sum_res.gen_ms, offload_path orelse "none" },
+        );
+
+        if (self.task_mgr) |tm| tm.snapshotAfterCompaction(self.io, &self.history);
         self.reinjectPostCompactContext(act_id);
+
+        if (self.turn_compactions >= 3 and !self.turn_compaction_warned) {
+            self.turn_compaction_warned = true;
+            if (!utils.isSubagent()) main.stderrPrint(
+                "[agent] Loop guard: Layer 3 compacted {d} times in this turn.\n",
+                .{self.turn_compactions},
+            );
+            if (!hasTrailingPendingToolUse(self.history.messages())) {
+                var warn_buf: [256]u8 = undefined;
+                if (std.fmt.bufPrint(&warn_buf, prompts_mod.loop_guard_compaction_count_fmt, .{self.turn_compactions})) |msg| {
+                    self.history.addSystemEventObservation(msg) catch {};
+                } else |_| {}
+            }
+        }
+
+        keep_offload = true;
+        return .{ .compacted = .{
+            .dropped_msgs = plan.dropped,
+            .kept_msgs = kept_msgs,
+            .tokens_before = tokens_before,
+            .tokens_after = tokens_after,
+            .summary_tokens = summary_tokens,
+            .first_kept_seq = plan.tail_start,
+            .offload_path = offload_path,
+            .usage = sum_res.usage,
+            .gen_ms = sum_res.gen_ms,
+        } };
+    }
+
+    /// Emergency fallback ladder (issue #117 §3.1): Layer 2 offload/shrink -> Layer 1 clearing.
+    /// Invoked only when Layer 3 fails, the breaker is OPEN, or headroom remains exceeded.
+    pub fn runFallbackLadder(self: *AgentLoop, act_id: usize, reason: []const u8, aggressive: bool) u64 {
+        var freed: u64 = 0;
+
+        if (self.config.micro_compact_enabled) {
+            const mc_freed = self.runMicroCompactWithOpts(
+                act_id,
+                if (aggressive) 1_000 else self.config.micro_compact_tool_result_threshold,
+                if (aggressive) 0 else self.config.micro_compact_min_age_turns,
+            );
+            freed += mc_freed;
+        }
+
+        if (self.config.clearing_fallback_on_breaker or self.config.clearing_enabled) {
+            const clearing_mod = history_mod.clearing;
+            const cfg = clearing_mod.Config{
+                .enabled = true,
+                .trigger_tokens = 0,
+                .threshold_ratio = 0,
+                .effective_window = self.config.clearing_effective_window,
+                .keep_tool_uses = if (aggressive) 1 else self.config.clearing_keep_tool_uses,
+                .clear_at_least = if (aggressive) 1 else self.config.clearing_clear_at_least,
+                .exclude_tools = self.config.clearing_exclude_tools,
+            };
+            const Est = struct {
+                fn estimate(ctx: *anyopaque, text: []const u8) u64 {
+                    const est: *tokens_mod.TokenEstimator = @ptrCast(@alignCast(ctx));
+                    return @intCast(est.estimate(text));
+                }
+            };
+            const c_freed = clearing_mod.clearOldToolResults(
+                &self.history,
+                cfg,
+                1,
+                .{ .ctx = @ptrCast(&self.token_estimator), .f = Est.estimate },
+            );
+            if (c_freed > 0) {
+                freed += c_freed;
+                self.clearing_tokens_freed += c_freed;
+                self.clearing_passes += 1;
+                if (self.journal) |*j| {
+                    var desc_buf: [192]u8 = undefined;
+                    const desc = std.fmt.bufPrint(&desc_buf, "Fallback Layer 1 clearing ({s}): freed {d} tokens (pass {d})", .{
+                        reason, c_freed, self.clearing_passes,
+                    }) catch "Fallback Layer 1 clearing freed tokens";
+                    j.recordEvent(self.io, act_id, .context_cleared, desc) catch {};
+                }
+                if (!utils.isSubagent()) main.stderrPrint(
+                    "[agent] Fallback ladder: Layer 1 clearing ({s}) freed ~{d} tokens.\n",
+                    .{ reason, c_freed },
+                );
+            }
+        }
+
+        if (freed > 0) {
+            self.last_measured_input_tokens = 0;
+            if (self.task_mgr) |tm| tm.snapshotAfterCompaction(self.io, &self.history);
+        }
+        return freed;
+    }
+
+    /// Context overflow compaction entry point: delegates to unified Layer 3
+    /// (`reason = .overflow, aggressive = true`), falling back to the fallback ladder on failure.
+    pub fn compactContext(self: *AgentLoop, act_id: usize) !void {
+        var outcome = self.compactLayer3(act_id, .{ .reason = .overflow, .aggressive = true });
+        defer outcome.deinit(self.alloc);
+        switch (outcome) {
+            .compacted => return,
+            .noop, .failed => {
+                _ = self.runFallbackLadder(act_id, "overflow", true);
+            },
+        }
     }
 
     /// Layer 1 (proposal §5): clear old tool-result contents when the measured
@@ -1935,20 +2383,37 @@ fn recordSkillLoaded(self: *AgentLoop, tool_name: []const u8, input_json: ?[]con
     /// mutation and cannot be reproduced by re-running, so it is left for Layer 3.
     pub fn runMicroCompact(self: *AgentLoop, act_id: usize) void {
         if (!self.config.micro_compact_enabled) return;
+        _ = self.runMicroCompactWithOpts(
+            act_id,
+            self.config.micro_compact_tool_result_threshold,
+            self.config.micro_compact_min_age_turns,
+        );
+    }
 
+    fn runMicroCompactWithOpts(self: *AgentLoop, act_id: usize, threshold: u64, min_age_turns: usize) u64 {
         const mc = history_mod.microcompact;
-        const report = mc.shrinkOversizedToolResults(&self.history, .{
+        const WriterCtx = struct {
+            agent: *AgentLoop,
+            fn write(ctx: *anyopaque, tool_name: []const u8, tool_use_id: []const u8, content: []const u8) ?[]u8 {
+                const a: *AgentLoop = @ptrCast(@alignCast(ctx));
+                const name = std.fmt.allocPrint(a.alloc, "mc_{s}_{s}_{d}.txt", .{ tool_name, tool_use_id, utils.milliTimestamp() }) catch return null;
+                defer a.alloc.free(name);
+                return offload_mod.writeOffload(a.alloc, a.io, name, content);
+            }
+        };
+        var wctx = WriterCtx{ .agent = self };
+        const report = mc.shrinkOversizedToolResultsWithOffload(&self.history, .{
             .enabled = true,
-            .tool_result_threshold = self.config.micro_compact_tool_result_threshold,
-            .min_age_turns = self.config.micro_compact_min_age_turns,
+            .tool_result_threshold = threshold,
+            .min_age_turns = min_age_turns,
         }, .{ .ctx = @ptrCast(&self.token_estimator), .f = struct {
             fn f(ctx: *anyopaque, text: []const u8) u64 {
                 const e: *tokens_mod.TokenEstimator = @ptrCast(@alignCast(ctx));
                 return @intCast(e.estimate(text));
             }
-        }.f });
+        }.f }, .{ .ctx = @ptrCast(&wctx), .f = WriterCtx.write });
 
-        if (report.shrunk == 0) return;
+        if (report.shrunk == 0) return 0;
 
         self.micro_compact_shrunk += report.shrunk;
         self.micro_compact_tokens_freed += report.tokens_freed;
@@ -1964,27 +2429,23 @@ fn recordSkillLoaded(self: *AgentLoop, tool_name: []const u8, input_json: ?[]con
             "[agent] Layer 2 micro-compact: shrank {d} oversized tool result(s), freed ~{d} tokens.\n",
             .{ report.shrunk, report.tokens_freed },
         );
+        return report.tokens_freed;
     }
 
     /// Layer 3 (proposal §7): decide whether this act should compact, and if so
-    /// return the summarizer request the caller must satisfy.
-    ///
-    /// This function only *decides*; it never calls the model and never mutates
-    /// history. The caller writes the summary (which costs a full LLM round-trip
-    /// and can fail), then reports back through `applyCompaction` /
-    /// `recordCompactionFailure`. Keeping the decision pure is what makes the
-    /// circuit breaker testable without a backend.
+    /// return the compaction plan. Uses `estimatedContextTokens` so intra-turn
+    /// compaction fires even before the first backend response reports usage.
     pub fn planProactiveCompaction(self: *AgentLoop, trigger: history_mod.compaction.Trigger) ?history_mod.compaction.Plan {
-        if (self.history.msgs.items.len < 4) return null;
+        if (self.history.msgs.items.len < 3) return null;
 
         var cfg = self.compactionConfig();
         if (trigger == .manual) cfg.min_dropped_tokens = 0;
         const st = &self.compaction_state;
+        const est_tokens = self.estimatedContextTokens();
 
-        if (!history_mod.compaction.shouldCompact(cfg, st, trigger, self.last_measured_input_tokens)) {
-            // Surface the trip exactly once, so a silent stop is impossible:
-            // "compaction stopped happening" must never be invisible.
-            if (st.tripped and trigger != .manual) {
+        if (!history_mod.compaction.shouldCompact(cfg, st, trigger, est_tokens)) {
+            if (st.tripped and trigger != .manual and !st.tripped_logged) {
+                st.tripped_logged = true;
                 if (!utils.isSubagent()) main.stderrPrint(
                     "[agent] Compaction circuit breaker OPEN after {d} consecutive failures — auto-compaction disabled for this session. Use /compact to force.\n",
                     .{cfg.max_consecutive_failures},
@@ -2007,12 +2468,20 @@ fn recordSkillLoaded(self: *AgentLoop, tool_name: []const u8, input_json: ?[]con
 
     /// Resolve the Layer 3 config from the resolved settings.
     pub fn compactionConfig(self: *const AgentLoop) history_mod.compaction.Config {
+        const safety_margin_tokens: u64 = if (self.config.ctx_safety_margin > 0 and self.config.context_window > 0)
+            @intFromFloat(@as(f64, self.config.ctx_safety_margin) * @as(f64, @floatFromInt(self.config.context_window)))
+        else
+            0;
         return .{
             .enabled = self.config.compaction_enabled,
             .threshold_ratio = self.config.ctx_compact_threshold,
             .effective_window = self.config.context_window,
+            .max_output_tokens = self.config.max_tokens,
+            .safety_margin_tokens = safety_margin_tokens,
             .keep_recent_tokens = self.config.compaction_keep_recent_tokens,
             .keep_recent_min_turns = self.config.compaction_keep_recent_min_turns,
+            .overflow_keep_recent_tokens = 10_000,
+            .overflow_keep_recent_min_turns = 1,
             .summary_max_tokens = self.config.compaction_summary_max_tokens,
             .min_dropped_tokens = 2_000,
             .max_consecutive_failures = self.config.compaction_max_consecutive_failures,
@@ -2099,8 +2568,9 @@ fn recordSkillLoaded(self: *AgentLoop, tool_name: []const u8, input_json: ?[]con
             j.recordEvent(self.io, act_id, .context_compacted, desc) catch {};
         }
         if (tripped) {
+            self.compaction_state.tripped_logged = true;
             if (!utils.isSubagent()) main.stderrPrint(
-                "[agent] Compaction circuit breaker TRIPPED after {d} failures: {s}. Auto-compaction is now disabled; history is left untouched.\n",
+                "[agent] Compaction circuit breaker TRIPPED after {d} failures: {s}. Auto-compaction is now disabled; fallback ladder active.\n",
                 .{ cfg.max_consecutive_failures, reason },
             );
         }
@@ -2122,8 +2592,9 @@ fn recordSkillLoaded(self: *AgentLoop, tool_name: []const u8, input_json: ?[]con
     /// Build and append a `.summarized`-tier user message at the
     /// next history index containing (a) skill names read this session and
     /// (b) the task reminder. Skips silently when there is nothing to
-    /// reinject (no skills, no task).
+    /// reinject or when the last message is an unmatched assistant tool_use.
     fn reinjectPostCompactContext(self: *AgentLoop, act_id: usize) void {
+        if (hasTrailingPendingToolUse(self.history.messages())) return;
         var bw = utils.BufWriter.init(self.alloc);
         errdefer bw.deinit();
 

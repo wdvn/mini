@@ -93,6 +93,16 @@ fn resetTurnMetrics(self: *AgentLoop, user_text: []const u8) void {
     self.act_terminal = null;
     self.js_retry_count = 0;
     self.clearTurnToolRecords();
+    self.turn_total_tool_calls = 0;
+    self.turn_readonly_tool_calls = 0;
+    self.turn_write_tool_calls = 0;
+    self.turn_readonly_warned = false;
+    self.turn_write_warned = false;
+    self.turn_compactions = 0;
+    self.turn_compaction_warned = false;
+    self.current_act_id = 0;
+    self.overflow_compacted_this_act = false;
+    self.overflow_fallback_this_act = false;
     self.last_act_gen_ms = 0;
     self.last_act_started_ms = 0;
     self.last_act_exec_ms = 0;
@@ -545,14 +555,20 @@ fn handleContextExceededActError(
     max_retries: usize,
     history_len: usize,
 ) !ActErrorResolution {
+    _ = max_retries;
     if (main.ui_repl.current_renderer) |r| {
         r.showBackendError(self.last_backend_http_code, self.last_backend_raw_error);
     } else {
         AgentLoop.printRawBackendResponse(self.last_backend_raw_error, self.last_backend_http_code);
     }
-    if (try_count.* >= max_retries) {
-        main.stderrPrint("\n\x1b[31m[agent] ⛔ Cannot compact context further after {d} attempts. Terminating process: {s}\x1b[0m\n", .{ max_retries + 1, @errorName(e) });
-        if (self.journal) |*j| j.recordError(self.io, act_id, .act_failed, "Context overflow cannot be compacted further — abort", .{
+
+    // Issue #117 §3.3 / §8: on HTTP 400 overflow, run Layer 3 aggressive compaction
+    // and retry at most ONCE. If a second 400 arrives, try the fallback ladder once
+    // (if not already run); otherwise fail cleanly without looping.
+    if (!self.overflow_compacted_this_act) {
+        self.overflow_compacted_this_act = true;
+        main.stderrPrint("\n\x1b[33m[agent] ⚠️ Context limit exceeded (HTTP 400)! Running Layer 3 overflow compaction...\x1b[0m\n", .{});
+        if (self.journal) |*j| j.recordError(self.io, act_id, .llm_context_overflow, "Model reported context overflow — Layer 3 overflow compaction", .{
             .backend = self.backend.name(),
             .model = self.backend.model(),
             .error_name = @errorName(e),
@@ -560,14 +576,31 @@ fn handleContextExceededActError(
             .attempt = try_count.* + 1,
             .raw_snippet = self.last_backend_raw_error,
         }) catch {};
-        self.last_generation_stop = .provider_error;
-        self.last_step_outcome = .provider_failure;
-        self.last_turn_outcome = .failed;
-        return .fail_turn;
+
+        var outcome = self.compactLayer3(act_id, .{ .reason = .overflow, .aggressive = true });
+        defer outcome.deinit(self.alloc);
+        switch (outcome) {
+            .compacted => {
+                if (self.history.last_compaction_act_id < act_id) {
+                    self.history.truncate(history_len);
+                }
+                return .retry_act;
+            },
+            .noop, .failed => {
+                self.overflow_fallback_this_act = true;
+                const freed = self.runFallbackLadder(act_id, "overflow-layer3-failed", true);
+                if (freed > 0) return .retry_act;
+            },
+        }
+    } else if (!self.overflow_fallback_this_act) {
+        self.overflow_fallback_this_act = true;
+        main.stderrPrint("\n\x1b[33m[agent] ⚠️ Overflow persisted after Layer 3 compaction; running fallback ladder once...\x1b[0m\n", .{});
+        const freed = self.runFallbackLadder(act_id, "overflow-retry-exhausted", true);
+        if (freed > 0) return .retry_act;
     }
 
-    main.stderrPrint("\n\x1b[33m[agent] ⚠️ Model reported exceeding context limit (HTTP 400)! Performing emergency MemAct compaction (attempt {d}/{d})...\x1b[0m\n", .{ try_count.* + 1, max_retries + 1 });
-    if (self.journal) |*j| j.recordError(self.io, act_id, .llm_context_overflow, "Model reported context overflow — emergency MemAct compaction", .{
+    main.stderrPrint("\n\x1b[31m[agent] ⛔ Context overflow could not be resolved after overflow compaction + fallback. Terminating: {s}\x1b[0m\n", .{@errorName(e)});
+    if (self.journal) |*j| j.recordError(self.io, act_id, .act_failed, "Context overflow cannot be compacted further — abort", .{
         .backend = self.backend.name(),
         .model = self.backend.model(),
         .error_name = @errorName(e),
@@ -575,15 +608,10 @@ fn handleContextExceededActError(
         .attempt = try_count.* + 1,
         .raw_snippet = self.last_backend_raw_error,
     }) catch {};
-
-    self.compactContext(act_id) catch {
-        self.history.compact();
-    };
-
-    if (self.history.last_compaction_act_id < act_id) {
-        self.history.truncate(history_len);
-    }
-    return .retry_act;
+    self.last_generation_stop = .provider_error;
+    self.last_step_outcome = .provider_failure;
+    self.last_turn_outcome = .failed;
+    return .fail_turn;
 }
 
 fn renderActErrorUI(self: *AgentLoop) void {
@@ -645,7 +673,7 @@ fn handleGenericActError(
         .raw_snippet = self.last_backend_raw_error,
     }) catch {};
 
-    if (self.history.last_compaction_act_id < act_id) {
+    if (self.history.last_compaction_act_id < act_id or history_len <= self.history.len()) {
         self.history.truncate(history_len);
         try self.history.addSystemErrorObservation(@errorName(e));
         if (self.journal) |*j| j.recordEvent(self.io, act_id, .rollback_completed, "Rollback state due to error") catch {};
@@ -840,6 +868,8 @@ fn runActRetryLoop(
     // PSEUDOCODE:
     // Record act_history_checkpoint as the pristine baseline before any retry attempts.
     self.current_act_attempt = 0;
+    self.overflow_compacted_this_act = false;
+    self.overflow_fallback_this_act = false;
     self.act_history_checkpoint = self.history.len();
 
     var try_count: usize = 0;
@@ -958,6 +988,7 @@ pub fn executeTurnWorker(
     var final_transition: proto.ActTransition = undefined;
 
     while (true) : (act_id += 1) {
+        self.current_act_id = act_id;
         self.last_turn_acts = act_id;
         self.tool_seq_this_act = 0;
         // Per-act, not per-turn: a retry of the same act re-runs its tools and

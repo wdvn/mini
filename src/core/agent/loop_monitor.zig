@@ -9,6 +9,103 @@ const graph_store_mod = @import("../memact/graph_store.zig");
 const loop_mod = @import("loop.zig");
 const AgentLoop = loop_mod.AgentLoop;
 
+pub const CmdCount = struct {
+    name_hash: u64,
+    args_hash: u64,
+    count: usize,
+};
+
+pub const LoopGuardNotice = union(enum) {
+    repeat: usize,
+    readonly_ratio: struct {
+        readonly: usize,
+        total: usize,
+    },
+};
+
+/// True when a shell tool call contains a file/repo mutation marker or unsafe redirect.
+pub fn isMutatingShellCommand(tool_name: []const u8, input_json: []const u8) bool {
+    const is_shell = std.mem.eql(u8, tool_name, "bash") or
+        std.mem.eql(u8, tool_name, "sh") or
+        std.mem.eql(u8, tool_name, "shell") or
+        std.mem.eql(u8, tool_name, "terminal");
+    if (!is_shell) return false;
+    const cmd = json_mod.findString(input_json, "command") orelse
+        json_mod.findString(input_json, "cmd") orelse
+        json_mod.findString(input_json, "script") orelse return false;
+    const full = std.mem.trim(u8, cmd, " \t\r\n");
+    if (full.len == 0) return false;
+    return hasWriteMarker(full) or hasUnsafeRedirect(full);
+}
+
+/// Records one executed tool call for loop-guard tracking (repeat detection +
+/// read-only ratio guard). Returns an advisory notice when a guard trips.
+pub fn recordLoopGuardToolCall(
+    self: *AgentLoop,
+    tool_name: []const u8,
+    input_json: []const u8,
+    repeat_threshold: usize,
+    readonly_ratio: f32,
+) ?LoopGuardNotice {
+    self.turn_total_tool_calls += 1;
+    const is_mut = isMutatingTool(tool_name) or isMutatingShellCommand(tool_name, input_json);
+    const is_ro = !is_mut and isExploratoryToolCall(tool_name, input_json);
+    if (is_mut) {
+        self.turn_write_tool_calls += 1;
+    } else if (is_ro) {
+        self.turn_readonly_tool_calls += 1;
+    }
+
+    const name_hash = std.hash.Wyhash.hash(0, tool_name);
+    const args_hash = fuzzyArgsHash(input_json);
+    var entry_count: usize = 1;
+    var found = false;
+    for (self.turn_cmd_counts.items) |*entry| {
+        if (entry.name_hash == name_hash and entry.args_hash == args_hash) {
+            entry.count += 1;
+            entry_count = entry.count;
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
+        if (self.turn_cmd_counts.items.len >= 128) {
+            _ = self.turn_cmd_counts.orderedRemove(0);
+        }
+        self.turn_cmd_counts.append(self.alloc, .{
+            .name_hash = name_hash,
+            .args_hash = args_hash,
+            .count = 1,
+        }) catch {};
+    }
+
+    if (repeat_threshold > 0 and entry_count >= repeat_threshold and (entry_count % repeat_threshold == 0)) {
+        return .{ .repeat = entry_count };
+    }
+
+    if (readonly_ratio > 0 and self.turn_write_tool_calls == 0 and self.turn_total_tool_calls >= 12) {
+        const ratio = @as(f32, @floatFromInt(self.turn_readonly_tool_calls)) /
+            @as(f32, @floatFromInt(self.turn_total_tool_calls));
+        if (ratio >= readonly_ratio) {
+            if (!self.turn_readonly_warned) {
+                self.turn_readonly_warned = true;
+                return .{ .readonly_ratio = .{
+                    .readonly = self.turn_readonly_tool_calls,
+                    .total = self.turn_total_tool_calls,
+                } };
+            }
+            if (!self.turn_write_warned and self.turn_total_tool_calls >= 24) {
+                self.turn_write_warned = true;
+                return .{ .readonly_ratio = .{
+                    .readonly = self.turn_readonly_tool_calls,
+                    .total = self.turn_total_tool_calls,
+                } };
+            }
+        }
+    }
+    return null;
+}
+
 pub fn isReadOnlyTool(name: []const u8) bool {
     return std.mem.eql(u8, name, "file_read") or
         std.mem.eql(u8, name, "read") or
@@ -270,12 +367,14 @@ pub fn clearTurnToolRecords(self: *AgentLoop) void {
         self.alloc.free(t);
     }
     self.turn_tool_trajectory.clearRetainingCapacity();
+    self.turn_cmd_counts.clearRetainingCapacity();
 }
 
 pub fn deinitTurnToolRecords(self: *AgentLoop) void {
     self.clearTurnToolRecords();
     self.turn_tool_records.deinit(self.alloc);
     self.turn_tool_trajectory.deinit(self.alloc);
+    self.turn_cmd_counts.deinit(self.alloc);
     self.clearToolCache();
     self.tool_cache.deinit(self.alloc);
 }

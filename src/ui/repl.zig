@@ -408,8 +408,9 @@ fn handleContextSlash(alloc: Allocator, io: std.Io, agent: *agent_mod.AgentLoop)
     }) catch return;
     bw.writeStreamingAll(io, stats) catch {};
 
-    const l1 = std.fmt.bufPrint(&line, "[context] Layer 1 clearing: {d} pass(es), ~{d} tokens freed (threshold {d})\n", .{
-        agent.clearing_passes, agent.clearing_tokens_freed, agent.config.clearing_trigger_tokens,
+    const l1_mode: []const u8 = if (agent.config.clearing_enabled) "enabled" else if (agent.config.clearing_fallback_on_breaker) "fallback-only" else "disabled";
+    const l1 = std.fmt.bufPrint(&line, "[context] Layer 1 clearing ({s}): {d} pass(es), ~{d} tokens freed\n", .{
+        l1_mode, agent.clearing_passes, agent.clearing_tokens_freed,
     }) catch return;
     bw.writeStreamingAll(io, l1) catch {};
 
@@ -420,8 +421,8 @@ fn handleContextSlash(alloc: Allocator, io: std.Io, agent: *agent_mod.AgentLoop)
     }) catch return;
     bw.writeStreamingAll(io, l2) catch {};
 
-    const l3 = std.fmt.bufPrint(&line, "[context] Layer 3 compaction: {d} iteration(s), last summary {d} tok, failures {d} (breaker {s})\n", .{
-        st.iterations, st.last_summary_tokens, st.consecutive_failures,
+    const l3 = std.fmt.bufPrint(&line, "[context] Layer 3 compaction: {d} iteration(s), {d} dropped, last summary {d} tok, failures {d}/{d} (breaker {s})\n", .{
+        st.iterations, st.total_dropped_msgs, st.last_summary_tokens, st.consecutive_failures, st.total_failures,
         if (st.tripped) "OPEN" else "closed",
     }) catch return;
     bw.writeStreamingAll(io, l3) catch {};
@@ -432,42 +433,26 @@ fn handleContextSlash(alloc: Allocator, io: std.Io, agent: *agent_mod.AgentLoop)
     bw.writeStreamingAll(io, l4) catch {};
 }
 
-/// `/compact` forces one compaction pass using the default (or custom) summary
-/// prompt. Manual compactions bypass the circuit breaker on purpose: the breaker
+/// `/compact [instruction]` forces one unified Layer 3 compaction pass.
+/// Manual compactions bypass the circuit breaker on purpose: the breaker
 /// exists to stop an *automatic* loop, not to lock the user out of their own tool.
-fn handleCompactSlash(alloc: Allocator, io: std.Io, agent: *agent_mod.AgentLoop) void {
+fn handleCompactSlash(alloc: Allocator, io: std.Io, agent: *agent_mod.AgentLoop, instruction: ?[]const u8) void {
+    _ = alloc;
     const bw = std.Io.File.stdout();
-
-    const plan = agent.planProactiveCompaction(.manual) orelse {
-        bw.writeStreamingAll(io, "[compact] nothing to compact (history too short or already minimal).\n") catch {};
-        return;
-    };
-
     bw.writeStreamingAll(io, "[compact] summarizing...\n") catch {};
 
-    var instr = std.ArrayList(u8).initCapacity(alloc, 512) catch return;
-    defer instr.deinit(alloc);
-    agent.compactionInstruction(&instr) catch return;
+    var outcome = agent.compactLayer3(0, .{ .reason = .manual, .instruction = instruction });
+    defer outcome.deinit(agent.alloc);
 
-    const summary = agent.summarizeForCompaction(instr.items) catch |e| {
-        _ = agent.recordCompactionFailure(0, @errorName(e));
-        var buf: [256]u8 = undefined;
-        const msg = std.fmt.bufPrint(&buf, "[compact] summarizer failed ({s}); history left untouched.\n", .{@errorName(e)}) catch return;
-        bw.writeStreamingAll(io, msg) catch {};
-        return;
+    var buf: [384]u8 = undefined;
+    const msg = switch (outcome) {
+        .compacted => |c| std.fmt.bufPrint(&buf, "[compact] done: dropped {d} msgs, kept {d}, tok {d} -> {d}, summary {d}, offload={s}\n", .{
+            c.dropped_msgs, c.kept_msgs, c.tokens_before, c.tokens_after, c.summary_tokens, c.offload_path orelse "none",
+        }) catch return,
+        .noop => |r| std.fmt.bufPrint(&buf, "[compact] nothing to compact ({s}).\n", .{@tagName(r)}) catch return,
+        .failed => |r| std.fmt.bufPrint(&buf, "[compact] failed ({s}); history left untouched.\n", .{@tagName(r)}) catch return,
     };
-    defer alloc.free(summary);
-
-    agent.applyCompaction(0, plan, summary) catch |e| {
-        var buf: [256]u8 = undefined;
-        const msg = std.fmt.bufPrint(&buf, "[compact] aborted ({s}); history left untouched.\n", .{@errorName(e)}) catch return;
-        bw.writeStreamingAll(io, msg) catch {};
-        return;
-    };
-
-    var buf: [256]u8 = undefined;
-    const done = std.fmt.bufPrint(&buf, "[compact] done: dropped {d} messages, kept {d} turns verbatim.\n", .{ plan.dropped, plan.kept_turns }) catch return;
-    bw.writeStreamingAll(io, done) catch {};
+    bw.writeStreamingAll(io, msg) catch {};
 }
 
 fn handleStatsSlash(alloc: Allocator, io: std.Io, args_raw: []const u8) void {
@@ -562,7 +547,8 @@ pub fn handleSlashCommand(alloc: Allocator, io: std.Io, agent: *agent_mod.AgentL
         return true;
     }
     if (std.mem.startsWith(u8, input, "/compact")) {
-        handleCompactSlash(alloc, io, agent);
+        const rest = std.mem.trim(u8, input["/compact".len..], " \t");
+        handleCompactSlash(alloc, io, agent, if (rest.len > 0) rest else null);
         return true;
     }
     if (tryExecuteCustomSlashCommand(alloc, io, agent, input) catch false) return true;
@@ -770,7 +756,7 @@ fn printAdvancedConfigHelp(io: std.Io) void {
         \\  MINI_MEMACT_ENABLED          Enable MemAct memory system ("0" to disable)
         \\  MINI_CONTEXT_WINDOW          Context window size in tokens (auto-detected if unset)
         \\  MINI_CTX_SAFETY_MARGIN       Safety margin ratio for context (default: 0.15)
-        \\  MINI_CTX_COMPACT_THRESHOLD   History compaction trigger ratio (default: 0.85)
+        \\  MINI_CTX_COMPACT_THRESHOLD   Layer 3 compaction trigger ratio (default: 0.75)
         \\  MINI_MEMACT_TOP_K            Max memory items injected into prompt (default: 8)
         \\  MINI_MEMACT_MEMORY_BUDGET    Token budget for memory block (default: 2000)
         \\  MINI_MEMACT_EXTRACT          Memory extraction mode: async|sync|off (default: async)

@@ -239,6 +239,25 @@ pub fn applyMediaJsonConfig(cfg: *const JsonConfig, env_map: *std.process.Enviro
 pub fn applyPlanningJsonConfig(cfg: *const JsonConfig, env_map: *std.process.Environ.Map) usize {
     var count: usize = 0;
     if (cfg.tool_timeout_default_ms) |val| count += setEnvInt(u32, env_map, "MINI_TOOL_TIMEOUT_DEFAULT_MS", val);
+    if (cfg.clearing_enabled) |val| count += setEnvBool(env_map, "MINI_CLEARING_ENABLED", val);
+    if (cfg.clearing_fallback_on_breaker) |val| count += setEnvBool(env_map, "MINI_CLEARING_FALLBACK_ON_BREAKER", val);
+    if (cfg.clearing_trigger_tokens) |val| count += setEnvInt(u64, env_map, "MINI_CLEARING_TRIGGER_TOKENS", val);
+    if (cfg.clearing_keep_tool_uses) |val| count += setEnvInt(usize, env_map, "MINI_CLEARING_KEEP_TOOL_USES", val);
+    if (cfg.clearing_clear_at_least) |val| count += setEnvInt(u64, env_map, "MINI_CLEARING_CLEAR_AT_LEAST", val);
+    if (cfg.clearing_exclude_tools) |val| count += setEnvDefault(env_map, "MINI_CLEARING_EXCLUDE_TOOLS", val);
+    if (cfg.micro_compact_enabled) |val| count += setEnvBool(env_map, "MINI_MICRO_COMPACT_ENABLED", val);
+    if (cfg.micro_compact_tool_result_threshold) |val| count += setEnvInt(u64, env_map, "MINI_MICRO_COMPACT_TOOL_RESULT_THRESHOLD", val);
+    if (cfg.micro_compact_min_age_turns) |val| count += setEnvInt(usize, env_map, "MINI_MICRO_COMPACT_MIN_AGE_TURNS", val);
+    if (cfg.compaction_enabled) |val| count += setEnvBool(env_map, "MINI_COMPACTION_ENABLED", val);
+    if (cfg.compaction_trigger_ratio) |val| count += setEnvFloat(env_map, "MINI_CTX_COMPACT_THRESHOLD", val);
+    if (cfg.compaction_keep_recent_tokens) |val| count += setEnvInt(u64, env_map, "MINI_COMPACTION_KEEP_RECENT_TOKENS", val);
+    if (cfg.compaction_keep_recent_min_turns) |val| count += setEnvInt(usize, env_map, "MINI_COMPACTION_KEEP_RECENT_MIN_TURNS", val);
+    if (cfg.compaction_summary_max_tokens) |val| count += setEnvInt(u64, env_map, "MINI_COMPACTION_SUMMARY_MAX_TOKENS", val);
+    if (cfg.compaction_max_consecutive_failures) |val| count += setEnvInt(usize, env_map, "MINI_COMPACTION_MAX_CONSECUTIVE_FAILURES", val);
+    if (cfg.compaction_custom_instruction) |val| count += setEnvDefault(env_map, "MINI_COMPACTION_CUSTOM_INSTRUCTION", val);
+    if (cfg.compaction_cheap_summarizer) |val| count += setEnvBool(env_map, "MINI_COMPACTION_CHEAP_SUMMARIZER", val);
+    if (cfg.repeat_command_threshold) |val| count += setEnvInt(usize, env_map, "MINI_REPEAT_COMMAND_THRESHOLD", val);
+    if (cfg.read_only_ratio_guard) |val| count += setEnvFloat(env_map, "MINI_READ_ONLY_RATIO_GUARD", val);
     return count;
 }
 

@@ -95,6 +95,11 @@ pub const shrunk_tool_result_marker = "[Large tool result shrunk";
 pub const shrunk_tool_result_fmt =
     shrunk_tool_result_marker ++ ": {s} result ({d} tokens) removed to keep context small. Re-run the tool if the data is needed again.]";
 
+/// Layer 2 micro-compact placeholder when an offload path is preserved on disk.
+/// Format args: {s} = tool name, {d} = freed tokens, {s} = offload path.
+pub const shrunk_tool_result_disk_fmt =
+    shrunk_tool_result_marker ++ ": {s} result ({d} tokens) offloaded to disk: {s} — read/grep it instead of re-fetching.]";
+
 /// Envelope wrapping runtime system events appended as user-side observations.
 /// Format args: {s} = event message text.
 pub const system_event_envelope_fmt = "<system-event>\n{s}\n</system-event>";
@@ -217,19 +222,56 @@ pub const memact_memory_footer = "[/MemAct Semantic Memory]\n";
 // Context compaction prompts (MemAct & legacy)
 // ---------------------------------------------------------------------------
 
+/// Compact system prompt for Layer 3 summarizer calls (`compaction_cheap_summarizer`).
+pub const compaction_system_prompt =
+    \\You are the Layer 3 context compactor. Produce a concise, factual Markdown summary using the requested sections. Do not call any tools and do not output thinking traces.
+    \\
+;
+
 /// Default Layer 3 compaction summarization prompt when no custom instruction is set.
 pub const compaction_default_instruction =
-    \\Summarize the conversation so far so work can continue in a fresh context window.
-    \\Do not call any tools. Write only the summary.
+    \\Summarize the dropped conversation into a structured Markdown state document so work continues cleanly without amnesia.
+    \\Do not call any tools. Do not include thinking/reasoning traces. Write only the summary using EXACTLY these headings:
     \\
-    \\Keep: current goal, key decisions and why,
-    \\failing tests and the current error, files currently being edited,
-    \\user messages that are still binding, what was tried and what failed.
+    \\## Goal
+    \\## Constraints & Preferences
+    \\## Progress
+    \\### Done
+    \\- [x] ...
+    \\### In Progress
+    \\- [ ] ...
+    \\### Blocked
+    \\- ...
+    \\## Key Decisions
+    \\## Next Steps
+    \\1. ...
+    \\## Critical Context
+    \\## read-files
+    \\## modified-files
+    \\## offload
+    \\- <exact path(s) to phase_*.txt or offloaded tool outputs>
     \\
-    \\Drop: verbatim tool output that can be re-fetched, redundant reasoning.
-    \\
-    \\End with a section "User messages (verbatim)" copying binding user instructions.
+    \\Rules:
+    \\- Copy binding user instructions verbatim under `## Constraints & Preferences`.
+    \\- If a previous summary is present, MERGE and UPDATE it — keep still-valid Goal, Constraints, Progress, Next Steps, read-files, modified-files, and offload paths.
+    \\- Summarize large tool outputs concisely; never paste verbatim dumps. Keep exact file paths and offload pointers.
+    \\- If `_work/plan.md` exists or was updated, reflect its current status.
 ;
+
+/// Loop-guard reminder when the same tool call/command is repeated >= threshold.
+/// Format args: {s} = tool name, {d} = repeat count.
+pub const loop_guard_repeat_fmt =
+    "Loop guard: tool '{s}' was called with identical arguments {d} times in this turn. Stop repeating the same inspection — check `_work/plan.md` or previous outputs, then move directly to the next edit or concrete deliverable.";
+
+/// Loop-guard reminder when exploration ratio is high with no file writes.
+/// Format args: {d} = readonly count, {d} = total calls.
+pub const loop_guard_readonly_fmt =
+    "Loop guard: {d}/{d} tool calls in this turn are read-only with no file edits/writes yet. Record findings and next steps in `_work/plan.md` (Goal / Next steps / Status) and proceed to concrete edits or answer the user.";
+
+/// Loop-guard warning when Layer 3 compacts repeatedly in a single turn.
+/// Format args: {d} = compaction count in this turn.
+pub const loop_guard_compaction_count_fmt =
+    "Loop guard: Layer 3 compaction has run {d} times in this single turn. Persist key state to `_work/plan.md` and converge on the deliverable instead of continuing broad exploration.";
 
 /// Prefix wrapper for MemAct summary message placed at history[1].
 /// Format args: {s} = summary text.

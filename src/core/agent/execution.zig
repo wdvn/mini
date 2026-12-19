@@ -363,6 +363,9 @@ pub fn executeTools(self: *AgentLoop, act_id: usize, response: *const proto.Resp
     var had_non_exploratory = false;
     var last_was_mutation = false;
     var interrupted_from_idx: ?usize = null;
+    var pending_guard_repeat_tool: ?[]const u8 = null;
+    var pending_guard_repeat_count: usize = 0;
+    var pending_guard_readonly: ?struct { readonly: usize, total: usize } = null;
 
     // Same-response duplicate guard: identical tool name + args appearing
     // multiple times in ONE assistant response is almost always a model
@@ -417,6 +420,27 @@ pub fn executeTools(self: *AgentLoop, act_id: usize, response: *const proto.Resp
                 const is_exp = loop_monitor.isExploratoryToolCall(tu.name, tu.input_json);
                 const is_mut = loop_monitor.isMutatingTool(tu.name);
                 const is_verif = isVerificationBashCall(tu.name, tu.input_json);
+                if (loop_monitor.recordLoopGuardToolCall(
+                    self,
+                    tu.name,
+                    tu.input_json,
+                    self.config.repeat_command_threshold,
+                    self.config.read_only_ratio_guard,
+                )) |notice| {
+                    switch (notice) {
+                        .repeat => |cnt| {
+                            if (pending_guard_repeat_tool == null) {
+                                pending_guard_repeat_tool = tu.name;
+                                pending_guard_repeat_count = cnt;
+                            }
+                        },
+                        .readonly_ratio => |ro| {
+                            if (pending_guard_readonly == null) {
+                                pending_guard_readonly = .{ .readonly = ro.readonly, .total = ro.total };
+                            }
+                        },
+                    }
+                }
                 if (!is_exp) had_non_exploratory = true;
                 if (is_mut) {
                     had_mutation = true;
@@ -440,6 +464,19 @@ pub fn executeTools(self: *AgentLoop, act_id: usize, response: *const proto.Resp
     }
 
     try recordToolResultsToHistory(self, results.items);
+    if (pending_guard_repeat_tool) |tname| {
+        var guard_buf: [320]u8 = undefined;
+        if (std.fmt.bufPrint(&guard_buf, prompts_mod.loop_guard_repeat_fmt, .{ tname, pending_guard_repeat_count })) |msg| {
+            self.history.addSystemEventObservation(msg) catch {};
+            if (!utils.isSubagent()) main.stderrPrint("\x1b[33m[agent] ⚠ {s}\x1b[0m\n", .{msg});
+        } else |_| {}
+    } else if (pending_guard_readonly) |ro| {
+        var guard_buf: [320]u8 = undefined;
+        if (std.fmt.bufPrint(&guard_buf, prompts_mod.loop_guard_readonly_fmt, .{ ro.readonly, ro.total })) |msg| {
+            self.history.addSystemEventObservation(msg) catch {};
+            if (!utils.isSubagent()) main.stderrPrint("\x1b[33m[agent] ⚠ {s}\x1b[0m\n", .{msg});
+        } else |_| {}
+    }
     self.last_act_failed = any_tool_err;
     if (any_tool_err) {
         self.last_act_kind = .failed;

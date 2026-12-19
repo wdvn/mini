@@ -132,17 +132,14 @@ pub const Config = struct {
     memact_pg_auto_populate: bool = true,
 
     // History
-    /// Layer 1 proactive tool-result clearing (off by default; opt-in).
-    clearing_enabled: bool = true,
+    /// Layer 1 proactive tool-result clearing (off by default; fallback when Layer 3 fails/trips).
+    clearing_enabled: bool = false,
+    /// Allow Layer 1 clearing as an emergency fallback when Layer 3 breaker opens or fails.
+    clearing_fallback_on_breaker: bool = true,
     /// Absolute input-token ceiling that arms clearing. 0 disables the
     /// absolute arm, leaving only `clearing_threshold_ratio`.
     clearing_trigger_tokens: u64 = 0,
-    /// Fraction of the context window that arms clearing. The smaller of this
-    /// and the absolute arm wins, so a small window clears earlier.
-    ///
-    /// 0.55 leaves room for the tool result that triggered the measure to be
-    /// re-fetched before Layer 3 (0.80) and the MemAct guard (0.85) fire, so no
-    /// two passes collapse into the same act (§12 ordering).
+    /// Fraction of the context window that arms clearing (when enabled or in fallback).
     clearing_threshold_ratio: f32 = 0.55,
     /// Window used to interpret `clearing_threshold_ratio`. 0 means "derive
     /// from `context_window`".
@@ -155,32 +152,35 @@ pub const Config = struct {
     clearing_exclude_tools: []const u8 = "memory_write,compact",
 
     // Layer 2 — micro-compact (layered context proposal §6)
-    /// Layer 2 micro-compaction. Off by default (opt-in).
+    /// Layer 2 micro-compaction (cheap oversized tool-result offload step).
     micro_compact_enabled: bool = true,
     /// A single tool result above this many tokens is a shrink candidate.
     micro_compact_tool_result_threshold: u64 = 8_000,
     /// The result must have aged this many user turns without re-request.
     micro_compact_min_age_turns: usize = 3,
 
-    // Layer 3 — compaction (layered context proposal §7)
-    /// Layer 3 compaction. Off by default until the §11 experiment is run.
+    // Layer 3 — compaction (unified compactor, issue #117)
+    /// Layer 3 compaction (enabled by default; primary context compression path).
     compaction_enabled: bool = true,
-    /// Layer 3 shares the single `ctx_compact_threshold` ratio with MemAct.
-    /// No parallel absolute-token field: it always lost to the ratio arm (min
-    /// of 150_000 vs 0.80 * 128_000 = 102_400), so it only ever added a second
-    /// knob that had to be kept in sync with `context_window`.
+    /// Layer 3 shares the single `ctx_compact_threshold` ratio with MemAct (default 0.75).
     /// Tokens of tail kept verbatim after the boundary.
     compaction_keep_recent_tokens: u64 = 20_000,
     /// Never compact below this many recent turns.
-    compaction_keep_recent_min_turns: usize = 3,
+    compaction_keep_recent_min_turns: usize = 2,
     /// Hard cap on the summary itself.
-    compaction_summary_max_tokens: u64 = 8_000,
+    compaction_summary_max_tokens: u64 = 4_000,
     /// Consecutive failed compactions before the breaker disables auto mode.
     compaction_max_consecutive_failures: usize = 3,
     /// Replaces the default summary prompt entirely (empty = use default).
     compaction_custom_instruction: []const u8 = "",
-    /// Opt-in cheaper summarizer; defaults off because a weak summary ruins long tasks.
-    compaction_cheap_summarizer: bool = false,
+    /// Use lower reasoning effort and compact system prompt for Layer 3 summarization.
+    compaction_cheap_summarizer: bool = true,
+
+    // Loop Guard (issue #117 §6)
+    /// Repeated identical tool/command threshold before injecting a reminder (0 = disabled).
+    repeat_command_threshold: usize = 3,
+    /// Read-only ratio threshold triggering an exploration-loop reminder (0 = disabled).
+    read_only_ratio_guard: f32 = 0.9,
 
     // Layer 4 — memory policy (layered context proposal §8)
     /// Per-entry memory token cap.
@@ -308,12 +308,25 @@ pub const JsonConfig = struct {
     micro_compact_enabled: ?bool = null,
     micro_compact_tool_result_threshold: ?u64 = null,
     micro_compact_min_age_turns: ?usize = null,
-    // History clearing
+    // History clearing (fallback)
     clearing_enabled: ?bool = null,
+    clearing_fallback_on_breaker: ?bool = null,
     clearing_trigger_tokens: ?u64 = null,
     clearing_keep_tool_uses: ?usize = null,
     clearing_clear_at_least: ?u64 = null,
     clearing_exclude_tools: ?[]const u8 = null,
+    // Layer 3 — unified compaction
+    compaction_enabled: ?bool = null,
+    compaction_trigger_ratio: ?f32 = null,
+    compaction_keep_recent_tokens: ?u64 = null,
+    compaction_keep_recent_min_turns: ?usize = null,
+    compaction_summary_max_tokens: ?u64 = null,
+    compaction_max_consecutive_failures: ?usize = null,
+    compaction_custom_instruction: ?[]const u8 = null,
+    compaction_cheap_summarizer: ?bool = null,
+    // Loop Guard (issue #117 §6)
+    repeat_command_threshold: ?usize = null,
+    read_only_ratio_guard: ?f32 = null,
     // Budget Limits
     budget_max_tokens: ?usize = null,
     // MCP

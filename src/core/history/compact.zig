@@ -226,6 +226,39 @@ pub fn compactAtBoundary(self: *History, boundary: usize, summary: []const u8) !
     self.active_turn_start = 1;
 }
 
+/// Apply a Layer 3 `compaction.Plan` verbatim without re-deriving boundaries.
+/// - When `plan.keep_anchor == null`: `[summary][tail_start..n]`.
+/// - When `plan.keep_anchor == anchor`: `[msgs[anchor]][summary][tail_start..n]`.
+pub fn compactAtPlan(self: *History, plan: compaction_mod.Plan, summary: []const u8) !void {
+    if (plan.dropped == 0) return;
+    const n = self.msgs.items.len;
+    const anchor = plan.keep_anchor orelse {
+        try compactAtBoundary(self, plan.tail_start, summary);
+        return;
+    };
+    if (anchor >= n or plan.tail_start > n or plan.dropped_prefix_end > anchor or plan.dropped_mid_end > plan.tail_start) {
+        return;
+    }
+
+    const summary_copy = try self.alloc.dupe(u8, summary);
+    errdefer self.alloc.free(summary_copy);
+    const blocks = try self.alloc.alloc(proto.ContentBlock, 1);
+    errdefer self.alloc.free(blocks);
+    blocks[0] = .{ .text = summary_copy };
+    const sum_msg = proto.Message{ .role = .user, .content = blocks, .tier = .summarized };
+
+    const anchor_msg = self.msgs.items[anchor];
+    for (self.msgs.items[0..plan.dropped_prefix_end]) |msg| types.History.freeContentBlocks(self.alloc, msg.content);
+    for (self.msgs.items[plan.dropped_mid_start..plan.dropped_mid_end]) |msg| types.History.freeContentBlocks(self.alloc, msg.content);
+
+    const tail_len = n - plan.tail_start;
+    std.mem.copyForwards(proto.Message, self.msgs.items[2 .. 2 + tail_len], self.msgs.items[plan.tail_start..n]);
+    self.msgs.items[0] = anchor_msg;
+    self.msgs.items[1] = sum_msg;
+    self.msgs.items.len = 2 + tail_len;
+    self.active_turn_start = 0;
+}
+
 pub fn compressPhase(self: *History, keep_head: usize, keep_tail: usize, summary: []const u8) !void {
     const n = self.msgs.items.len;
     const plan = planPhaseCompression(self, keep_head, keep_tail);

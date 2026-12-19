@@ -129,7 +129,7 @@ pub fn resolveMemActSettings(env_map: *const std.process.Environ.Map, openai_url
         .enabled = memact_enabled,
         .context_window = ctx_window,
         .ctx_safety_margin = if (env_map.get("MINI_CTX_SAFETY_MARGIN")) |s| std.fmt.parseFloat(f32, s) catch 0.15 else 0.15,
-        .ctx_compact_threshold = if (env_map.get("MINI_CTX_COMPACT_THRESHOLD")) |s| std.fmt.parseFloat(f32, s) catch 0.85 else 0.85,
+        .ctx_compact_threshold = if (env_map.get("MINI_CTX_COMPACT_THRESHOLD")) |s| std.fmt.parseFloat(f32, s) catch 0.75 else 0.75,
         .top_k = if (env_map.get("MINI_MEMACT_TOP_K")) |s| std.fmt.parseInt(u32, s, 10) catch 8 else 8,
         .memory_budget = if (env_map.get("MINI_MEMACT_MEMORY_BUDGET")) |s| std.fmt.parseInt(u32, s, 10) catch 2000 else 2000,
         .extract = extract,
@@ -150,8 +150,9 @@ pub const LoopAndExecutionSettings = struct {
     max_tokens: u32,
     budget_max_tokens: usize,
     history_enabled: bool,
-    // Layer 1 clearing
+    // Layer 1 clearing (fallback)
     clearing_enabled: bool,
+    clearing_fallback_on_breaker: bool,
     clearing_trigger_tokens: u64,
     clearing_threshold_ratio: f32,
     clearing_effective_window: u64,
@@ -170,6 +171,9 @@ pub const LoopAndExecutionSettings = struct {
     compaction_max_consecutive_failures: usize,
     compaction_custom_instruction: []const u8,
     compaction_cheap_summarizer: bool,
+    // Loop Guard (issue #117 §6)
+    repeat_command_threshold: usize,
+    read_only_ratio_guard: f32,
     // Layer 4 — memory policy
     memory_max_entry_tokens: u64,
     memory_max_writes_per_session: usize,
@@ -183,27 +187,30 @@ pub fn resolveLoopAndExecutionSettings(env_map: *const std.process.Environ.Map) 
     };
 
     return .{
-        // Default ON (layered context proposal §13 rollout); only an explicit "0"/"false" disables.
-        .clearing_enabled = if (env_map.get("MINI_CLEARING_ENABLED")) |v| (std.mem.eql(u8, v, "0") == false and std.mem.eql(u8, v, "false") == false) else true,
+        // Layer 1 clearing is OFF by default (issue #117): Layer 3 is the primary compactor,
+        // and Layer 1 serves only as an emergency fallback unless explicitly enabled.
+        .clearing_enabled = if (env_map.get("MINI_CLEARING_ENABLED")) |v| (std.mem.eql(u8, v, "1") or std.mem.eql(u8, v, "true")) else false,
+        .clearing_fallback_on_breaker = if (env_map.get("MINI_CLEARING_FALLBACK_ON_BREAKER")) |v| (!std.mem.eql(u8, v, "0") and !std.mem.eql(u8, v, "false")) else true,
         .clearing_trigger_tokens = if (env_map.get("MINI_CLEARING_TRIGGER_TOKENS")) |s| std.fmt.parseInt(u64, s, 10) catch 0 else 0,
         .clearing_threshold_ratio = if (env_map.get("MINI_CLEARING_THRESHOLD_RATIO")) |s| std.fmt.parseFloat(f32, s) catch 0.55 else 0.55,
         .clearing_effective_window = if (env_map.get("MINI_CLEARING_EFFECTIVE_WINDOW")) |s| std.fmt.parseInt(u64, s, 10) catch 0 else 0,
         .clearing_keep_tool_uses = if (env_map.get("MINI_CLEARING_KEEP_TOOL_USES")) |s| std.fmt.parseInt(usize, s, 10) catch 3 else 3,
         .clearing_clear_at_least = if (env_map.get("MINI_CLEARING_CLEAR_AT_LEAST")) |s| std.fmt.parseInt(u64, s, 10) catch 5_000 else 5_000,
         .clearing_exclude_tools = env_map.get("MINI_CLEARING_EXCLUDE_TOOLS") orelse "memory_write,plan_update,compact",
-        // Default ON (layered context proposal §13 rollout); only an explicit "0"/"false" disables.
+        // Layer 2 micro-compact stays ON as a cheap oversized-result offload step.
         .micro_compact_enabled = if (env_map.get("MINI_MICRO_COMPACT_ENABLED")) |v| (std.mem.eql(u8, v, "0") == false and std.mem.eql(u8, v, "false") == false) else true,
         .micro_compact_tool_result_threshold = if (env_map.get("MINI_MICRO_COMPACT_TOOL_RESULT_THRESHOLD")) |v| std.fmt.parseInt(u64, v, 10) catch 8_000 else 8_000,
         .micro_compact_min_age_turns = if (env_map.get("MINI_MICRO_COMPACT_MIN_AGE_TURNS")) |v| std.fmt.parseInt(usize, v, 10) catch 3 else 3,
-        // Default ON (layered context proposal §13 rollout); only an explicit "0"/"false" disables.
+        // Layer 3 unified compaction defaults ON (issue #117).
         .compaction_enabled = if (env_map.get("MINI_COMPACTION_ENABLED")) |v| (std.mem.eql(u8, v, "0") == false and std.mem.eql(u8, v, "false") == false) else true,
-        // 0 means "derive from context_window" — resolved below, once the window is known.
         .compaction_keep_recent_tokens = if (env_map.get("MINI_COMPACTION_KEEP_RECENT_TOKENS")) |v| std.fmt.parseInt(u64, v, 10) catch 20_000 else 20_000,
-        .compaction_keep_recent_min_turns = if (env_map.get("MINI_COMPACTION_KEEP_RECENT_MIN_TURNS")) |v| std.fmt.parseInt(usize, v, 10) catch 3 else 3,
-        .compaction_summary_max_tokens = if (env_map.get("MINI_COMPACTION_SUMMARY_MAX_TOKENS")) |v| std.fmt.parseInt(u64, v, 10) catch 8_000 else 8_000,
+        .compaction_keep_recent_min_turns = if (env_map.get("MINI_COMPACTION_KEEP_RECENT_MIN_TURNS")) |v| std.fmt.parseInt(usize, v, 10) catch 2 else 2,
+        .compaction_summary_max_tokens = if (env_map.get("MINI_COMPACTION_SUMMARY_MAX_TOKENS")) |v| std.fmt.parseInt(u64, v, 10) catch 4_000 else 4_000,
         .compaction_max_consecutive_failures = if (env_map.get("MINI_COMPACTION_MAX_CONSECUTIVE_FAILURES")) |v| std.fmt.parseInt(usize, v, 10) catch 3 else 3,
         .compaction_custom_instruction = env_map.get("MINI_COMPACTION_CUSTOM_INSTRUCTION") orelse "",
-        .compaction_cheap_summarizer = if (env_map.get("MINI_COMPACTION_CHEAP_SUMMARIZER")) |v| std.mem.eql(u8, v, "1") or std.mem.eql(u8, v, "true") else false,
+        .compaction_cheap_summarizer = if (env_map.get("MINI_COMPACTION_CHEAP_SUMMARIZER")) |v| (!std.mem.eql(u8, v, "0") and !std.mem.eql(u8, v, "false")) else true,
+        .repeat_command_threshold = if (env_map.get("MINI_REPEAT_COMMAND_THRESHOLD")) |v| std.fmt.parseInt(usize, v, 10) catch 3 else 3,
+        .read_only_ratio_guard = if (env_map.get("MINI_READ_ONLY_RATIO_GUARD")) |v| std.fmt.parseFloat(f32, v) catch 0.9 else 0.9,
         .memory_max_entry_tokens = if (env_map.get("MINI_MEMORY_MAX_ENTRY_TOKENS")) |v| std.fmt.parseInt(u64, v, 10) catch 800 else 800,
         .memory_max_writes_per_session = if (env_map.get("MINI_MEMORY_MAX_WRITES_PER_SESSION")) |v| std.fmt.parseInt(usize, v, 10) catch 10 else 10,
         .memory_dedup_similarity = if (env_map.get("MINI_MEMORY_DEDUP_SIMILARITY")) |v| std.fmt.parseFloat(f32, v) catch 0.90 else 0.90,
@@ -379,6 +386,7 @@ pub fn applyLoopAndSessionToConfig(
     cfg.budget_max_tokens = l.budget_max_tokens;
     cfg.history_enabled = l.history_enabled;
     cfg.clearing_enabled = l.clearing_enabled;
+    cfg.clearing_fallback_on_breaker = l.clearing_fallback_on_breaker;
     cfg.clearing_trigger_tokens = l.clearing_trigger_tokens;
     cfg.clearing_threshold_ratio = l.clearing_threshold_ratio;
     // Derive clearing_effective_window from cfg.context_window (already populated
@@ -398,6 +406,8 @@ pub fn applyLoopAndSessionToConfig(
     cfg.compaction_max_consecutive_failures = l.compaction_max_consecutive_failures;
     cfg.compaction_custom_instruction = l.compaction_custom_instruction;
     cfg.compaction_cheap_summarizer = l.compaction_cheap_summarizer;
+    cfg.repeat_command_threshold = l.repeat_command_threshold;
+    cfg.read_only_ratio_guard = l.read_only_ratio_guard;
     cfg.memory_max_entry_tokens = l.memory_max_entry_tokens;
     cfg.memory_max_writes_per_session = l.memory_max_writes_per_session;
     cfg.memory_dedup_similarity = l.memory_dedup_similarity;

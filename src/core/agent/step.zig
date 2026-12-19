@@ -960,23 +960,32 @@ pub fn executeStep(
 
     const history_checkpoint = self.act_history_checkpoint;
 
-    // Layer 3: compact BEFORE the working set is prepared, so this act already
-    // benefits. Auto triggers only; a failure is recorded against the breaker and
-    // never aborts the act — losing the act to a failed summarizer would turn a
-    // context problem into a task failure.
-    if (self.planProactiveCompaction(.threshold)) |plan| {
-        var instr = std.ArrayList(u8).initCapacity(self.alloc, 512) catch null;
-        if (instr) |*buf| {
-            defer buf.deinit(self.alloc);
-            self.compactionInstruction(buf) catch {};
-            if (self.summarizeForCompaction(buf.items)) |summary| {
-                defer self.alloc.free(summary);
-                self.applyCompaction(act_id, plan, summary) catch |e| {
-                    _ = self.recordCompactionFailure(act_id, @errorName(e));
-                };
-            } else |e| {
-                _ = self.recordCompactionFailure(act_id, @errorName(e));
-            }
+    // Layer 3 (unified compactor, issue #117): compact intra-turn BEFORE preparing
+    // the working set. On failure or breaker OPEN, invoke the emergency fallback
+    // ladder (Layer 2 offload/shrink -> Layer 1 clearing) so context stays bounded.
+    {
+        var outcome = self.compactLayer3(act_id, .{ .reason = .threshold });
+        defer outcome.deinit(self.alloc);
+        switch (outcome) {
+            .compacted => |c| {
+                const cfg = self.compactionConfig();
+                if (!history_mod.compaction.headroomOk(cfg, c.tokens_after)) {
+                    _ = self.runFallbackLadder(act_id, "headroom", false);
+                }
+            },
+            .failed => |fail| {
+                _ = self.runFallbackLadder(act_id, @tagName(fail), false);
+            },
+            .noop => |nr| {
+                const cfg = self.compactionConfig();
+                if (nr == .breaker_open) {
+                    if (self.estimatedContextTokens() >= history_mod.compaction.effectiveThreshold(cfg)) {
+                        _ = self.runFallbackLadder(act_id, "breaker-open", false);
+                    }
+                } else if (nr == .nothing_to_drop and !history_mod.compaction.headroomOk(cfg, self.estimatedContextTokens())) {
+                    _ = self.runFallbackLadder(act_id, "hard-limit", true);
+                }
+            },
         }
     }
 

@@ -27,6 +27,7 @@
 const std = @import("std");
 const proto = @import("../protocol.zig");
 const types = @import("types.zig");
+const clearing = @import("clearing.zig");
 const prompts_mod = @import("../prompts.zig");
 const History = types.History;
 
@@ -61,6 +62,17 @@ pub const Estimator = struct {
 
     pub fn estimate(self: Estimator, text: []const u8) u64 {
         return self.f(self.ctx, text);
+    }
+};
+
+/// Optional callback that persists an oversized tool result to disk and returns
+/// an owned path slice (freed by the caller).
+pub const OffloadWriter = struct {
+    ctx: *anyopaque,
+    f: *const fn (ctx: *anyopaque, tool_name: []const u8, tool_use_id: []const u8, content: []const u8) ?[]u8,
+
+    pub fn write(self: OffloadWriter, tool_name: []const u8, tool_use_id: []const u8, content: []const u8) ?[]u8 {
+        return self.f(self.ctx, tool_name, tool_use_id, content);
     }
 };
 
@@ -106,19 +118,56 @@ fn ageInTurns(history: *const History, index: usize) usize {
 }
 
 /// PSEUDOCODE:
-/// 1. Pass one: for every tool_result, decide whether it is a shrink candidate.
+/// 1. Pass one: protect any unconsumed trailing tool_result batch after the
+///    latest assistant message, then classify every older tool_result block.
 ///    A candidate is re-fetchable, not already shrunk, aged past
 ///    `min_age_turns`, and above the token threshold.
 /// 2. Pass two: rebuild each affected message's block array once, replacing
-///    every candidate's body with a short pointer that records the tool, the
-///    id, and the freed size so the model can re-run it.
+///    every candidate's body with a short pointer preserving any existing or
+///    newly written offload path on disk and recording that block's freed tokens.
 /// 3. Return the number of results shrunk and the estimated tokens freed.
+pub const ShrinkReport = struct {
+    shrunk: usize,
+    tokens_freed: u64,
+};
+
 pub fn shrinkOversizedToolResults(
     self: *History,
     cfg: Config,
     est: Estimator,
-) struct { shrunk: usize, tokens_freed: u64 } {
+) ShrinkReport {
+    return shrinkOversizedToolResultsWithOffload(self, cfg, est, null);
+}
+
+pub fn shrinkOversizedToolResultsWithOffload(
+    self: *History,
+    cfg: Config,
+    est: Estimator,
+    offload_writer: ?OffloadWriter,
+) ShrinkReport {
     if (!cfg.enabled) return .{ .shrunk = 0, .tokens_freed = 0 };
+
+    // Protect any unconsumed trailing tool_result batch after the last assistant msg
+    // (stopped by a non-tool user turn so consumed older results stay eligible).
+    var protected_trailing = std.StringHashMap(void).init(self.alloc);
+    defer protected_trailing.deinit();
+    var tail_idx = self.msgs.items.len;
+    while (tail_idx > 0) {
+        tail_idx -= 1;
+        const msg = self.msgs.items[tail_idx];
+        if (msg.role == .assistant) break;
+        var has_tr = false;
+        for (msg.content) |block| {
+            if (block == .tool_result) {
+                has_tr = true;
+                protected_trailing.put(block.tool_result.tool_use_id, {}) catch {};
+            }
+        }
+        if (!has_tr) {
+            protected_trailing.clearRetainingCapacity();
+            break;
+        }
+    }
 
     // Pass one: classify every tool_result block in every message.
     // (msg index, block index) pairs — collected first so the apply pass can
@@ -131,6 +180,7 @@ pub fn shrinkOversizedToolResults(
         for (msg.content, 0..) |block, bi| {
             if (block != .tool_result) continue;
             const tr = block.tool_result;
+            if (protected_trailing.contains(tr.tool_use_id)) continue;
             if (isAlreadyShrunk(tr.content)) continue;
 
             const name = toolNameFor(self, tr.tool_use_id) orelse continue;
@@ -148,7 +198,6 @@ pub fn shrinkOversizedToolResults(
 
     // Pass two: apply. Rebuild each touched message's block array once, so a
     // message with several candidate results is rewritten a single time.
-    // Group candidates by message so each message is rewritten exactly once.
     var shrunk: usize = 0;
     var mi: usize = 0;
     const n_msgs = self.msgs.items.len;
@@ -180,11 +229,27 @@ pub fn shrinkOversizedToolResults(
                 rebuilt[bi] = b;
                 continue;
             };
-            const replacement = std.fmt.allocPrint(
-                self.alloc,
-                prompts_mod.shrunk_tool_result_fmt,
-                .{ name, freed },
-            ) catch {
+            const block_tokens = est.estimate(b.tool_result.content);
+            const existing_path = clearing.extractOffloadPath(b.tool_result.content);
+            const owned_path: ?[]u8 = if (existing_path == null)
+                if (offload_writer) |ow| ow.write(name, b.tool_result.tool_use_id, b.tool_result.content) else null
+            else
+                null;
+            defer if (owned_path) |p| self.alloc.free(p);
+
+            const disk_path: ?[]const u8 = existing_path orelse owned_path;
+            const replacement = (if (disk_path) |p|
+                std.fmt.allocPrint(
+                    self.alloc,
+                    prompts_mod.shrunk_tool_result_disk_fmt,
+                    .{ name, block_tokens, p },
+                )
+            else
+                std.fmt.allocPrint(
+                    self.alloc,
+                    prompts_mod.shrunk_tool_result_fmt,
+                    .{ name, block_tokens },
+                )) catch {
                 rebuilt[bi] = b;
                 continue;
             };

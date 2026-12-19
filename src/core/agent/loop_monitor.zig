@@ -13,6 +13,8 @@ pub const CmdCount = struct {
     name_hash: u64,
     args_hash: u64,
     count: usize,
+    last_output_hash: u64 = 0,
+    has_output_hash: bool = false,
 };
 
 pub const LoopGuardNotice = union(enum) {
@@ -47,6 +49,25 @@ pub fn recordLoopGuardToolCall(
     repeat_threshold: usize,
     readonly_ratio: f32,
 ) ?LoopGuardNotice {
+    return recordLoopGuardToolCallWithOutput(self, tool_name, input_json, null, repeat_threshold, readonly_ratio);
+}
+
+/// Output-aware variant of `recordLoopGuardToolCall`: resets repeat count when
+/// identical arguments return a different output hash (e.g. re-rendered images).
+// PSEUDOCODE:
+// 1. Update total/write/readonly counters for the turn.
+// 2. Lookup (name_hash, args_hash) in turn_cmd_counts.
+// 3. If found and output_hash differs from last_output_hash, reset count to 1 and update hash.
+// 4. Otherwise increment count and update stored output_hash if provided.
+// 5. Trigger repeat notice only when count hits a multiple of repeat_threshold.
+pub fn recordLoopGuardToolCallWithOutput(
+    self: *AgentLoop,
+    tool_name: []const u8,
+    input_json: []const u8,
+    output_hash: ?u64,
+    repeat_threshold: usize,
+    readonly_ratio: f32,
+) ?LoopGuardNotice {
     self.turn_total_tool_calls += 1;
     const is_mut = isMutatingTool(tool_name) or isMutatingShellCommand(tool_name, input_json);
     const is_ro = !is_mut and isExploratoryToolCall(tool_name, input_json);
@@ -62,7 +83,19 @@ pub fn recordLoopGuardToolCall(
     var found = false;
     for (self.turn_cmd_counts.items) |*entry| {
         if (entry.name_hash == name_hash and entry.args_hash == args_hash) {
-            entry.count += 1;
+            if (output_hash) |oh| {
+                if (entry.has_output_hash and entry.last_output_hash != oh) {
+                    entry.count = 1;
+                    entry.last_output_hash = oh;
+                    entry.has_output_hash = true;
+                } else {
+                    entry.count += 1;
+                    entry.last_output_hash = oh;
+                    entry.has_output_hash = true;
+                }
+            } else {
+                entry.count += 1;
+            }
             entry_count = entry.count;
             found = true;
             break;
@@ -76,6 +109,8 @@ pub fn recordLoopGuardToolCall(
             .name_hash = name_hash,
             .args_hash = args_hash,
             .count = 1,
+            .last_output_hash = output_hash orelse 0,
+            .has_output_hash = output_hash != null,
         }) catch {};
     }
 
@@ -205,9 +240,10 @@ fn isReadOnlyBashCommand(cmd: []const u8) bool {
 }
 
 const write_markers = [_][]const u8{
-    "sed -i",  "sed --in-place", "cat <<",       "tee ",   "rm ",     "mv ",
-    "cp ",     "mkdir ",         "touch ",       "chmod ", "chown ",  "git add",
-    "git commit", "git checkout", "git reset",   "git apply", "git push",
+    "sed -i",   "sed --in-place", "cat <<",       "tee ",   "rm ",     "mv ",
+    "cp ",      "mkdir ",         "touch ",       "chmod ", "chown ",  "git add",
+    "git commit", "git checkout", "git reset",    "git apply", "git push",
+    ".write(",  "write_text(",    "write_bytes(",
 };
 
 fn hasWriteMarker(cmd: []const u8) bool {
@@ -623,4 +659,33 @@ test "loop_monitor: isExploratoryToolCall handles loops, subshells, curl, timeou
     try std.testing.expect(!isExploratoryToolCall("bash", "{\"command\":\"echo hi | tee out.txt\"}"));
     try std.testing.expect(!isExploratoryToolCall("bash", "{\"command\":\"echo hi > f.txt\"}"));
     try std.testing.expect(!isExploratoryToolCall("bash", "{\"command\":\"echo hello\"}"));
+}
+
+test "loop_monitor: recordLoopGuardToolCallWithOutput resets count when output changes and detects python writes" {
+    const alloc = std.testing.allocator;
+    var agent: AgentLoop = undefined;
+    agent.alloc = alloc;
+    agent.turn_cmd_counts = .empty;
+    agent.turn_readonly_tool_calls = 0;
+    agent.turn_write_tool_calls = 0;
+    agent.turn_total_tool_calls = 0;
+    agent.turn_readonly_warned = false;
+    agent.turn_write_warned = false;
+    defer agent.turn_cmd_counts.deinit(alloc);
+
+    const args = "{\"path\":\"/tmp/render.png\"}";
+    // 3 identical reads returning DIFFERENT output hashes -> must NOT trigger repeat guard.
+    try std.testing.expect(recordLoopGuardToolCallWithOutput(&agent, "file_read", args, 101, 3, 0.9) == null);
+    try std.testing.expect(recordLoopGuardToolCallWithOutput(&agent, "file_read", args, 202, 3, 0.9) == null);
+    try std.testing.expect(recordLoopGuardToolCallWithOutput(&agent, "file_read", args, 303, 3, 0.9) == null);
+
+    // 2 more identical reads with the SAME hash (303) -> count reaches 3 -> MUST trigger repeat guard.
+    try std.testing.expect(recordLoopGuardToolCallWithOutput(&agent, "file_read", args, 303, 3, 0.9) == null);
+    const hit = recordLoopGuardToolCallWithOutput(&agent, "file_read", args, 303, 3, 0.9).?;
+    try std.testing.expectEqual(@as(usize, 3), hit.repeat);
+
+    // Python heredoc / file write markers must classify as mutating shell commands.
+    try std.testing.expect(isMutatingShellCommand("bash", "{\"command\":\"python3 - <<'EOF'\\nopen('a.py','w').write('x')\\nEOF\"}"));
+    try std.testing.expect(isMutatingShellCommand("bash", "{\"command\":\"python3 -c \\\"Path('a.txt').write_text('hi')\\\"\"}"));
+    try std.testing.expect(isMutatingShellCommand("bash", "{\"command\":\"python3 -c \\\"Path('a.bin').write_bytes(b'x')\\\"\"}"));
 }

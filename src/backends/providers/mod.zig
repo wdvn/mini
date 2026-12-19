@@ -166,6 +166,21 @@ const agnes_def: Def = .{
     .needles = &.{"agnes"},
 };
 
+const openrouter_def: Def = .{
+    .key = "openrouter",
+    .profile = .{
+        .name = "OpenRouter",
+        .protocol = .auto,
+        .reasoning_field = .both,
+        .echo_policy = .drop,
+        .thinking_tags = .english_only,
+        .reasoning_param = .nested_reasoning_object,
+        .supports_stream_options = true,
+        .use_completion_tokens = false,
+    },
+    .needles = &.{"openrouter.ai"},
+};
+
 const generic_def: Def = .{
     .key = "generic",
     .profile = .{
@@ -191,6 +206,7 @@ pub const all = [_]Def{
     openai_def,
     vllm_def,
     agnes_def,
+    openrouter_def,
     generic_def,
 };
 
@@ -204,3 +220,4 @@ pub const xai = Entry(xai_def);
 pub const vllm = Entry(vllm_def);
 pub const generic = Entry(generic_def);
 pub const agnes = Entry(agnes_def);
+pub const openrouter = Entry(openrouter_def);

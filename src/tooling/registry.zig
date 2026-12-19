@@ -15,8 +15,9 @@
 //!   - Allowlist takes precedence over blocklist
 //!
 //! ## Core tools (always sent to API)
-//! bash, file_write, file_edit, http_request, skills
-//! (file_read, glob, grep: internal dispatch only, not exposed to the model)
+//! bash, file_read, file_write, file_edit, http_request, skills, tool_search,
+//! compress_done, invoke_subagent, memory_write
+//! (glob, grep: internal dispatch only, not exposed to the model)
 //!
 //! ## Extended tools (sent conditionally on keyword matches)
 //! See `extended_triggers` below.
@@ -468,7 +469,7 @@ pub var definitions = blk: {
     },
     .{
         .name = "file_edit",
-        .description = "Edit part of a file by replacing old_string with new_string. old_string must be unique in the file.",
+        .description = "Edit part of a file by replacing old_string with new_string. old_string must be unique in the file. Prefer file_edit/file_write over bash scripts when modifying files so edits are tracked in CAS snapshots.",
         .input_schema_json =
         \\{"type":"object","properties":{"path":{"type":"string","description":"File path to edit"},"old_string":{"type":"string","description":"Exact substring to replace"},"new_string":{"type":"string","description":"Replacement text"}},"required":["path","old_string","new_string"]}
         ,
@@ -579,9 +580,10 @@ const core_tools = [_][]const u8{
 };
 
 /// Tools always sent in deferred mode (never hidden behind tool_search).
-/// Includes context-management primitives (`invoke_subagent`, `compress_done`, `memory_write`).
+/// Includes context-management primitives (`invoke_subagent`, `compress_done`, `memory_write`)
+/// and `file_read` so reading files/images never mutates the tool prefix mid-session.
 const essential_tools = [_][]const u8{
-    "bash",       "file_write", "file_edit",
+    "bash",       "file_read", "file_write", "file_edit",
     "http_request", "skills",   "tool_search",
     "compress_done", "invoke_subagent", "memory_write",
 };
@@ -594,7 +596,7 @@ const essential_tools = [_][]const u8{
 const deferred_tools = [_][]const u8{
     "codeact",         "batch_invoke_subagents",
     "session_diagnostics", "artifact_write",  "artifact_read",
-    "artifact_list",       "file_read",
+    "artifact_list",
 };
 
 /// Grow-only session promotion set, stored in a static buffer.
@@ -657,6 +659,21 @@ pub fn promoteTool(name: []const u8) void {
     @memcpy(promoted_tools[promoted_count][0..norm.len], norm);
     promoted_tools_len[promoted_count] = norm.len;
     promoted_count += 1;
+}
+
+/// Pre-promote all tools already invoked in a restored history before Act 1
+/// so resumed sessions send a stable `tools[]` prefix across subsequent acts.
+// PSEUDOCODE:
+// 1. Walk messages and their content blocks.
+// 2. For every `.tool_use` block, call `promoteTool(tu.name)` (deduped & skips essential tools).
+pub fn promoteFromHistory(msgs: []const proto.Message) void {
+    for (msgs) |msg| {
+        for (msg.content) |block| {
+            if (block == .tool_use) {
+                promoteTool(block.tool_use.name);
+            }
+        }
+    }
 }
 
 /// True when the tool was already promoted this session.
@@ -781,6 +798,7 @@ fn executeToolSearch(alloc: Allocator, input_json: []const u8) ![]u8 {
     const mgr = g_mcp;
     g_registry_mutex.unlock();
     if (mgr) |m| {
+        m.ensureServersForSearch(query);
         const mcp_tools = m.getToolDefinitions(alloc);
         defer if (mcp_tools.len > 0) alloc.free(mcp_tools);
         for (mcp_tools) |mt| {
@@ -795,7 +813,7 @@ fn executeToolSearch(alloc: Allocator, input_json: []const u8) ![]u8 {
     }
 
     if (matches.items.len == 0) {
-        return toolSearchNoMatch(alloc, query, cands.items);
+        return toolSearchNoMatch(alloc, query, cands.items, mgr);
     }
 
     // Rank: hidden matches before already-promoted ones (only the hidden ones
@@ -1025,7 +1043,7 @@ fn tokenAtWordBoundaryCI(text: []const u8, token: []const u8) bool {
 
 /// Zero-match response for tool_search: a JSON object with a recovery hint and a
 /// short list of closest tool names (case-insensitive Levenshtein distance <= 3).
-fn toolSearchNoMatch(alloc: Allocator, query: []const u8, candidates: []const proto.ToolDefinition) ![]u8 {
+fn toolSearchNoMatch(alloc: Allocator, query: []const u8, candidates: []const proto.ToolDefinition, mgr: ?*mcp_mod.McpClientManager) ![]u8 {
     // PSEUDOCODE:
     // 1. Rank candidate tool names by CI Levenshtein distance to the query.
     // 2. Keep names within distance 3 (at most 5).
@@ -1065,7 +1083,20 @@ fn toolSearchNoMatch(alloc: Allocator, query: []const u8, candidates: []const pr
         if (i > 0) try out.writeAll(",");
         try out.printJsonString(r.name);
     }
-    try out.writeAll("]}");
+    try out.writeAll("]");
+    if (mgr) |m| {
+        const lazy = m.lazyServerNames(alloc);
+        defer if (lazy.len > 0) alloc.free(lazy);
+        if (lazy.len > 0) {
+            try out.writeAll(",\"unloaded_mcp_servers\":[");
+            for (lazy, 0..) |sname, i| {
+                if (i > 0) try out.writeAll(",");
+                try out.printJsonString(sname);
+            }
+            try out.writeAll("]");
+        }
+    }
+    try out.writeAll("}");
     return alloc.dupe(u8, out.list.items);
 }
 
@@ -1700,7 +1731,7 @@ test "registry: executeToolDetailed reports bash exit!=0 and unknown tool as err
     try std.testing.expect(removed_attach.is_error);
 }
 
-test "registry: file_read is discoverable via tool_search for images while image_attach is removed" {
+test "registry: file_read is essential by default while image_attach is removed" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -1714,11 +1745,14 @@ test "registry: file_read is discoverable via tool_search for images while image
         try std.testing.expect(!std.mem.eql(u8, td.name, "image_attach"));
     }
 
-    const out = try executeTool(alloc, std.testing.io, "tool_search",
-        \\{"query":"image","limit":5}
-    );
-    try std.testing.expect(std.mem.indexOf(u8, out, "\"name\":\"file_read\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "image_attach") == null);
+    try std.testing.expect(isEssentialTool("file_read"));
+    try std.testing.expect(!isDeferredTool("file_read"));
+    const defs = resolveDeferredTools(alloc);
+    var found_file_read = false;
+    for (defs) |td| {
+        if (std.mem.eql(u8, td.name, "file_read")) found_file_read = true;
+    }
+    try std.testing.expect(found_file_read);
     resetPromotedTools();
 }
 

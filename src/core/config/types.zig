@@ -155,13 +155,15 @@ pub const Config = struct {
     /// Layer 2 micro-compaction (cheap oversized tool-result offload step).
     micro_compact_enabled: bool = true,
     /// A single tool result above this many tokens is a shrink candidate.
-    micro_compact_tool_result_threshold: u64 = 8_000,
+    micro_compact_tool_result_threshold: u64 = 4_000,
     /// The result must have aged this many user turns without re-request.
     micro_compact_min_age_turns: usize = 3,
 
     // Layer 3 — compaction (unified compactor, issue #117)
     /// Layer 3 compaction (enabled by default; primary context compression path).
     compaction_enabled: bool = true,
+    /// Optional absolute token ceiling for auto-compaction (0 = ratio only).
+    compaction_trigger_tokens: u64 = 0,
     /// Layer 3 shares the single `ctx_compact_threshold` ratio with MemAct (default 0.75).
     /// Tokens of tail kept verbatim after the boundary.
     compaction_keep_recent_tokens: u64 = 20_000,
@@ -318,6 +320,7 @@ pub const JsonConfig = struct {
     // Layer 3 — unified compaction
     compaction_enabled: ?bool = null,
     compaction_trigger_ratio: ?f32 = null,
+    compaction_trigger_tokens: ?u64 = null,
     compaction_keep_recent_tokens: ?u64 = null,
     compaction_keep_recent_min_turns: ?usize = null,
     compaction_summary_max_tokens: ?u64 = null,

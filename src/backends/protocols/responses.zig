@@ -16,6 +16,12 @@ const TerminalEventKind = mod.TerminalEventKind;
 
 pub const endpoint_path = "/responses";
 
+// PSEUDOCODE:
+// 1. Omit reasoning if disabled or unsupported by provider profile.
+// 2. Prefer explicit reasoning_effort first (omit on "none") so max_tokens metadata
+//    never silently overrides a user-configured effort tier.
+// 3. Fall back to reasoning_max_tokens if set (clamped <= max_tokens).
+// 4. Omit "reasoning" when both effort and max_tokens are unset.
 pub fn appendResponsesReasoning(
     w: *utils.BufWriter,
     disable_reasoning_effort: bool,
@@ -25,15 +31,13 @@ pub fn appendResponsesReasoning(
     profile: provider.ProviderProfile,
 ) !void {
     if (disable_reasoning_effort or profile.reasoning_param == .unsupported) return;
-    if (reasoning_max_tokens) |rmt| {
-        const guarded_rmt = @min(rmt, max_tokens);
-        try w.print(",\"reasoning\":{{\"max_tokens\":{d}}}", .{guarded_rmt});
-    } else if (reasoning_effort) |effort| {
+    if (reasoning_effort) |effort| {
         if (!std.mem.eql(u8, effort, "none")) {
             try w.print(",\"reasoning\":{{\"effort\":\"{s}\"}}", .{effort});
         }
-    } else {
-        try w.writeAll(",\"reasoning\":{\"effort\":\"medium\"}");
+    } else if (reasoning_max_tokens) |rmt| {
+        const guarded_rmt = @min(rmt, max_tokens);
+        try w.print(",\"reasoning\":{{\"max_tokens\":{d}}}", .{guarded_rmt});
     }
 }
 
@@ -183,8 +187,7 @@ pub fn buildRequestBody(
     if (max_tokens > 0) {
         try w.print(",\"max_output_tokens\":{d}", .{max_tokens});
     }
-    const norm_effort: ?[]const u8 = capabilities.normalizeEffortForModel(model, reasoning_effort) orelse
-        (if (capabilities.isDeepSeekV4Model(model)) @as(?[]const u8, "low") else null);
+    const norm_effort: ?[]const u8 = capabilities.normalizeEffortForModel(model, reasoning_effort);
     try appendResponsesReasoning(w, disable_reasoning_effort, norm_effort, reasoning_max_tokens, max_tokens, profile);
 
     if (system_prompt.len > 0) {

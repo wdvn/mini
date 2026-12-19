@@ -273,6 +273,7 @@ fn setupSession(
             agent.history.restoreFromFile(io, spath) catch |e| {
                 stderrPrint("[main] Warning: Error loading session file '{s}': {s}, creating new session.\n", .{ spath, @errorName(e) });
             };
+            if (tools_mod.isDeferredToolsEnabled()) tools_mod.promoteFromHistory(agent.history.messages());
         } else |_| {}
     }
     return session_path;
@@ -343,6 +344,7 @@ fn setupTaskResume(
 
     // Baseline for retry-rollback machinery: end of restored prefix.
     agent.act_history_checkpoint = agent.history.len();
+    if (tools_mod.isDeferredToolsEnabled()) tools_mod.promoteFromHistory(agent.history.messages());
 
     // Anchor active_turn_start on the resumed task's request prompt if present in restored history.
     if (rec.?.request_hash != 0) {

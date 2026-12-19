@@ -6,29 +6,25 @@ const Allocator = std.mem.Allocator;
 const proto = @import("../protocol.zig");
 
 pub const TokenEstimator = struct {
-    cache: std.StringHashMap(u32),
     alloc: Allocator,
 
     pub fn init(alloc: Allocator) TokenEstimator {
-        return .{
-            .cache = std.StringHashMap(u32).init(alloc),
-            .alloc = alloc,
-        };
+        return .{ .alloc = alloc };
     }
 
     pub fn deinit(self: *TokenEstimator) void {
-        var it = self.cache.keyIterator();
-        while (it.next()) |k| {
-            self.alloc.free(k.*);
-        }
-        self.cache.deinit();
+        _ = self;
     }
 
-    /// Count CJK characters (codepoint > 0x2E80)
+    /// Count CJK characters (codepoint > 0x2E80) with a fast ASCII skip.
     fn countWideChars(text: []const u8) usize {
         var count: usize = 0;
         var i: usize = 0;
         while (i < text.len) {
+            if (text[i] < 0x80) {
+                i += 1;
+                continue;
+            }
             const bytes_len = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
             if (bytes_len > 1 and i + bytes_len <= text.len) {
                 if (std.unicode.utf8Decode(text[i .. i + bytes_len])) |cp| {
@@ -42,26 +38,22 @@ pub const TokenEstimator = struct {
         return count;
     }
 
-    /// Heuristic: ~4 chars/token for EN/code, ~1.5 chars/token for CJK.
+    /// Heuristic: ~3.4 chars/token for EN/code/JSON, ~1.4 chars/token for CJK.
+    /// Stateless (no unbounded string cache) to prevent monotonic RSS growth.
+    // PSEUDOCODE:
+    // 1. Return 0 for empty input.
+    // 2. Count wide CJK codepoints (fast-pathing ASCII bytes).
+    // 3. Compute ASCII tokens at 3.4 chars/token + CJK tokens at 1.4 chars/token.
     pub fn estimate(self: *TokenEstimator, text: []const u8) u32 {
+        _ = self;
         if (text.len == 0) return 0;
-        if (self.cache.get(text)) |v| return v;
 
         const n_cjk = countWideChars(text);
         const n_ascii = text.len - n_cjk; // approximation
 
-        const tokens_ascii = @as(u32, @intFromFloat(@as(f64, @floatFromInt(n_ascii)) / 3.8));
+        const tokens_ascii = @as(u32, @intFromFloat(@as(f64, @floatFromInt(n_ascii)) / 3.4));
         const tokens_cjk = @as(u32, @intFromFloat(@as(f64, @floatFromInt(n_cjk)) / 1.4));
-        const tokens = tokens_ascii + tokens_cjk;
-
-        // Store in cache
-        if (self.alloc.dupe(u8, text)) |dup_text| {
-            self.cache.put(dup_text, tokens) catch {
-                self.alloc.free(dup_text);
-            };
-        } else |_| {}
-
-        return tokens;
+        return tokens_ascii + tokens_cjk;
     }
 
     /// Estimate for a Message (including overhead for tool_use/result).
@@ -116,4 +108,18 @@ test "token estimator heuristic" {
 
     const vn = est.estimate("Xin chào, đây là một bài kiểm tra với tiếng Việt có dấu.");
     try std.testing.expect(vn > 0 and vn < 50);
+}
+
+test "token estimator allocates zero heap bytes across repeated distinct inputs" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    var est = TokenEstimator.init(failing.allocator());
+    defer est.deinit();
+
+    var buf: [4096]u8 = undefined;
+    for (0..32) |i| {
+        @memset(&buf, 'a' + @as(u8, @intCast(i % 26)));
+        const n = est.estimate(&buf);
+        try std.testing.expect(n > 1000);
+    }
+    try std.testing.expectEqual(@as(usize, 0), failing.allocations);
 }

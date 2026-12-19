@@ -390,6 +390,7 @@ pub fn executeTools(self: *AgentLoop, act_id: usize, response: *const proto.Resp
     var had_verification = false;
     var had_mutation = false;
     var had_non_exploratory = false;
+    var had_images = false;
     var last_was_mutation = false;
     var interrupted_from_idx: ?usize = null;
     var pending_guard_repeat_tool: ?[]const u8 = null;
@@ -447,12 +448,30 @@ pub fn executeTools(self: *AgentLoop, act_id: usize, response: *const proto.Resp
                 total_dur_ms += outcome.dur_ms;
                 if (outcome.should_break) break;
                 const is_exp = loop_monitor.isExploratoryToolCall(tu.name, tu.input_json);
-                const is_mut = loop_monitor.isMutatingTool(tu.name);
+                const is_mut = loop_monitor.isMutatingTool(tu.name) or loop_monitor.isMutatingShellCommand(tu.name, tu.input_json);
                 const is_verif = isVerificationBashCall(tu.name, tu.input_json);
-                if (loop_monitor.recordLoopGuardToolCall(
+                // Hash the returned output + image payloads so re-rendered files reset repeat count.
+                var output_hash: ?u64 = null;
+                var ri = results.items.len;
+                while (ri > 0) {
+                    ri -= 1;
+                    const r = results.items[ri];
+                    if (std.mem.eql(u8, r.tool_use_id, tu.id)) {
+                        var h = std.hash.Wyhash.init(0);
+                        h.update(r.content);
+                        for (r.images) |img| {
+                            h.update(img.media_type);
+                            h.update(img.data);
+                        }
+                        output_hash = h.final();
+                        break;
+                    }
+                }
+                if (loop_monitor.recordLoopGuardToolCallWithOutput(
                     self,
                     tu.name,
                     tu.input_json,
+                    output_hash,
                     self.config.repeat_command_threshold,
                     self.config.read_only_ratio_guard,
                 )) |notice| {
@@ -506,6 +525,12 @@ pub fn executeTools(self: *AgentLoop, act_id: usize, response: *const proto.Resp
             if (!utils.isSubagent()) main.stderrPrint("\x1b[33m[agent] ⚠ {s}\x1b[0m\n", .{msg});
         } else |_| {}
     }
+    for (results.items) |r| {
+        if (r.images.len > 0) {
+            had_images = true;
+            break;
+        }
+    }
     self.last_act_failed = any_tool_err;
     if (any_tool_err) {
         self.last_act_kind = .failed;
@@ -516,6 +541,10 @@ pub fn executeTools(self: *AgentLoop, act_id: usize, response: *const proto.Resp
     } else if (had_mutation) {
         self.last_act_kind = .mutation;
         self.consecutive_mutations += 1;
+    } else if (had_images) {
+        // Never downshift auto reasoning effort right before inspecting returned images.
+        self.last_act_kind = .none;
+        self.consecutive_mutations = 0;
     } else if (tool_count > 0 and !had_non_exploratory) {
         self.last_act_kind = .exploratory;
         self.consecutive_mutations = 0;

@@ -71,15 +71,15 @@ test "act_logger: logAct writes full JSON to act_<pid>_<act_id>_<attempt>.json" 
     defer alloc.free(buf);
     _ = try file.readStreaming(io, &.{buf});
 
-    try testing.expect(std.mem.indexOf(u8, buf, "\"session_pid\": 99999") != null);
-    try testing.expect(std.mem.indexOf(u8, buf, "\"act_id\": 1") != null);
-    try testing.expect(std.mem.indexOf(u8, buf, "\"stop_reason\": \"natural_end\"") != null);
-    try testing.expect(std.mem.indexOf(u8, buf, "\"generation_stop\": \"natural_end\"") != null);
-    try testing.expect(std.mem.indexOf(u8, buf, "\"response_validity\": \"final_text\"") != null);
-    try testing.expect(std.mem.indexOf(u8, buf, "\"agent_decision\": \"deliver_final_answer\"") != null);
-    try testing.expect(std.mem.indexOf(u8, buf, "\"backend_model\": \"gpt-5.6-luna\"") != null);
-    try testing.expect(std.mem.indexOf(u8, buf, "\"thinking\": \"Let me think...\"") != null);
-    try testing.expect(std.mem.indexOf(u8, buf, "\"stdout\": \"hi\\n\"") != null);
+    try testing.expect(std.mem.indexOf(u8, buf, "\"session_pid\":99999") != null);
+    try testing.expect(std.mem.indexOf(u8, buf, "\"act_id\":1") != null);
+    try testing.expect(std.mem.indexOf(u8, buf, "\"stop_reason\":\"natural_end\"") != null);
+    try testing.expect(std.mem.indexOf(u8, buf, "\"generation_stop\":\"natural_end\"") != null);
+    try testing.expect(std.mem.indexOf(u8, buf, "\"response_validity\":\"final_text\"") != null);
+    try testing.expect(std.mem.indexOf(u8, buf, "\"agent_decision\":\"deliver_final_answer\"") != null);
+    try testing.expect(std.mem.indexOf(u8, buf, "\"backend_model\":\"gpt-5.6-luna\"") != null);
+    try testing.expect(std.mem.indexOf(u8, buf, "\"thinking\":\"Let me think...\"") != null);
+    try testing.expect(std.mem.indexOf(u8, buf, "\"stdout\":\"hi\\n\"") != null);
 }
 
 test "act_logger: pruneOldActs retains at most N newest files" {

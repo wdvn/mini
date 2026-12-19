@@ -14,7 +14,7 @@ const tools_mod = mini.tools_mod;
 /// Names of the tools that must always be sent in deferred mode.
 /// Must match `registry.essential_tools` exactly and in order.
 const expected_essential = [_][]const u8{
-    "bash",         "file_write", "file_edit",
+    "bash",         "file_read", "file_write", "file_edit",
     "http_request", "skills",     "tool_search",
     "compress_done", "invoke_subagent", "memory_write",
 };
@@ -166,4 +166,27 @@ test "tool policy still filters the deferred list" {
             std.mem.eql(u8, td.name, "skills") or
             std.mem.eql(u8, td.name, "tool_search"));
     }
+}
+
+test "promoteFromHistory promotes deferred tools from resumed messages before Act 1" {
+    resetState();
+    defer resetState();
+
+    const blocks1 = [_]mini.proto.ContentBlock{
+        .{ .tool_use = .{ .id = "c1", .name = "artifact_read", .input_json = "{}" } },
+        .{ .tool_use = .{ .id = "c2", .name = "file_read", .input_json = "{}" } },
+    };
+    const blocks2 = [_]mini.proto.ContentBlock{
+        .{ .tool_use = .{ .id = "c3", .name = "session_diagnostics", .input_json = "{}" } },
+    };
+    const msgs = [_]mini.proto.Message{
+        .{ .role = .assistant, .content = @constCast(&blocks1) },
+        .{ .role = .assistant, .content = @constCast(&blocks2) },
+    };
+
+    tools_mod.promoteFromHistory(&msgs);
+    try std.testing.expect(tools_mod.isToolPromoted("artifact_read"));
+    try std.testing.expect(tools_mod.isToolPromoted("session_diagnostics"));
+    // Essential tools remain non-promoted (already unconditionally visible).
+    try std.testing.expect(!tools_mod.isToolPromoted("file_read"));
 }

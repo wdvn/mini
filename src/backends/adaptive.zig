@@ -220,6 +220,20 @@ pub const Client = struct {
         return false;
     }
 
+    /// Map a reasoning effort tier to an Anthropic extended-thinking token budget.
+    // PSEUDOCODE:
+    // 1. Return null for null, "none", or "minimal" (Anthropic requires budget >= 1024).
+    // 2. Map low/medium/high/xhigh/max to 1024/2048/4096/8192/16384.
+    pub fn effortToAnthropicBudget(effort: ?[]const u8) ?u32 {
+        const eff = effort orelse return null;
+        if (std.mem.eql(u8, eff, "low")) return 1024;
+        if (std.mem.eql(u8, eff, "medium")) return 2048;
+        if (std.mem.eql(u8, eff, "high")) return 4096;
+        if (std.mem.eql(u8, eff, "xhigh")) return 8192;
+        if (std.mem.eql(u8, eff, "max")) return 16384;
+        return null;
+    }
+
     /// Pure helper mapping reasoning effort / thinking budget to base stream idle timeout (seconds).
     pub fn idleTimeoutForReasoning(effort: ?[]const u8, budget: ?u32) u32 {
         // PSEUDOCODE:
@@ -299,15 +313,27 @@ pub const Client = struct {
                 msgs,
                 tools,
             ),
-            .messages => protocols.messages.buildRequestBody(
-                self.alloc,
-                self.model,
-                self.max_tokens,
-                self.active_thinking_budget orelse self.active_reasoning_max_tokens,
-                system_prompt,
-                msgs,
-                tools,
-            ),
+            .messages => blk: {
+                // PSEUDOCODE:
+                // 1. Respect disable_reasoning_effort and effort="none" by omitting thinking budget.
+                // 2. Otherwise prefer explicit thinking_budget -> reasoning_max_tokens -> derived effort budget.
+                const effort_is_none = if (self.active_reasoning_effort) |e| std.mem.eql(u8, e, "none") else false;
+                const effective_budget: ?u32 = if (self.disable_reasoning_effort or effort_is_none)
+                    null
+                else
+                    self.active_thinking_budget orelse
+                        self.active_reasoning_max_tokens orelse
+                        effortToAnthropicBudget(self.active_reasoning_effort);
+                break :blk protocols.messages.buildRequestBody(
+                    self.alloc,
+                    self.model,
+                    self.max_tokens,
+                    effective_budget,
+                    system_prompt,
+                    msgs,
+                    tools,
+                );
+            },
             .chat_completions, .auto => protocols.chat_completions.buildRequestBody(
                 self.alloc,
                 profile,
@@ -486,8 +512,15 @@ pub const Client = struct {
             }
 
             ctx.response.http_code = req_http_code;
-            // Store request body for debugging/replay
-            ctx.response.request_body = try self.alloc.dupe(u8, body);
+            // Only keep the full wire request_body on failures/timeouts or when MINI_ACT_LOG_WIRE=1
+            // to avoid duplicating ~600KB+ prompt payloads in RAM and act_*.json on healthy HTTP 200 acts.
+            const log_wire = if (utils.getEnvSlice("MINI_ACT_LOG_WIRE")) |v|
+                std.mem.eql(u8, v, "1") or std.mem.eql(u8, v, "true")
+            else
+                false;
+            if (req_http_code >= 400 or idle_aborted or deadline_exceeded or log_wire) {
+                ctx.response.request_body = try self.alloc.dupe(u8, body);
+            }
             ctx.response.stream_deadline_exceeded = deadline_exceeded;
             if (idle_aborted or deadline_exceeded) {
                 ctx.response.stop_reason = .stream_aborted;

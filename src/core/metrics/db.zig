@@ -171,6 +171,8 @@ pub const Db = struct {
         // A busy writer must never block a turn: wait briefly, then give up.
         _ = c.sqlite3_busy_timeout(handle.?, 5000);
         try db.exec("PRAGMA journal_mode = WAL;");
+        try db.exec("PRAGMA journal_size_limit = 4194304;");
+        try db.exec("PRAGMA wal_autocheckpoint = 500;");
         try db.exec("PRAGMA synchronous = NORMAL;");
         try db.exec("PRAGMA foreign_keys = ON;");
         return db;
@@ -178,6 +180,7 @@ pub const Db = struct {
 
     pub fn close(self: *Db) void {
         if (self.handle) |h| {
+            _ = c.sqlite3_exec(h, "PRAGMA wal_checkpoint(TRUNCATE);", null, null, null);
             _ = c.sqlite3_close(h);
             self.handle = null;
         }
@@ -330,4 +333,34 @@ test "open, pragma and user_version on a temp database" {
     try st.bindText(1, "hello");
     try st.bindInt(2, 42);
     try st.stepDone();
+}
+
+test "WAL size cap pragmas are applied and close truncates WAL" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var path_buf: [256]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "/tmp/mini_metrics_wal_test_{d}.db", .{std.c.getpid()});
+    var wal_buf: [264]u8 = undefined;
+    const wal_path = try std.fmt.bufPrint(&wal_buf, "{s}-wal", .{path});
+    var shm_buf: [264]u8 = undefined;
+    const shm_path = try std.fmt.bufPrint(&shm_buf, "{s}-shm", .{path});
+    defer {
+        std.Io.Dir.deleteFileAbsolute(io, path) catch {};
+        std.Io.Dir.deleteFileAbsolute(io, wal_path) catch {};
+        std.Io.Dir.deleteFileAbsolute(io, shm_path) catch {};
+    }
+
+    var db = try Db.open(path, alloc);
+    try std.testing.expectEqual(@as(i64, 4194304), try db.queryInt(alloc, "PRAGMA journal_size_limit;"));
+    try std.testing.expectEqual(@as(i64, 500), try db.queryInt(alloc, "PRAGMA wal_autocheckpoint;"));
+    try db.exec("CREATE TABLE wal_t (x INTEGER); INSERT INTO wal_t VALUES (1);");
+    db.close();
+
+    // After close(), wal_checkpoint(TRUNCATE) leaves WAL absent or 0 bytes.
+    if (std.Io.Dir.openFileAbsolute(io, wal_path, .{})) |wf| {
+        defer wf.close(io);
+        const st = try wf.stat(io);
+        try std.testing.expectEqual(@as(u64, 0), st.size);
+    } else |_| {}
 }

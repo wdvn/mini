@@ -105,8 +105,11 @@ pub const Config = struct {
     enabled: bool = false,
     /// Single ratio threshold, shared with MemAct (`ctx_compact_threshold`).
     /// 0.75 = compact once the window is 75% full. 0 disables auto-compaction
-    /// on the ratio arm, leaving only `manual`, `phase`, and `overflow` triggers.
+    /// on the ratio arm, leaving only `threshold_tokens`, `manual`, `phase`, and `overflow` triggers.
     threshold_ratio: f32 = 0.75,
+    /// Optional absolute token threshold ceiling (0 disables). When both ratio
+    /// and absolute thresholds are set, the smaller threshold wins.
+    threshold_tokens: u64 = 0,
     /// Window used to interpret `threshold_ratio`. Callers pass
     /// `Config.context_window`, which is the one value the runtime knows.
     effective_window: u64 = 128_000,
@@ -198,21 +201,29 @@ pub const State = struct {
     }
 };
 
-/// The threshold actually in force. Takes the smaller of the ratio arm and the
-/// window headroom arm (`effective_window - max_output_tokens - safety_margin_tokens`)
-/// when headroom reserves are configured and fit inside the window.
+/// The threshold actually in force. Takes the smaller of the ratio arm, the
+/// window headroom arm (`effective_window - max_output_tokens - safety_margin_tokens`),
+/// and the optional absolute `threshold_tokens` arm.
+// PSEUDOCODE:
+// 1. Compute ratio arm (if threshold_ratio > 0 and effective_window > 0), capped by headroom arm.
+// 2. If threshold_tokens > 0, take @min(computed, threshold_tokens) when computed > 0 else threshold_tokens.
 pub fn effectiveThreshold(cfg: Config) u64 {
-    if (cfg.threshold_ratio <= 0 or cfg.effective_window == 0) return 0;
-    const ratio_arm: u64 = @intFromFloat(@as(f64, cfg.threshold_ratio) * @as(f64, @floatFromInt(cfg.effective_window)));
-    if (ratio_arm == 0) return 0;
-    if (cfg.max_output_tokens > 0 or cfg.safety_margin_tokens > 0) {
-        const reserved = cfg.max_output_tokens +| cfg.safety_margin_tokens;
-        if (reserved < cfg.effective_window) {
-            const headroom_arm = cfg.effective_window - reserved;
-            return @min(ratio_arm, headroom_arm);
+    var computed: u64 = 0;
+    if (cfg.threshold_ratio > 0 and cfg.effective_window > 0) {
+        const ratio_arm: u64 = @intFromFloat(@as(f64, cfg.threshold_ratio) * @as(f64, @floatFromInt(cfg.effective_window)));
+        computed = ratio_arm;
+        if (ratio_arm > 0 and (cfg.max_output_tokens > 0 or cfg.safety_margin_tokens > 0)) {
+            const reserved = cfg.max_output_tokens +| cfg.safety_margin_tokens;
+            if (reserved < cfg.effective_window) {
+                const headroom_arm = cfg.effective_window - reserved;
+                computed = @min(ratio_arm, headroom_arm);
+            }
         }
     }
-    return ratio_arm;
+    if (cfg.threshold_tokens > 0) {
+        return if (computed > 0) @min(computed, cfg.threshold_tokens) else cfg.threshold_tokens;
+    }
+    return computed;
 }
 
 /// True when `tokens_after + max_output_tokens <= effective_window - safety_margin_tokens`.
@@ -733,4 +744,30 @@ test "planCompaction enforces min_dropped_tokens floor (#78)" {
     const cfg = Config{ .keep_recent_min_turns = 3, .keep_recent_tokens = 0, .min_dropped_tokens = 2_000 };
     const plan = planCompaction(&h, cfg, estFn(), undefined);
     try testing.expectEqual(@as(usize, 0), plan.dropped);
+}
+
+test "effectiveThreshold caps ratio arm with absolute threshold_tokens on large window" {
+    const cfg_capped = Config{
+        .enabled = true,
+        .threshold_ratio = 0.75,
+        .threshold_tokens = 150_000,
+        .effective_window = 512_000,
+    };
+    try testing.expectEqual(@as(u64, 150_000), effectiveThreshold(cfg_capped));
+
+    const cfg_abs_only = Config{
+        .enabled = true,
+        .threshold_ratio = 0,
+        .threshold_tokens = 120_000,
+        .effective_window = 512_000,
+    };
+    try testing.expectEqual(@as(u64, 120_000), effectiveThreshold(cfg_abs_only));
+
+    const cfg_ratio_smaller = Config{
+        .enabled = true,
+        .threshold_ratio = 0.75,
+        .threshold_tokens = 200_000,
+        .effective_window = 128_000,
+    };
+    try testing.expectEqual(@as(u64, 96_000), effectiveThreshold(cfg_ratio_smaller));
 }

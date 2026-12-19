@@ -57,8 +57,12 @@ pub const ActDebugData = struct {
 pub const ActLogger = struct {
     alloc: Allocator,
     acts_dir: []const u8,
+    acts_written: usize = 0,
 
     pub const default_max_act_files: usize = 100;
+    pub const default_max_act_bytes: u64 = 100 * 1024 * 1024;
+    pub const min_retained_act_files: usize = 5;
+    pub const periodic_prune_interval: usize = 20;
 
     pub fn init(alloc: Allocator, io: std.Io, acts_dir: []const u8) !ActLogger {
         const path_dup = try alloc.dupe(u8, acts_dir);
@@ -264,7 +268,7 @@ pub const ActLogger = struct {
         defer out_buf.deinit(self.alloc);
         var aw = std.Io.Writer.Allocating.fromArrayList(self.alloc, &out_buf);
 
-        try std.json.Stringify.value(sanitized, .{ .whitespace = .indent_2 }, &aw.writer);
+        try std.json.Stringify.value(sanitized, .{}, &aw.writer);
         try aw.writer.writeByte('\n');
         out_buf = aw.toArrayList();
 
@@ -273,10 +277,20 @@ pub const ActLogger = struct {
         defer file.close(io);
 
         try file.writeStreamingAll(io, out_buf.items);
-        try file.sync(io);
+
+        self.acts_written += 1;
+        if (self.acts_written % periodic_prune_interval == 0) {
+            pruneOldActs(self.alloc, io, self.acts_dir);
+        }
     }
 
-    /// Prune `act_*.json` files in the acts directory, keeping the N newest files by mtime.
+    /// Prune `act_*.json` files in the acts directory by count AND cumulative byte size,
+    /// keeping the newest files by mtime (always retaining at least `min_retained_act_files`).
+    // PSEUDOCODE:
+    // 1. Resolve max_keep (MINI_ACTS_KEEP/MINI_ACT_KEEP) and max_bytes (MINI_ACTS_MAX_MB).
+    // 2. Collect act_*.json entries with mtime_ns and byte size.
+    // 3. Sort newest-first by mtime_ns.
+    // 4. Delete entries past max_keep OR past max_bytes cumulative budget, keeping >= min_retained_act_files.
     pub fn pruneOldActs(alloc: Allocator, io: std.Io, dir_path: []const u8) void {
         const cwd = std.Io.Dir.cwd();
         var dir = cwd.openDir(io, dir_path, .{ .iterate = true }) catch return;
@@ -287,8 +301,13 @@ pub const ActLogger = struct {
             const v = std.fmt.parseInt(usize, s, 10) catch break :blk default_max_act_files;
             break :blk if (v == 0) default_max_act_files else v;
         };
+        const max_bytes: u64 = blk: {
+            const s = utils.getEnvSlice("MINI_ACTS_MAX_MB") orelse break :blk default_max_act_bytes;
+            const mb = std.fmt.parseInt(u64, std.mem.trim(u8, s, " \t"), 10) catch break :blk default_max_act_bytes;
+            break :blk if (mb == 0) default_max_act_bytes else mb * 1024 * 1024;
+        };
 
-        const Item = struct { name: []u8, mtime_ns: i96 };
+        const Item = struct { name: []u8, mtime_ns: i96, size: u64 };
         var items: std.ArrayList(Item) = .empty;
         defer {
             for (items.items) |it_| alloc.free(it_.name);
@@ -300,20 +319,17 @@ pub const ActLogger = struct {
             if (entry.kind != .file) continue;
             if (!std.mem.startsWith(u8, entry.name, "act_") or !std.mem.endsWith(u8, entry.name, ".json")) continue;
             const name_dup = alloc.dupe(u8, entry.name) catch continue;
-            const mtime_ns: i96 = blk2: {
-                const st = dir.statFile(io, entry.name, .{}) catch {
-                    alloc.free(name_dup);
-                    continue;
-                };
-                break :blk2 st.mtime.nanoseconds;
+            const st = dir.statFile(io, entry.name, .{}) catch {
+                alloc.free(name_dup);
+                continue;
             };
-            items.append(alloc, .{ .name = name_dup, .mtime_ns = mtime_ns }) catch {
+            items.append(alloc, .{ .name = name_dup, .mtime_ns = st.mtime.nanoseconds, .size = st.size }) catch {
                 alloc.free(name_dup);
                 continue;
             };
         }
 
-        if (items.items.len <= max_keep) return;
+        if (items.items.len <= min_retained_act_files) return;
 
         // Sort descending by mtime (newest first)
         std.mem.sort(Item, items.items, {}, struct {
@@ -322,8 +338,14 @@ pub const ActLogger = struct {
             }
         }.lt);
 
-        for (items.items[max_keep..]) |old| {
-            dir.deleteFile(io, old.name) catch {};
+        var total_bytes: u64 = 0;
+        for (items.items, 0..) |item, idx| {
+            total_bytes += item.size;
+            const over_count = idx >= max_keep;
+            const over_bytes = idx >= min_retained_act_files and total_bytes > max_bytes;
+            if (over_count or over_bytes) {
+                dir.deleteFile(io, item.name) catch {};
+            }
         }
     }
 };
@@ -436,4 +458,46 @@ test "ActLogger.logAct redacts large base64 inside tool_result.images" {
     try std.testing.expect(std.mem.indexOf(u8, content[0..n], "[base64 omitted: 2048 bytes]") != null);
     // Caller's original message must remain unmutated.
     try std.testing.expectEqual(@as(usize, 2048), blocks[0].tool_result.images[0].data.len);
+}
+
+test "ActLogger.pruneOldActs enforces cumulative byte cap while keeping min_retained_act_files" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(dir_path);
+
+    // Create 7 act files (~200KB each = 1.4MB > 1MB cap) and set MINI_ACTS_MAX_MB=1.
+    const payload = try alloc.alloc(u8, 200 * 1024);
+    defer alloc.free(payload);
+    @memset(payload, 'a');
+
+    for (0..7) |i| {
+        const name = try std.fmt.allocPrint(alloc, "act_1_{d}_1.json", .{i});
+        defer alloc.free(name);
+        const f = try tmp.dir.createFile(io, name, .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io, payload);
+        std.Io.sleep(io, std.Io.Duration.fromMilliseconds(5), .awake) catch {};
+    }
+
+    // Set env cap to 1MB via MINI_ACTS_MAX_MB (restore afterward).
+    const em = @import("../main.zig").getEnvironMap() orelse return;
+    const prev = em.get("MINI_ACTS_MAX_MB");
+    defer {
+        if (prev) |p| em.put("MINI_ACTS_MAX_MB", p) catch {} else _ = em.swapRemove("MINI_ACTS_MAX_MB");
+    }
+    try em.put("MINI_ACTS_MAX_MB", "1");
+
+    ActLogger.pruneOldActs(alloc, io, dir_path);
+
+    var remaining: usize = 0;
+    var it = tmp.dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.kind == .file and std.mem.startsWith(u8, entry.name, "act_")) remaining += 1;
+    }
+    // 5 * 200KB = 1000KB <= 1MB; 6th & 7th exceed cap and must be pruned.
+    try std.testing.expectEqual(@as(usize, 5), remaining);
 }

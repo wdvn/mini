@@ -75,10 +75,13 @@ fn effortRank(effort: []const u8) u8 {
 
 fn defaultBudgetForEffort(effort: ?[]const u8) u32 {
     const e = effort orelse return 2048;
+    if (std.mem.eql(u8, e, "none")) return 0;
     const rank = effortRank(e);
     if (rank <= 2) return 1024;
     if (rank == 3) return 2048;
-    return 4096;
+    if (rank == 4) return 4096;
+    if (rank == 5) return 8192;
+    return 16384;
 }
 
 fn capEffortAndBudget(
@@ -98,14 +101,16 @@ fn capEffortAndBudget(
     };
 }
 
-/// PSEUDOCODE: Phase-aware effort selection without sticky "high" (ISSUE-01):
-/// 1. Error recovery: temporary 1-act escalation to "high" (4096) on failure or JS retry (not sticky).
-/// 2. Verification passed: downshift immediately to "low" (1024) for fast result summary.
-/// 3. Plan execution: downshift to "low" (1024, honoring explicit lower config budget).
-/// 4. Exploratory phase (read/search only): downshift to "low" (1024).
-/// 5. Mutation phase: "low" (1024) once consecutive_mutations >= 2, else "medium" (2048).
-/// 6. Act 1 or routine fallback: config_effort orelse "medium" (never sticky "high").
-/// 7. Apply optional max_effort cap (MINI_REASONING_MAX_EFFORT).
+/// PSEUDOCODE: Effort selection honoring explicit config pinning (P0.1):
+/// 1. If config_effort is explicitly set, pin to config_effort (and config_budget or default)
+///    so prompt-cache keys stay stable across acts instead of flipping between tiers.
+/// 2. Otherwise (auto mode, config_effort == null), run phase-aware dynamic selection:
+///    - Error recovery: temporary 1-act escalation to "high" (4096) on failure or JS retry.
+///    - Verification passed: downshift immediately to "low" (1024) for fast result summary.
+///    - Exploratory phase (read/search only): downshift to "low" (1024).
+///    - Mutation phase: "low" (1024) once consecutive_mutations >= 2, else "medium" (2048).
+///    - Act 1 or routine fallback: "medium" (2048).
+/// 3. Apply optional max_effort cap (MINI_REASONING_MAX_EFFORT).
 pub const EffortDecision = struct {
     effort: ?[]const u8,
     budget: ?u32,
@@ -113,6 +118,9 @@ pub const EffortDecision = struct {
 
 pub fn selectReasoningEffort(s: EffortSelection) EffortDecision {
     const raw: EffortDecision = blk: {
+        if (s.config_effort) |cfg_eff| {
+            break :blk .{ .effort = cfg_eff, .budget = s.config_budget orelse defaultBudgetForEffort(cfg_eff) };
+        }
         if (s.last_act_failed or s.js_retry_count > 0 or s.last_act_kind == .failed) {
             break :blk .{ .effort = "high", .budget = 4096 };
         }
@@ -129,11 +137,9 @@ pub fn selectReasoningEffort(s: EffortSelection) EffortDecision {
             break :blk .{ .effort = "medium", .budget = 2048 };
         }
         if (s.act_id == 1) {
-            const eff = s.config_effort orelse "medium";
-            break :blk .{ .effort = eff, .budget = s.config_budget orelse defaultBudgetForEffort(eff) };
+            break :blk .{ .effort = "medium", .budget = s.config_budget orelse defaultBudgetForEffort("medium") };
         }
-        const fallback_eff = s.config_effort orelse "medium";
-        break :blk .{ .effort = fallback_eff, .budget = s.config_budget orelse defaultBudgetForEffort(fallback_eff) };
+        break :blk .{ .effort = "medium", .budget = s.config_budget orelse defaultBudgetForEffort("medium") };
     };
     const capped = capEffortAndBudget(raw.effort, raw.budget, s.max_effort);
     return .{ .effort = capped.effort, .budget = capped.budget };
@@ -178,10 +184,28 @@ test "reasoning effort selection priorities" {
     try std.testing.expectEqualStrings("low", d.effort.?);
     try std.testing.expectEqual(@as(?u32, 1024), d.budget);
 
-    // Explicit config_effort/budget on Act 1 and max_effort ceiling.
+    // Explicit config_effort pins the tier across all phases (cache-stable).
     d = selectReasoningEffort(.{ .act_id = 1, .config_effort = "low", .config_budget = 777 });
     try std.testing.expectEqualStrings("low", d.effort.?);
     try std.testing.expectEqual(@as(?u32, 777), d.budget);
+
+    d = selectReasoningEffort(.{ .act_id = 2, .config_effort = "max", .last_act_kind = .exploratory });
+    try std.testing.expectEqualStrings("max", d.effort.?);
+    try std.testing.expectEqual(@as(?u32, 16384), d.budget);
+
+    d = selectReasoningEffort(.{ .act_id = 3, .config_effort = "max", .last_act_kind = .mutation, .consecutive_mutations = 3 });
+    try std.testing.expectEqualStrings("max", d.effort.?);
+
+    d = selectReasoningEffort(.{ .act_id = 4, .config_effort = "max", .last_act_kind = .verification_passed });
+    try std.testing.expectEqualStrings("max", d.effort.?);
+
+    d = selectReasoningEffort(.{ .act_id = 5, .config_effort = "max", .last_act_failed = true });
+    try std.testing.expectEqualStrings("max", d.effort.?);
+
+    // max_effort ceiling still caps explicit config_effort.
+    d = selectReasoningEffort(.{ .act_id = 6, .config_effort = "max", .max_effort = "high" });
+    try std.testing.expectEqualStrings("high", d.effort.?);
+    try std.testing.expectEqual(@as(?u32, 4096), d.budget);
 
     d = selectReasoningEffort(.{ .act_id = 3, .last_act_failed = true, .max_effort = "medium" });
     try std.testing.expectEqualStrings("medium", d.effort.?);
@@ -217,7 +241,11 @@ pub fn stepDownEffortOnStreamAbort(effort: ?[]const u8, recovery_attempts: usize
 pub fn modulateReasoningEffort(loop: *AgentLoop, act_id: usize) void {
     if (loop.config.reasoning_effort_disabled) return;
 
-    var effective_effort: ?[]const u8 = loop.config.reasoning_effort;
+    const pinned_effort: ?[]const u8 = if (loop.runtime_reasoning_auto)
+        null
+    else
+        loop.runtime_reasoning_effort orelse loop.config.reasoning_effort;
+    var effective_effort: ?[]const u8 = pinned_effort;
     var effective_budget: ?u32 = loop.config.thinking_budget_tokens;
     var effective_reasoning_max: ?u32 = loop.config.reasoning_max_tokens;
 
@@ -227,7 +255,7 @@ pub fn modulateReasoningEffort(loop: *AgentLoop, act_id: usize) void {
         if (override.budget_tokens) |bud| effective_budget = bud;
     } else if (loop.dynamic_thinking) {
         const decision = selectReasoningEffort(EffortSelection{
-            .config_effort = loop.config.reasoning_effort,
+            .config_effort = pinned_effort,
             .config_budget = loop.config.thinking_budget_tokens,
             .last_effort = loop.last_effort,
             .last_budget = loop.last_budget,
@@ -260,9 +288,11 @@ pub fn modulateReasoningEffort(loop: *AgentLoop, act_id: usize) void {
             loop.backend.model(),
         )) |cap| {
             effective_effort = cap.clipEffort(effective_effort);
+            // Only clamp an explicitly configured reasoning_max_tokens; never auto-populate
+            // it from /models metadata, which would replace reasoning.effort on the wire.
             if (cap.reasoning_max_tokens) |rmt| {
-                if (effective_reasoning_max == null or effective_reasoning_max.? > rmt) {
-                    effective_reasoning_max = rmt;
+                if (effective_reasoning_max) |cur| {
+                    if (cur > rmt) effective_reasoning_max = rmt;
                 }
             }
         }
@@ -1150,7 +1180,15 @@ pub fn executeStep(
         // lets the metrics writer synthesise input+output instead.
         .total_tokens = response.usage.total_tokens,
     } else null;
-    self.last_act_context_tokens = @as(usize, self.token_estimator.estimateMessages(temp_input_msgs.items));
+    var est_ctx: usize = @as(usize, self.token_estimator.estimateMessages(temp_input_msgs.items));
+    est_ctx += @as(usize, self.token_estimator.estimate(self.config.system_prompt));
+    for (tool_defs) |td| {
+        est_ctx += 20;
+        est_ctx += @as(usize, self.token_estimator.estimate(td.name));
+        est_ctx += @as(usize, self.token_estimator.estimate(td.description));
+        est_ctx += @as(usize, self.token_estimator.estimate(td.input_schema_json));
+    }
+    self.last_act_context_tokens = est_ctx;
     // Measured input tokens are the only trustworthy clearing trigger (§5.1):
     // an estimator over a message array answers a different question than the
     // provider's own count of what it actually billed.

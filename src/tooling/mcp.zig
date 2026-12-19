@@ -364,6 +364,12 @@ pub const McpServer = struct {
     /// exactly once across interrupt, force-kill, and shutdown paths
     /// (a second close of an already-closed fd hits std's BADF panic).
     pipes_closed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// Lazy stdio MCP fields: when `is_lazy_stdio` is true and `connected` is false,
+    /// the child process is spawned on first tool_search match or tools/call.
+    is_lazy_stdio: bool = false,
+    connected: bool = true,
+    lazy_command_owned: ?[]u8 = null,
+    lazy_config_json_owned: ?[]u8 = null,
 
     /// Read 1 line from stdout_file (regardless of length), buffering 8KB chunks.
     /// Returns slice owned by caller (must free via self.alloc) or error.McpEof on EOF.
@@ -861,11 +867,96 @@ pub fn injectTimeoutSchema(alloc: std.mem.Allocator, schema_json: []const u8) ![
         // Free http strings (no-op for stdio servers).
         self.deinitHttp();
 
-        // Free argv items, recv_buf, and server name.
+        // Free argv items, lazy stdio metadata, recv_buf, and server name.
         self.recv_buf.deinit(self.alloc);
         for (self.argv_owned) |arg| self.alloc.free(arg);
         if (self.argv_owned.len > 0) self.alloc.free(self.argv_owned);
+        if (self.lazy_command_owned) |cmd| self.alloc.free(cmd);
+        if (self.lazy_config_json_owned) |cfg| self.alloc.free(cfg);
         self.alloc.free(self.name);
+    }
+
+    /// Connect a lazy stdio MCP server on first demand (spawns process, handshakes, discovers tools).
+    // PSEUDOCODE:
+    // 1. Return immediately if already connected or not a lazy stdio server.
+    // 2. Build argv + optional child env map from stored lazy_command_owned / lazy_config_json_owned.
+    // 3. Spawn child process, protect child_pid, run handshake + discoverTools.
+    // 4. Mark connected = true on success; close/reap child and leave connected = false on failure.
+    pub fn ensureConnected(self: *McpServer) !void {
+        if (self.connected or !self.is_lazy_stdio) return;
+        const command = self.lazy_command_owned orelse return error.MissingCommand;
+        const config_json = self.lazy_config_json_owned orelse "{}";
+
+        const argv_slice = try McpClientManager.parseArgvList(self.alloc, command, config_json);
+        var argv_owned_here = true;
+        errdefer if (argv_owned_here) {
+            for (argv_slice) |arg| self.alloc.free(arg);
+            self.alloc.free(argv_slice);
+        };
+
+        var child_env_map_opt: ?std.process.Environ.Map = null;
+        defer if (child_env_map_opt) |*m| m.deinit();
+        if (json.findObject(config_json, "env") != null) {
+            const base_map = main.getEnvironMap();
+            var child_map = if (base_map) |bm|
+                try bm.clone(self.alloc)
+            else
+                std.process.Environ.Map.init(self.alloc);
+            errdefer child_map.deinit();
+            try McpClientManager.populateEnvMap(&child_map, config_json);
+            child_env_map_opt = child_map;
+        }
+
+        const child = try std.process.spawn(main.g_io, .{
+            .argv = argv_slice,
+            .environ_map = if (child_env_map_opt) |*m| m else null,
+            .stdin = .pipe,
+            .stdout = .pipe,
+        });
+        if (comptime builtin.os.tag != .windows) {
+            if (child.id) |pid| {
+                if (pid > 0) process_manager.protectChildPid(@intCast(pid));
+            }
+        }
+
+        self.child = child;
+        self.child_pid = child.id;
+        self.stdin_file = child.stdin;
+        self.stdout_file = child.stdout;
+        self.argv_owned = argv_slice;
+        self.pipes_closed.store(false, .release);
+        argv_owned_here = false;
+
+        self.handshake() catch |e| {
+            self.cleanupFailedLazySpawn();
+            return e;
+        };
+        self.discoverTools() catch |e| {
+            self.cleanupFailedLazySpawn();
+            return e;
+        };
+        self.connected = true;
+        main.stderrPrint("[mcp] {s}: stdio server spawned on demand ({d} tools)\n", .{ self.name, self.tools.items.len });
+    }
+
+    fn cleanupFailedLazySpawn(self: *McpServer) void {
+        const io = main.getIo();
+        _ = self.closePipesOnce();
+        if (self.child) |*ch| {
+            if (ch.id != null) _ = ch.wait(io) catch {};
+        }
+        self.child = null;
+        if (comptime builtin.os.tag != .windows) {
+            if (self.child_pid) |pid| {
+                if (pid > 0) process_manager.unprotectChildPid(@intCast(pid));
+            }
+        }
+        self.child_pid = null;
+        self.freeDiscoveredTools();
+        self.recv_buf.clearRetainingCapacity();
+        for (self.argv_owned) |arg| self.alloc.free(arg);
+        if (self.argv_owned.len > 0) self.alloc.free(self.argv_owned);
+        self.argv_owned = &.{};
     }
 };
 
@@ -961,6 +1052,25 @@ pub const McpClientManager = struct {
                 continue;
             }
             if (command == null) continue;
+
+            const eager_stdio = blk: {
+                if (utils.getEnvSlice("MINI_MCP_EAGER")) |v| {
+                    const t = std.mem.trim(u8, v, " \t");
+                    if (std.mem.eql(u8, t, "1") or std.mem.eql(u8, t, "true")) break :blk true;
+                }
+                if (utils.getEnvSlice("MINI_DEFERRED_TOOLS")) |v| {
+                    const t = std.mem.trim(u8, v, " \t");
+                    if (std.mem.eql(u8, t, "0") or std.mem.eql(u8, t, "false")) break :blk true;
+                }
+                break :blk false;
+            };
+
+            if (!eager_stdio) {
+                self.registerLazyStdioServer(server_name, command.?, server_cfg) catch |e| {
+                    main.stderrPrint("[mcp] Error registering lazy server {s}: {s}\n", .{ server_name, @errorName(e) });
+                };
+                continue;
+            }
 
             self.spawnServer(server_name, command.?, server_cfg) catch |e| {
                 main.stderrPrint("[mcp] Error spawning {s}: {s}\n", .{ server_name, @errorName(e) });
@@ -1193,6 +1303,84 @@ pub const McpClientManager = struct {
         try self.servers.append(self.alloc, server);
     }
 
+    fn registerLazyStdioServer(self: *McpClientManager, name: []const u8, command: []const u8, config_json: []const u8) !void {
+        const name_copy = try self.alloc.dupe(u8, name);
+        errdefer self.alloc.free(name_copy);
+        const cmd_copy = try self.alloc.dupe(u8, command);
+        errdefer self.alloc.free(cmd_copy);
+        const cfg_copy = try self.alloc.dupe(u8, config_json);
+        errdefer self.alloc.free(cfg_copy);
+
+        try self.servers.append(self.alloc, .{
+            .alloc = self.alloc,
+            .name = name_copy,
+            .tools = .empty,
+            .is_lazy_stdio = true,
+            .connected = false,
+            .lazy_command_owned = cmd_copy,
+            .lazy_config_json_owned = cfg_copy,
+        });
+        main.stderrPrint("[mcp] {s}: stdio server configured (lazy, spawns on demand)\n", .{name});
+    }
+
+    fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+        if (needle.len == 0 or needle.len > haystack.len) return false;
+        var i: usize = 0;
+        while (i + needle.len <= haystack.len) : (i += 1) {
+            if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+        }
+        return false;
+    }
+
+    /// Connect a lazy stdio server if `prefixed_name` starts with `<server.name>__`.
+    pub fn ensureServerForTool(self: *McpClientManager, prefixed_name: []const u8) void {
+        const sep = std.mem.indexOf(u8, prefixed_name, "__") orelse return;
+        const prefix = prefixed_name[0..sep];
+        for (self.servers.items) |*server| {
+            if (!server.connected and std.mem.eql(u8, server.name, prefix)) {
+                server.ensureConnected() catch |e| {
+                    main.stderrPrint("[mcp] {s}: lazy connect failed ({s})\n", .{ server.name, @errorName(e) });
+                };
+                return;
+            }
+        }
+    }
+
+    /// Connect lazy stdio servers matching a `tool_search` query (empty/"mcp" or token len >= 3).
+    pub fn ensureServersForSearch(self: *McpClientManager, query: []const u8) void {
+        const trimmed = std.mem.trim(u8, query, " \t\r\n");
+        const match_all = trimmed.len == 0 or std.ascii.eqlIgnoreCase(trimmed, "mcp");
+        for (self.servers.items) |*server| {
+            if (server.connected or !server.is_lazy_stdio) continue;
+            var should_connect = match_all;
+            if (!should_connect) {
+                var it = std.mem.tokenizeAny(u8, trimmed, " \t_-/.,:");
+                while (it.next()) |tok| {
+                    if (tok.len >= 3 and (containsIgnoreCase(server.name, tok) or containsIgnoreCase(tok, server.name))) {
+                        should_connect = true;
+                        break;
+                    }
+                }
+            }
+            if (should_connect) {
+                server.ensureConnected() catch |e| {
+                    main.stderrPrint("[mcp] {s}: lazy connect failed ({s})\n", .{ server.name, @errorName(e) });
+                };
+            }
+        }
+    }
+
+    /// Return names of lazy stdio servers that have not been spawned yet (caller frees slice).
+    pub fn lazyServerNames(self: *const McpClientManager, alloc: Allocator) [][]const u8 {
+        var list = std.ArrayListUnmanaged([]const u8).empty;
+        for (self.servers.items) |server| {
+            if (!server.connected and server.is_lazy_stdio) {
+                list.append(alloc, server.name) catch break;
+            }
+        }
+        return list.toOwnedSlice(alloc) catch &.{};
+    }
+
     /// Find and invoke tool by prefixed name returning structured text + native image blocks.
     pub fn callToolDetailed(
         self: *McpClientManager,
@@ -1202,6 +1390,7 @@ pub const McpClientManager = struct {
         max_image_bytes: usize,
         max_images: usize,
     ) ?McpToolResult {
+        self.ensureServerForTool(prefixed_name);
         for (self.servers.items) |*server| {
             for (server.tools.items) |tool| {
                 if (std.mem.eql(u8, tool.prefixed_name, prefixed_name)) {
@@ -1275,6 +1464,27 @@ test "mcp parseConfig accepts servers and mcpServers" {
 
     mgr.parseConfig("{\"servers\":{}}");
     try std.testing.expectEqual(@as(usize, 0), mgr.toolCount());
+}
+
+test "mcp parseConfig registers stdio server lazily without spawning process" {
+    const alloc = std.testing.allocator;
+    var mgr = McpClientManager.init(alloc);
+    defer mgr.deinit();
+
+    mgr.parseConfig(
+        \\{"servers":{"playwright-extension":{"command":"nonexistent-binary-should-not-spawn","args":["--test"]}}}
+    );
+    try std.testing.expectEqual(@as(usize, 1), mgr.servers.items.len);
+    const s = &mgr.servers.items[0];
+    try std.testing.expect(s.is_lazy_stdio);
+    try std.testing.expect(!s.connected);
+    try std.testing.expect(s.child == null);
+    try std.testing.expectEqual(@as(usize, 0), mgr.toolCount());
+
+    const lazy = mgr.lazyServerNames(alloc);
+    defer alloc.free(lazy);
+    try std.testing.expectEqual(@as(usize, 1), lazy.len);
+    try std.testing.expectEqualStrings("playwright-extension", lazy[0]);
 }
 
 // Reproduces the exact allocation+cleanup sequence of spawnHttpServer's fail

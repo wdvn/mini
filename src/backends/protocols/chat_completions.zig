@@ -9,6 +9,7 @@ const proto = @import("../../core/protocol.zig");
 const json = @import("../../core/json.zig");
 const utils = @import("../../core/utils.zig");
 const provider = @import("../provider.zig");
+const capabilities = @import("../capabilities.zig");
 const mod = @import("mod.zig");
 const StreamCtx = mod.StreamCtx;
 const TerminalEventKind = mod.TerminalEventKind;
@@ -42,6 +43,12 @@ const ChatChunk = struct {
     usage: ?ChatUsageJson = null,
 };
 
+// PSEUDOCODE:
+// 1. Return empty if disabled or unsupported by provider profile.
+// 2. Prefer explicit reasoning_effort first (return empty on "none") so max_tokens
+//    never silently overrides a configured effort tier.
+// 3. Otherwise emit nested reasoning.max_tokens only for .nested_reasoning_object
+//    profiles (top_level_effort providers reject nested reasoning objects).
 pub fn resolveReasoningEffortStr(
     profile: provider.ProviderProfile,
     disable_reasoning_effort: bool,
@@ -51,20 +58,22 @@ pub fn resolveReasoningEffortStr(
     buf: *[64]u8,
 ) []const u8 {
     if (disable_reasoning_effort or profile.reasoning_param == .unsupported) return "";
-    if (reasoning_max_tokens) |rmt| {
-        const guarded_rmt = @min(rmt, max_tokens);
+    if (reasoning_effort) |effort| {
+        if (std.mem.eql(u8, effort, "none")) return "";
         return switch (profile.reasoning_param) {
-            .nested_reasoning_object, .top_level_effort => std.fmt.bufPrint(buf, "\"reasoning\":{{\"max_tokens\":{d}}},", .{guarded_rmt}) catch "",
+            .top_level_effort => std.fmt.bufPrint(buf, "\"reasoning_effort\":\"{s}\",", .{effort}) catch "",
+            .nested_reasoning_object => std.fmt.bufPrint(buf, "\"reasoning\":{{\"effort\":\"{s}\"}},", .{effort}) catch "",
             .unsupported => "",
         };
     }
-    const effort = reasoning_effort orelse return "";
-    if (std.mem.eql(u8, effort, "none")) return "";
-    return switch (profile.reasoning_param) {
-        .top_level_effort => std.fmt.bufPrint(buf, "\"reasoning_effort\":\"{s}\",", .{effort}) catch "",
-        .nested_reasoning_object => std.fmt.bufPrint(buf, "\"reasoning\":{{\"effort\":\"{s}\"}},", .{effort}) catch "",
-        .unsupported => "",
-    };
+    if (reasoning_max_tokens) |rmt| {
+        const guarded_rmt = @min(rmt, max_tokens);
+        return switch (profile.reasoning_param) {
+            .nested_reasoning_object => std.fmt.bufPrint(buf, "\"reasoning\":{{\"max_tokens\":{d}}},", .{guarded_rmt}) catch "",
+            .top_level_effort, .unsupported => "",
+        };
+    }
+    return "";
 }
 
 pub fn appendChatTools(w: *utils.BufWriter, alloc: Allocator, tools: []const proto.ToolDefinition) !void {
@@ -244,7 +253,8 @@ pub fn buildRequestBody(
     const w = &buf;
 
     var reasoning_buf: [64]u8 = undefined;
-    const reasoning_effort_str = resolveReasoningEffortStr(profile, disable_reasoning_effort, reasoning_effort, reasoning_max_tokens, max_tokens, &reasoning_buf);
+    const norm_effort = capabilities.normalizeEffortForModel(model, reasoning_effort);
+    const reasoning_effort_str = resolveReasoningEffortStr(profile, disable_reasoning_effort, norm_effort, reasoning_max_tokens, max_tokens, &reasoning_buf);
     const effective_stream_opts = !disable_stream_options and profile.supports_stream_options;
     const stream_opts_str = if (effective_stream_opts) ",\"stream_options\":{\"include_usage\":true}" else "";
 

@@ -165,6 +165,7 @@ pub const LoopAndExecutionSettings = struct {
     micro_compact_min_age_turns: usize,
     // Layer 3 — compaction
     compaction_enabled: bool,
+    compaction_trigger_tokens: u64,
     compaction_keep_recent_tokens: u64,
     compaction_keep_recent_min_turns: usize,
     compaction_summary_max_tokens: u64,
@@ -199,10 +200,11 @@ pub fn resolveLoopAndExecutionSettings(env_map: *const std.process.Environ.Map) 
         .clearing_exclude_tools = env_map.get("MINI_CLEARING_EXCLUDE_TOOLS") orelse "memory_write,plan_update,compact",
         // Layer 2 micro-compact stays ON as a cheap oversized-result offload step.
         .micro_compact_enabled = if (env_map.get("MINI_MICRO_COMPACT_ENABLED")) |v| (std.mem.eql(u8, v, "0") == false and std.mem.eql(u8, v, "false") == false) else true,
-        .micro_compact_tool_result_threshold = if (env_map.get("MINI_MICRO_COMPACT_TOOL_RESULT_THRESHOLD")) |v| std.fmt.parseInt(u64, v, 10) catch 8_000 else 8_000,
+        .micro_compact_tool_result_threshold = if (env_map.get("MINI_MICRO_COMPACT_TOOL_RESULT_THRESHOLD")) |v| std.fmt.parseInt(u64, v, 10) catch 4_000 else 4_000,
         .micro_compact_min_age_turns = if (env_map.get("MINI_MICRO_COMPACT_MIN_AGE_TURNS")) |v| std.fmt.parseInt(usize, v, 10) catch 3 else 3,
         // Layer 3 unified compaction defaults ON (issue #117).
         .compaction_enabled = if (env_map.get("MINI_COMPACTION_ENABLED")) |v| (std.mem.eql(u8, v, "0") == false and std.mem.eql(u8, v, "false") == false) else true,
+        .compaction_trigger_tokens = if (env_map.get("MINI_COMPACT_TRIGGER_TOKENS")) |v| std.fmt.parseInt(u64, v, 10) catch 0 else 0,
         .compaction_keep_recent_tokens = if (env_map.get("MINI_COMPACTION_KEEP_RECENT_TOKENS")) |v| std.fmt.parseInt(u64, v, 10) catch 20_000 else 20_000,
         .compaction_keep_recent_min_turns = if (env_map.get("MINI_COMPACTION_KEEP_RECENT_MIN_TURNS")) |v| std.fmt.parseInt(usize, v, 10) catch 2 else 2,
         .compaction_summary_max_tokens = if (env_map.get("MINI_COMPACTION_SUMMARY_MAX_TOKENS")) |v| std.fmt.parseInt(u64, v, 10) catch 4_000 else 4_000,
@@ -400,6 +402,7 @@ pub fn applyLoopAndSessionToConfig(
     cfg.micro_compact_tool_result_threshold = l.micro_compact_tool_result_threshold;
     cfg.micro_compact_min_age_turns = l.micro_compact_min_age_turns;
     cfg.compaction_enabled = l.compaction_enabled;
+    cfg.compaction_trigger_tokens = l.compaction_trigger_tokens;
     cfg.compaction_keep_recent_tokens = l.compaction_keep_recent_tokens;
     cfg.compaction_keep_recent_min_turns = l.compaction_keep_recent_min_turns;
     cfg.compaction_summary_max_tokens = l.compaction_summary_max_tokens;

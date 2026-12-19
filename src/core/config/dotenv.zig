@@ -250,6 +250,7 @@ pub fn applyPlanningJsonConfig(cfg: *const JsonConfig, env_map: *std.process.Env
     if (cfg.micro_compact_min_age_turns) |val| count += setEnvInt(usize, env_map, "MINI_MICRO_COMPACT_MIN_AGE_TURNS", val);
     if (cfg.compaction_enabled) |val| count += setEnvBool(env_map, "MINI_COMPACTION_ENABLED", val);
     if (cfg.compaction_trigger_ratio) |val| count += setEnvFloat(env_map, "MINI_CTX_COMPACT_THRESHOLD", val);
+    if (cfg.compaction_trigger_tokens) |val| count += setEnvInt(u64, env_map, "MINI_COMPACT_TRIGGER_TOKENS", val);
     if (cfg.compaction_keep_recent_tokens) |val| count += setEnvInt(u64, env_map, "MINI_COMPACTION_KEEP_RECENT_TOKENS", val);
     if (cfg.compaction_keep_recent_min_turns) |val| count += setEnvInt(usize, env_map, "MINI_COMPACTION_KEEP_RECENT_MIN_TURNS", val);
     if (cfg.compaction_summary_max_tokens) |val| count += setEnvInt(u64, env_map, "MINI_COMPACTION_SUMMARY_MAX_TOKENS", val);

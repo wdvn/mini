@@ -503,3 +503,84 @@ test "StreamEventParser: none set passes everything as text" {
     try testing.expectEqualStrings("", collector.think_text.items);
     try testing.expectEqualStrings("<think>y</think>z", collector.regular_text.items);
 }
+
+test "provider: cross-backend reasoning parameter serialization" {
+    const alloc = testing.allocator;
+    const responses_proto = mini.backends.protocols.responses;
+    const messages_proto = mini.backends.protocols.messages;
+    const adaptive = mini.backends.adaptive;
+
+    const msgs = [_]proto.Message{.{
+        .role = .user,
+        .content = &.{.{ .text = "hello" }},
+    }};
+
+    // OpenRouter auto-detection uses nested_reasoning_object.
+    try testing.expectEqualStrings("openrouter", provider.detectFromUrl("https://openrouter.ai/api/v1"));
+    const p_or = provider.getProfile("openrouter");
+    try testing.expectEqual(provider.ReasoningParamFormat.nested_reasoning_object, p_or.reasoning_param);
+
+    // 1. OpenAI Responses: explicit effort="max" wins over reasoning_max_tokens; "none" & null omit reasoning.
+    const p_openai = provider.getProfile("openai");
+    const r_max = try responses_proto.buildRequestBody(alloc, p_openai, "gpt-5", 4096, false, "max", 2048, "sys", &msgs, &.{});
+    defer alloc.free(r_max);
+    try testing.expect(std.mem.indexOf(u8, r_max, "\"reasoning\":{\"effort\":\"max\"}") != null);
+
+    const r_none = try responses_proto.buildRequestBody(alloc, p_openai, "gpt-5", 4096, false, "none", 2048, "sys", &msgs, &.{});
+    defer alloc.free(r_none);
+    try testing.expect(std.mem.indexOf(u8, r_none, "\"reasoning\"") == null);
+
+    const r_null = try responses_proto.buildRequestBody(alloc, p_openai, "gpt-5", 4096, false, null, null, "sys", &msgs, &.{});
+    defer alloc.free(r_null);
+    try testing.expect(std.mem.indexOf(u8, r_null, "\"reasoning\"") == null);
+
+    // 2. DeepSeek V4 Responses: "medium" -> "low", "max" preserved, null omitted.
+    const ds_v4_med = try responses_proto.buildRequestBody(alloc, p_or, "deepseek/deepseek-v4.1-flash-1214-free", 4096, false, "medium", null, "sys", &msgs, &.{});
+    defer alloc.free(ds_v4_med);
+    try testing.expect(std.mem.indexOf(u8, ds_v4_med, "\"reasoning\":{\"effort\":\"low\"}") != null);
+
+    const ds_v4_max = try responses_proto.buildRequestBody(alloc, p_or, "deepseek/deepseek-v4.1-flash-1214-free", 4096, false, "max", null, "sys", &msgs, &.{});
+    defer alloc.free(ds_v4_max);
+    try testing.expect(std.mem.indexOf(u8, ds_v4_max, "\"reasoning\":{\"effort\":\"max\"}") != null);
+
+    const ds_v4_null = try responses_proto.buildRequestBody(alloc, p_or, "deepseek/deepseek-v4.1-flash-1214-free", 4096, false, null, null, "sys", &msgs, &.{});
+    defer alloc.free(ds_v4_null);
+    try testing.expect(std.mem.indexOf(u8, ds_v4_null, "\"reasoning\"") == null);
+
+    // 3. OpenAI Chat Completions (top_level_effort): ignores reasoning_max_tokens, respects "none".
+    const cc_max_only = try chat_proto.buildRequestBody(alloc, p_openai, "o3-mini", 4096, true, false, null, 2048, false, "sys", &msgs, &.{});
+    defer alloc.free(cc_max_only);
+    try testing.expect(std.mem.indexOf(u8, cc_max_only, "\"reasoning\"") == null);
+    try testing.expect(std.mem.indexOf(u8, cc_max_only, "reasoning_effort") == null);
+
+    const cc_none = try chat_proto.buildRequestBody(alloc, p_openai, "o3-mini", 4096, true, false, "none", 2048, false, "sys", &msgs, &.{});
+    defer alloc.free(cc_none);
+    try testing.expect(std.mem.indexOf(u8, cc_none, "reasoning") == null);
+
+    // 4. DeepSeek V4 Chat Completions (openrouter nested object): normalizes "medium" -> "low".
+    const cc_ds_v4 = try chat_proto.buildRequestBody(alloc, p_or, "deepseek/deepseek-v4.1-flash", 4096, false, false, "medium", null, false, "sys", &msgs, &.{});
+    defer alloc.free(cc_ds_v4);
+    try testing.expect(std.mem.indexOf(u8, cc_ds_v4, "\"reasoning\":{\"effort\":\"low\"}") != null);
+
+    // 5. OpenRouter Chat Completions reasoning_max_tokens works when effort is null.
+    const cc_or_rmt = try chat_proto.buildRequestBody(alloc, p_or, "some-model", 4096, false, false, null, 2048, false, "sys", &msgs, &.{});
+    defer alloc.free(cc_or_rmt);
+    try testing.expect(std.mem.indexOf(u8, cc_or_rmt, "\"reasoning\":{\"max_tokens\":2048}") != null);
+
+    // 6. Anthropic effort -> thinking budget mapping + disable/none omission.
+    try testing.expectEqual(@as(?u32, 1024), adaptive.Client.effortToAnthropicBudget("low"));
+    try testing.expectEqual(@as(?u32, 2048), adaptive.Client.effortToAnthropicBudget("medium"));
+    try testing.expectEqual(@as(?u32, 4096), adaptive.Client.effortToAnthropicBudget("high"));
+    try testing.expectEqual(@as(?u32, 8192), adaptive.Client.effortToAnthropicBudget("xhigh"));
+    try testing.expectEqual(@as(?u32, 16384), adaptive.Client.effortToAnthropicBudget("max"));
+    try testing.expectEqual(@as(?u32, null), adaptive.Client.effortToAnthropicBudget("none"));
+    try testing.expectEqual(@as(?u32, null), adaptive.Client.effortToAnthropicBudget(null));
+
+    const claude_none = try messages_proto.buildRequestBody(alloc, "claude-sonnet-4", 4096, null, "sys", &msgs, &.{});
+    defer alloc.free(claude_none);
+    try testing.expect(std.mem.indexOf(u8, claude_none, "\"thinking\"") == null);
+
+    const claude_high = try messages_proto.buildRequestBody(alloc, "claude-sonnet-4", 8192, adaptive.Client.effortToAnthropicBudget("high"), "sys", &msgs, &.{});
+    defer alloc.free(claude_high);
+    try testing.expect(std.mem.indexOf(u8, claude_high, "\"budget_tokens\":4096") != null);
+}

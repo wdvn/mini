@@ -395,9 +395,9 @@ fn handleConfigSlash(agent: *agent_mod.AgentLoop, io: std.Io, sub_raw: []const u
         }
     } else if (std.mem.startsWith(u8, sub, "reasoning")) {
         const effort_str = std.mem.trim(u8, sub["reasoning".len..], " \t");
-        if (effort_str.len > 0) agent.setReasoningEffort(effort_str) else main.stdoutPrint("Usage: /config reasoning <auto|low|medium|high|none>\n", .{});
+        if (effort_str.len > 0) agent.setReasoningEffort(effort_str) else main.stdoutPrint("Usage: /config reasoning <auto|minimal|low|medium|high|xhigh|max|none>\n", .{});
     } else {
-        main.stdoutPrint("Usage: /config [show] | protocol <auto|chat|responses> | thinking <on|off> | reasoning <auto|low|medium|high|none>\n", .{});
+        main.stdoutPrint("Usage: /config [show] | protocol <auto|chat|responses> | thinking <on|off> | reasoning <auto|minimal|low|medium|high|xhigh|max|none>\n", .{});
     }
 }
 

@@ -355,6 +355,9 @@ pub const AgentLoop = struct {
     /// (model-driven selection via mini.setThinking, with sticky fallback).
     last_effort: ?[]const u8 = null,
     last_budget: ?u32 = null,
+    /// Optional runtime override set via `/config reasoning <tier|auto>`.
+    runtime_reasoning_effort: ?[]const u8 = null,
+    runtime_reasoning_auto: bool = false,
     /// Dynamic thinking governor runtime state (enabled by default).
     dynamic_thinking: bool = true,
     /// Procedural Graph Store.
@@ -1168,31 +1171,63 @@ pub const AgentLoop = struct {
         main.stderrPrint("[agent] Dynamic thinking: {s}\n", .{if (enabled) "enabled" else "disabled"});
     }
 
-    /// Set reasoning effort at runtime ("low" | "medium" | "high" | "none" | "auto").
+    /// Set reasoning effort at runtime ("auto" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "none").
+    // PSEUDOCODE:
+    // 1. "auto" clears runtime_reasoning_effort, sets runtime_reasoning_auto=true, and re-enables dynamic thinking.
+    // 2. Explicit tier sets runtime_reasoning_effort so selectReasoningEffort keeps it pinned without mutating config.
+    // 3. Invalid strings print choices without mutating state.
     pub fn setReasoningEffort(self: *AgentLoop, effort: []const u8) void {
         if (std.mem.eql(u8, effort, "auto")) {
+            self.runtime_reasoning_auto = true;
+            self.runtime_reasoning_effort = null;
             self.dynamic_thinking = true;
             self.last_effort = null;
             self.backend.setReasoningEffort(null);
             main.stderrPrint("[agent] Reasoning effort set to: auto (dynamic thinking enabled)\n", .{});
+        } else if (std.mem.eql(u8, effort, "minimal")) {
+            self.runtime_reasoning_auto = false;
+            self.runtime_reasoning_effort = "minimal";
+            self.last_effort = "minimal";
+            self.backend.setReasoningEffort("minimal");
+            main.stderrPrint("[agent] Reasoning effort set to: minimal\n", .{});
         } else if (std.mem.eql(u8, effort, "low")) {
+            self.runtime_reasoning_auto = false;
+            self.runtime_reasoning_effort = "low";
             self.last_effort = "low";
             self.backend.setReasoningEffort("low");
             main.stderrPrint("[agent] Reasoning effort set to: low\n", .{});
         } else if (std.mem.eql(u8, effort, "medium") or std.mem.eql(u8, effort, "med")) {
+            self.runtime_reasoning_auto = false;
+            self.runtime_reasoning_effort = "medium";
             self.last_effort = "medium";
             self.backend.setReasoningEffort("medium");
             main.stderrPrint("[agent] Reasoning effort set to: medium\n", .{});
         } else if (std.mem.eql(u8, effort, "high")) {
+            self.runtime_reasoning_auto = false;
+            self.runtime_reasoning_effort = "high";
             self.last_effort = "high";
             self.backend.setReasoningEffort("high");
             main.stderrPrint("[agent] Reasoning effort set to: high\n", .{});
+        } else if (std.mem.eql(u8, effort, "xhigh")) {
+            self.runtime_reasoning_auto = false;
+            self.runtime_reasoning_effort = "xhigh";
+            self.last_effort = "xhigh";
+            self.backend.setReasoningEffort("xhigh");
+            main.stderrPrint("[agent] Reasoning effort set to: xhigh\n", .{});
+        } else if (std.mem.eql(u8, effort, "max")) {
+            self.runtime_reasoning_auto = false;
+            self.runtime_reasoning_effort = "max";
+            self.last_effort = "max";
+            self.backend.setReasoningEffort("max");
+            main.stderrPrint("[agent] Reasoning effort set to: max\n", .{});
         } else if (std.mem.eql(u8, effort, "none") or std.mem.eql(u8, effort, "off")) {
+            self.runtime_reasoning_auto = false;
+            self.runtime_reasoning_effort = "none";
             self.last_effort = "none";
             self.backend.setReasoningEffort("none");
             main.stderrPrint("[agent] Reasoning effort set to: none\n", .{});
         } else {
-            main.stderrPrint("[agent] Invalid reasoning effort: {s}. Choices: auto, low, medium, high, none\n", .{effort});
+            main.stderrPrint("[agent] Invalid reasoning effort: {s}. Choices: auto, minimal, low, medium, high, xhigh, max, none\n", .{effort});
         }
     }
 
@@ -2227,6 +2262,8 @@ pub const AgentLoop = struct {
                 act_id,
                 if (aggressive) 1_000 else self.config.micro_compact_tool_result_threshold,
                 if (aggressive) 0 else self.config.micro_compact_min_age_turns,
+                0,
+                0,
             );
             freed += mc_freed;
         }
@@ -2358,14 +2395,25 @@ pub const AgentLoop = struct {
     /// mutation and cannot be reproduced by re-running, so it is left for Layer 3.
     pub fn runMicroCompact(self: *AgentLoop, act_id: usize) void {
         if (!self.config.micro_compact_enabled) return;
+        // Batch at >=12k freed tokens and >=12 assistant acts so single-turn sessions
+        // still offload stale outputs without thrashing the prompt cache every act.
         _ = self.runMicroCompactWithOpts(
             act_id,
             self.config.micro_compact_tool_result_threshold,
             self.config.micro_compact_min_age_turns,
+            12,
+            12_000,
         );
     }
 
-    fn runMicroCompactWithOpts(self: *AgentLoop, act_id: usize, threshold: u64, min_age_turns: usize) u64 {
+    fn runMicroCompactWithOpts(
+        self: *AgentLoop,
+        act_id: usize,
+        threshold: u64,
+        min_age_turns: usize,
+        min_age_acts: usize,
+        min_batch_tokens: u64,
+    ) u64 {
         const mc = history_mod.microcompact;
         const WriterCtx = struct {
             agent: *AgentLoop,
@@ -2381,6 +2429,8 @@ pub const AgentLoop = struct {
             .enabled = true,
             .tool_result_threshold = threshold,
             .min_age_turns = min_age_turns,
+            .min_age_acts = min_age_acts,
+            .min_batch_tokens = min_batch_tokens,
         }, .{ .ctx = @ptrCast(&self.token_estimator), .f = struct {
             fn f(ctx: *anyopaque, text: []const u8) u64 {
                 const e: *tokens_mod.TokenEstimator = @ptrCast(@alignCast(ctx));
@@ -2484,6 +2534,7 @@ pub const AgentLoop = struct {
         return .{
             .enabled = self.config.compaction_enabled,
             .threshold_ratio = self.config.ctx_compact_threshold,
+            .threshold_tokens = self.config.compaction_trigger_tokens,
             .effective_window = self.config.context_window,
             .max_output_tokens = self.config.max_tokens,
             .safety_margin_tokens = safety_margin_tokens,

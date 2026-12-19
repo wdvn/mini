@@ -36,14 +36,42 @@ const History = types.History;
 pub const shrunk_marker = prompts_mod.shrunk_tool_result_marker;
 
 /// Re-fetchable tools: the result is an observation that can be reproduced.
-pub const re_fetchable = [_][]const u8{ "read", "bash", "grep", "glob", "webfetch", "web_search", "http_request" };
+pub const re_fetchable = [_][]const u8{
+    "read",        "file_read", "read_file", "list_dir", "session_diagnostics",
+    "bash",        "grep",      "glob",      "webfetch", "web_search",
+    "http_request",
+};
 
+fn containsLower(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0 or needle.len > haystack.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+    }
+    return false;
+}
+
+// PSEUDOCODE:
+// 1. Match known built-in re-fetchable tool names (case-insensitive).
+// 2. For MCP tools (`server__tool`), treat read/search/fetch/get/list/query suffixes
+//    as re-fetchable unless they also contain a mutating verb (write/delete/create/...).
 pub fn isReFetchable(name: []const u8) bool {
-    var lowered: [32]u8 = undefined;
+    var lowered: [64]u8 = undefined;
     const n = @min(name.len, lowered.len);
     for (name[0..n], 0..) |c, i| lowered[i] = std.ascii.toLower(c);
     for (re_fetchable) |tool| {
         if (std.mem.eql(u8, lowered[0..n], tool)) return true;
+    }
+    if (std.mem.indexOf(u8, name, "__")) |sep| {
+        const suffix = name[sep + 2 ..];
+        const mut_verbs = [_][]const u8{ "write", "delete", "create", "update", "post", "put", "click" };
+        for (mut_verbs) |mv| {
+            if (containsLower(suffix, mv)) return false;
+        }
+        const read_verbs = [_][]const u8{ "search", "fetch", "read", "get", "list", "query" };
+        for (read_verbs) |rv| {
+            if (containsLower(suffix, rv)) return true;
+        }
     }
     return false;
 }
@@ -51,9 +79,13 @@ pub fn isReFetchable(name: []const u8) bool {
 pub const Config = struct {
     enabled: bool = false,
     /// A single result must exceed this many estimated tokens to be a candidate.
-    tool_result_threshold: u64 = 8_000,
+    tool_result_threshold: u64 = 4_000,
     /// The result must have aged this many user turns without being re-requested.
     min_age_turns: usize = 3,
+    /// Optional assistant-act age threshold so single-turn autonomous runs still shrink old results (0 disables).
+    min_age_acts: usize = 0,
+    /// Optional minimum aggregate tokens freed before mutating history (prevents per-act cache thrash; 0 disables).
+    min_batch_tokens: u64 = 0,
 };
 
 pub const Estimator = struct {
@@ -115,6 +147,18 @@ fn ageInTurns(history: *const History, index: usize) usize {
         }
     }
     return turns;
+}
+
+/// Count assistant acts strictly after the given message index so long
+/// single-turn autonomous sessions can age out stale oversized results.
+fn ageInActs(history: *const History, index: usize) usize {
+    const n = history.msgs.items.len;
+    var acts: usize = 0;
+    var j = index + 1;
+    while (j < n) : (j += 1) {
+        if (history.msgs.items[j].role == .assistant) acts += 1;
+    }
+    return acts;
 }
 
 /// PSEUDOCODE:
@@ -185,7 +229,9 @@ pub fn shrinkOversizedToolResultsWithOffload(
 
             const name = toolNameFor(self, tr.tool_use_id) orelse continue;
             if (!isReFetchable(name)) continue; // Edit/Write stay for Layer 3
-            if (ageInTurns(self, mi) < cfg.min_age_turns) continue;
+            const aged = ageInTurns(self, mi) >= cfg.min_age_turns or
+                (cfg.min_age_acts > 0 and ageInActs(self, mi) >= cfg.min_age_acts);
+            if (!aged) continue;
 
             const t = est.estimate(tr.content);
             if (t < cfg.tool_result_threshold) continue;
@@ -194,7 +240,9 @@ pub fn shrinkOversizedToolResultsWithOffload(
             freed += t;
         }
     }
-    if (candidates.items.len == 0) return .{ .shrunk = 0, .tokens_freed = 0 };
+    if (candidates.items.len == 0 or (cfg.min_batch_tokens > 0 and freed < cfg.min_batch_tokens)) {
+        return .{ .shrunk = 0, .tokens_freed = 0 };
+    }
 
     // Pass two: apply. Rebuild each touched message's block array once, so a
     // message with several candidate results is rewritten a single time.
@@ -273,8 +321,8 @@ pub fn shrinkOversizedToolResultsWithOffload(
 /// Default maximum number of `.image` blocks kept in live history across acts.
 pub const DEFAULT_MAX_HISTORY_IMAGES: usize = 3;
 /// Hysteresis headroom above `max_keep` before batch-pruning triggers.
-/// Avoids pruning 1 image per turn and thrashing the LLM prompt prefix cache.
-pub const DEFAULT_IMAGE_PRUNE_HYSTERESIS: usize = 3;
+/// Larger batch window avoids mutating mid-history every few acts and thrashing the prompt prefix cache.
+pub const DEFAULT_IMAGE_PRUNE_HYSTERESIS: usize = 9;
 /// Safety byte cap across all live history image base64 payloads.
 pub const DEFAULT_IMAGE_PRUNE_MAX_BYTES: usize = 12 * 1024 * 1024;
 
@@ -901,4 +949,66 @@ test "pruneOldImagesWithTrigger batches eviction via hysteresis and respects max
     const byte_rep = pruneOldImagesWithTrigger(&h2, 6, 1, 500);
     try testing.expectEqual(@as(usize, 1), byte_rep.omitted);
     try testing.expectEqual(@as(usize, 400), byte_rep.bytes_freed);
+}
+
+test "isReFetchable includes file_read and read-only MCP tools while excluding mutating MCP tools" {
+    try testing.expect(isReFetchable("file_read"));
+    try testing.expect(isReFetchable("read_file"));
+    try testing.expect(isReFetchable("list_dir"));
+    try testing.expect(isReFetchable("session_diagnostics"));
+    try testing.expect(isReFetchable("parallel__web_search"));
+    try testing.expect(isReFetchable("parallel__web_fetch"));
+    try testing.expect(!isReFetchable("memory__write_fact"));
+    try testing.expect(!isReFetchable("github__create_issue"));
+    try testing.expect(!isReFetchable("file_edit"));
+}
+
+test "microcompact ages by assistant acts in single turn and respects min_batch_tokens" {
+    const alloc = testing.allocator;
+    var h = History.init(alloc);
+    defer h.deinit();
+
+    // One single user turn with an oversized file_read result followed by 4 assistant acts.
+    try h.addUser("do long autonomous work");
+    const tu_blocks = try alloc.alloc(proto.ContentBlock, 1);
+    tu_blocks[0] = .{ .tool_use = .{
+        .id = try alloc.dupe(u8, "call_big"),
+        .name = try alloc.dupe(u8, "file_read"),
+        .input_json = try alloc.dupe(u8, "{}"),
+    } };
+    try h.msgs.append(alloc, .{ .role = .assistant, .content = tu_blocks });
+
+    const big_body = try alloc.alloc(u8, 20_000);
+    @memset(big_body, 'x');
+    const tr_blocks = try alloc.alloc(proto.ContentBlock, 1);
+    tr_blocks[0] = .{ .tool_result = .{
+        .tool_use_id = try alloc.dupe(u8, "call_big"),
+        .content = big_body,
+        .is_error = false,
+    } };
+    try h.msgs.append(alloc, .{ .role = .user, .content = tr_blocks });
+
+    var i: usize = 0;
+    while (i < 4) : (i += 1) try h.addAssistantText("working");
+
+    // fakeEst returns len/4 = 5000 tokens. Batch gate of 10000 blocks single 5000-token shrink.
+    const blocked = shrinkOversizedToolResults(&h, .{
+        .enabled = true,
+        .tool_result_threshold = 4_000,
+        .min_age_turns = 3,
+        .min_age_acts = 3,
+        .min_batch_tokens = 10_000,
+    }, .{ .ctx = @ptrFromInt(1), .f = fakeEst });
+    try testing.expectEqual(@as(usize, 0), blocked.shrunk);
+
+    // Lower batch gate allows act-aged shrink even though user turn count after result is 0.
+    const rep = shrinkOversizedToolResults(&h, .{
+        .enabled = true,
+        .tool_result_threshold = 4_000,
+        .min_age_turns = 3,
+        .min_age_acts = 3,
+        .min_batch_tokens = 4_000,
+    }, .{ .ctx = @ptrFromInt(1), .f = fakeEst });
+    try testing.expectEqual(@as(usize, 1), rep.shrunk);
+    try testing.expectEqual(@as(u64, 5_000), rep.tokens_freed);
 }

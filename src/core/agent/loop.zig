@@ -2397,6 +2397,32 @@ pub const AgentLoop = struct {
         return report.tokens_freed;
     }
 
+    /// Prune oldest already-seen `.image` blocks from history into compact
+    /// `[Old image omitted to save context: ...]` placeholders.
+    pub fn runImagePruning(self: *AgentLoop, act_id: usize) void {
+        const max_keep: usize = blk: {
+            if (utils.getEnvSlice("MINI_MAX_HISTORY_IMAGES")) |s| {
+                const parsed = std.fmt.parseInt(usize, std.mem.trim(u8, s, " \t"), 10) catch break :blk history_mod.microcompact.DEFAULT_MAX_HISTORY_IMAGES;
+                break :blk parsed;
+            }
+            break :blk history_mod.microcompact.DEFAULT_MAX_HISTORY_IMAGES;
+        };
+        const report = history_mod.microcompact.pruneOldImages(&self.history, max_keep);
+        if (report.omitted == 0) return;
+
+        if (self.journal) |*j| {
+            var buf: [160]u8 = undefined;
+            const desc = std.fmt.bufPrint(&buf, "Image pruning: omitted {d} old image(s), freed {d} bytes", .{
+                report.omitted, report.bytes_freed,
+            }) catch "Image pruning";
+            j.recordEvent(self.io, act_id, .context_micro_compacted, desc) catch {};
+        }
+        if (!utils.isSubagent()) main.stderrPrint(
+            "[agent] Omitted {d} old image(s) from history ({d} KB freed).\n",
+            .{ report.omitted, report.bytes_freed / 1024 },
+        );
+    }
+
     /// Layer 3 (proposal §7): decide whether this act should compact, and if so
     /// return the compaction plan. Uses `estimatedContextTokens` so intra-turn
     /// compaction fires even before the first backend response reports usage.

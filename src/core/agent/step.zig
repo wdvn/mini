@@ -243,7 +243,7 @@ pub fn modulateReasoningEffort(loop: *AgentLoop, act_id: usize) void {
         effective_budget = decision.budget;
     }
 
-    if (loop.last_recovery_class == .stream_aborted and loop.turn_recovery_attempts > 0) {
+    if ((loop.last_recovery_class == .stream_aborted or loop.last_recovery_class == .provider_error) and loop.turn_recovery_attempts > 0) {
         effective_effort = stepDownEffortOnStreamAbort(effective_effort, loop.turn_recovery_attempts);
         if (effective_budget != null) {
             effective_budget = defaultBudgetForEffort(effective_effort);
@@ -496,9 +496,17 @@ pub fn executeCodeActBlock(
 
 fn responseRecoveryBackoffSeconds(recovery_class: proto.RecoveryClass, attempt: usize) u64 {
     // PSEUDOCODE:
-    // 1. Retry empty missing-terminal and stream-aborted streams with exponential backoff.
-    // 2. Cap the delay at four seconds across the bounded retry budget.
+    // 1. Retry provider_error streams with slower capped backoff (2s -> 4s -> 8s).
+    // 2. Retry empty missing-terminal and stream-aborted streams with 1s -> 2s -> 4s backoff.
     // 3. Keep the other response recovery paths immediate.
+    if (recovery_class == .provider_error) {
+        return switch (attempt) {
+            0 => 0,
+            1 => 2,
+            2 => 4,
+            else => 8,
+        };
+    }
     if (recovery_class != .missing_terminal and recovery_class != .stream_aborted) return 0;
     return switch (attempt) {
         0 => 0,
@@ -532,7 +540,9 @@ fn nextResponseRecoveryTransitionForClass(
     if (budget.consume(class) == .retry) {
         return proto.ActTransition{ .retry_same_act = {} };
     }
-    if (class == .missing_terminal and validity == .empty and gen_stop == .missing_terminal_event) {
+    if ((class == .missing_terminal and validity == .empty and gen_stop == .missing_terminal_event) or
+        class == .provider_error)
+    {
         return proto.ActTransition{ .fail = .provider_unavailable };
     }
     return proto.ActTransition{ .stall = .recovery_budget_exhausted };
@@ -579,6 +589,9 @@ test "missing-terminal recovery uses capped exponential retry backoff" {
     try std.testing.expectEqual(@as(u64, 1), responseRecoveryBackoffSeconds(.stream_aborted, 1));
     try std.testing.expectEqual(@as(u64, 2), responseRecoveryBackoffSeconds(.stream_aborted, 2));
     try std.testing.expectEqual(@as(u64, 4), responseRecoveryBackoffSeconds(.stream_aborted, 3));
+    try std.testing.expectEqual(@as(u64, 2), responseRecoveryBackoffSeconds(.provider_error, 1));
+    try std.testing.expectEqual(@as(u64, 4), responseRecoveryBackoffSeconds(.provider_error, 2));
+    try std.testing.expectEqual(@as(u64, 8), responseRecoveryBackoffSeconds(.provider_error, 3));
     try std.testing.expectEqual(@as(u64, 0), responseRecoveryBackoffSeconds(.empty_response, 1));
 }
 
@@ -756,6 +769,7 @@ fn handleResponseRecovery(
             .missing_terminal => prompts_mod.recovery_advisory_missing_terminal,
             .stream_aborted => prompts_mod.recovery_advisory_stream_aborted,
             .stream_deadline => prompts_mod.recovery_advisory_stream_deadline,
+            .provider_error => prompts_mod.recovery_advisory_provider_error,
             .malformed_tool_call => prompts_mod.recovery_advisory_malformed_tool_call,
             .truncated_tool_call => prompts_mod.recovery_advisory_truncated_tool_call,
         };
@@ -778,7 +792,20 @@ fn handleResponseRecovery(
             try loop.history.addSystemEventObservation(advisory);
         }
         if (!utils.isSubagent()) {
-            main.stderrPrint("\x1b[33m[agent] ⚠️ {s}\x1b[0m\n", .{advisory});
+            if (recovery_class == .provider_error) {
+                const json_mod = @import("../json.zig");
+                const srv_msg: ?[]const u8 = if (response.raw_debug_info) |raw| blk: {
+                    const err_obj = json_mod.findObject(raw, "error") orelse break :blk json_mod.findString(raw, "message");
+                    break :blk json_mod.findString(err_obj, "message");
+                } else null;
+                if (srv_msg) |msg| {
+                    main.stderrPrint("\x1b[33m[agent] ⚠️ Provider stream failed ({s}). Retrying...\x1b[0m\n", .{msg});
+                } else {
+                    main.stderrPrint("\x1b[33m[agent] ⚠️ {s}\x1b[0m\n", .{advisory});
+                }
+            } else {
+                main.stderrPrint("\x1b[33m[agent] ⚠️ {s}\x1b[0m\n", .{advisory});
+            }
         }
 
         const backoff_s = responseRecoveryBackoffSeconds(recovery_class, loop.turn_recovery_attempts);
@@ -946,6 +973,7 @@ fn prepareStepInputMessages(
     // Layer 2 runs right after Layer 1: clearing may have already replaced a
     // whole body, in which case micro-compact sees a marker and skips it.
     self.runMicroCompact(act_id);
+    self.runImagePruning(act_id);
 
     // Layer 3 compaction is *not* fired here: it needs an LLM round-trip to write
     // the summary, and doing that inside request preparation would nest a backend
@@ -1437,4 +1465,12 @@ test "cleanupRecoveryAdvisoryBeforeCommit strips temporary retry advisory on suc
 
     try std.testing.expectEqual(@as(usize, 1), clean_count);
     try std.testing.expectEqual(@as(usize, 1), history.len());
+}
+
+test "provider_error recovery exhausts as provider_unavailable" {
+    var budget = proto.ResponseRecoveryBudget{ .provider_error = 2 };
+    try std.testing.expect((try nextResponseRecoveryTransition(.empty, .provider_error, &budget)).? == .retry_same_act);
+    try std.testing.expect((try nextResponseRecoveryTransition(.empty, .provider_error, &budget)).? == .retry_same_act);
+    const exhausted = (try nextResponseRecoveryTransition(.empty, .provider_error, &budget)).?;
+    try std.testing.expectEqual(proto.FailureReason.provider_unavailable, exhausted.fail);
 }

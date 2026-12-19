@@ -45,6 +45,7 @@ fn isTransientRecoveryAdvisory(text: []const u8) bool {
         prompts_mod.recovery_advisory_missing_terminal,
         prompts_mod.recovery_advisory_stream_aborted,
         prompts_mod.recovery_advisory_stream_deadline,
+        prompts_mod.recovery_advisory_provider_error,
         prompts_mod.recovery_advisory_malformed_tool_call,
         prompts_mod.recovery_advisory_truncated_tool_call,
         "The previous response's reasoning was truncated",

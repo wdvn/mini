@@ -99,6 +99,14 @@ pub const shrunk_tool_result_fmt =
 pub const shrunk_tool_result_disk_fmt =
     shrunk_tool_result_marker ++ ": {s} result ({d} tokens) offloaded to disk: {s} — read/grep it instead of re-fetching.]";
 
+/// Placeholder replacing an old `.image` block when pruning history to bound payload size.
+/// Format args: {s} = file path, {s} = MIME type.
+pub const omitted_image_path_fmt = "[Old image omitted to save context: {s} ({s})]";
+
+/// Placeholder replacing an old `.image` block without an associated file path.
+/// Format args: {s} = MIME type.
+pub const omitted_image_mime_fmt = "[Old image omitted to save context: {s}]";
+
 /// Envelope wrapping runtime system events appended as user-side observations.
 /// Format args: {s} = event message text.
 pub const system_event_envelope_fmt = "<system-event>\n{s}\n</system-event>";
@@ -135,6 +143,9 @@ pub const recovery_advisory_stream_aborted =
 
 pub const recovery_advisory_stream_deadline =
     "The previous response stream exceeded the maximum wall-clock generation deadline (not an idle timeout). Retrying the same long generation will hit the cap again — choose one of: (1) SPLIT into smaller incremental steps, (2) PIVOT to a shorter response or tool call.";
+
+pub const recovery_advisory_provider_error =
+    "The upstream provider terminated the response stream with an error before completion. Retry cleanly with a concise next step or tool call.";
 
 pub const recovery_advisory_malformed_tool_call =
     "Your previous tool call was malformed (invalid JSON arguments or an empty tool name) and could not be executed. Re-emit exactly ONE well-formed tool call with valid JSON-object arguments. Do not include the malformed block.";

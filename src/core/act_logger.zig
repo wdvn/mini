@@ -80,6 +80,52 @@ pub const ActLogger = struct {
         self.alloc.free(self.acts_dir);
     }
 
+    /// Threshold (bytes) above which inline base64 image payloads are redacted in act logs.
+    pub const base64_redact_threshold: usize = 256;
+
+    /// Replace large inline `data:image/<mime>;base64,<payload>` blobs with a
+    /// compact byte-count marker so act debug files never bloat to tens of MB.
+    pub fn redactBase64DataUrls(alloc: Allocator, raw: []const u8) ![]u8 {
+        // PSEUDOCODE:
+        // 1. Scan for "data:image/" occurrences.
+        // 2. Verify ";base64," follows within 40 bytes and locate payload end.
+        // 3. If payload length > base64_redact_threshold, emit "[omitted N bytes]".
+        // 4. Otherwise copy verbatim.
+        var out = std.ArrayList(u8).empty;
+        errdefer out.deinit(alloc);
+        const prefix = "data:image/";
+        const sep = ";base64,";
+        var pos: usize = 0;
+        while (std.mem.indexOfPos(u8, raw, pos, prefix)) |found| {
+            try out.appendSlice(alloc, raw[pos..found]);
+            const mime_start = found + prefix.len;
+            const search_end = @min(raw.len, mime_start + 40);
+            const sep_rel = std.mem.indexOf(u8, raw[mime_start..search_end], sep) orelse {
+                try out.appendSlice(alloc, prefix);
+                pos = mime_start;
+                continue;
+            };
+            const data_start = mime_start + sep_rel + sep.len;
+            var data_end = data_start;
+            while (data_end < raw.len) : (data_end += 1) {
+                const c = raw[data_end];
+                if (c == '"' or c == '\\' or c == ' ' or c == '\t' or c == '\r' or c == '\n') break;
+            }
+            const data_len = data_end - data_start;
+            if (data_len > base64_redact_threshold) {
+                try out.appendSlice(alloc, raw[found..data_start]);
+                var marker_buf: [48]u8 = undefined;
+                const marker = std.fmt.bufPrint(&marker_buf, "[omitted {d} bytes]", .{data_len}) catch "[omitted]";
+                try out.appendSlice(alloc, marker);
+            } else {
+                try out.appendSlice(alloc, raw[found..data_end]);
+            }
+            pos = data_end;
+        }
+        try out.appendSlice(alloc, raw[pos..]);
+        return out.toOwnedSlice(alloc);
+    }
+
     /// Write detailed Act log to file ~/.mini/acts/act_<pid>_<act_id>_<attempt>.json
     pub fn logAct(self: *ActLogger, io: std.Io, data: ActDebugData) !void {
         var file_name_buf: [128]u8 = undefined;
@@ -88,11 +134,81 @@ pub const ActLogger = struct {
         const full_path = try std.fs.path.join(self.alloc, &.{ self.acts_dir, file_name });
         defer self.alloc.free(full_path);
 
+        var sanitized = data;
+
+        // Redact large base64 image blocks inside input_messages without mutating caller's history.
+        var has_large_image = false;
+        for (data.input_messages) |msg| {
+            for (msg.content) |b| {
+                if (b == .image and b.image.data.len > base64_redact_threshold) {
+                    has_large_image = true;
+                    break;
+                }
+            }
+            if (has_large_image) break;
+        }
+
+        var redacted_msgs: ?[]proto.Message = null;
+        var temp_allocations = std.ArrayList([]u8).empty;
+        var temp_block_slices = std.ArrayList([]proto.ContentBlock).empty;
+        defer {
+            for (temp_allocations.items) |s| self.alloc.free(s);
+            temp_allocations.deinit(self.alloc);
+            for (temp_block_slices.items) |bs| self.alloc.free(bs);
+            temp_block_slices.deinit(self.alloc);
+            if (redacted_msgs) |rm| self.alloc.free(rm);
+        }
+
+        if (has_large_image) {
+            const msgs_copy = try self.alloc.alloc(proto.Message, data.input_messages.len);
+            redacted_msgs = msgs_copy;
+            for (data.input_messages, 0..) |msg, mi| {
+                var msg_has_large = false;
+                for (msg.content) |b| {
+                    if (b == .image and b.image.data.len > base64_redact_threshold) {
+                        msg_has_large = true;
+                        break;
+                    }
+                }
+                if (!msg_has_large) {
+                    msgs_copy[mi] = msg;
+                    continue;
+                }
+                const blocks_copy = try self.alloc.alloc(proto.ContentBlock, msg.content.len);
+                try temp_block_slices.append(self.alloc, blocks_copy);
+                for (msg.content, 0..) |b, bi| {
+                    if (b == .image and b.image.data.len > base64_redact_threshold) {
+                        const marker = try std.fmt.allocPrint(self.alloc, "[base64 omitted: {d} bytes]", .{b.image.data.len});
+                        try temp_allocations.append(self.alloc, marker);
+                        blocks_copy[bi] = .{ .image = .{ .data = marker, .media_type = b.image.media_type } };
+                    } else {
+                        blocks_copy[bi] = b;
+                    }
+                }
+                var m_copy = msg;
+                m_copy.content = blocks_copy;
+                msgs_copy[mi] = m_copy;
+            }
+            sanitized.input_messages = msgs_copy;
+        }
+
+        // Redact large inline data:image/...;base64,... inside request_body.
+        var redacted_req_body: ?[]u8 = null;
+        defer if (redacted_req_body) |rb| self.alloc.free(rb);
+        if (data.llm_response.request_body) |rb| {
+            if (std.mem.indexOf(u8, rb, ";base64,") != null) {
+                if (redactBase64DataUrls(self.alloc, rb)) |cleaned| {
+                    redacted_req_body = cleaned;
+                    sanitized.llm_response.request_body = cleaned;
+                } else |_| {}
+            }
+        }
+
         var out_buf = std.ArrayList(u8).empty;
         defer out_buf.deinit(self.alloc);
         var aw = std.Io.Writer.Allocating.fromArrayList(self.alloc, &out_buf);
 
-        try std.json.Stringify.value(data, .{ .whitespace = .indent_2 }, &aw.writer);
+        try std.json.Stringify.value(sanitized, .{ .whitespace = .indent_2 }, &aw.writer);
         try aw.writer.writeByte('\n');
         out_buf = aw.toArrayList();
 
@@ -155,3 +271,59 @@ pub const ActLogger = struct {
         }
     }
 };
+
+test "ActLogger redacts large base64 images in helper and logAct output" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    const b64_large = try alloc.alloc(u8, 4096);
+    defer alloc.free(b64_large);
+    @memset(b64_large, 'Q');
+
+    const raw_json = try std.fmt.allocPrint(alloc, "{{\"image_url\":\"data:image/png;base64,{s}\",\"short\":\"data:image/png;base64,AAAA\"}}", .{b64_large});
+    defer alloc.free(raw_json);
+
+    const cleaned = try ActLogger.redactBase64DataUrls(alloc, raw_json);
+    defer alloc.free(cleaned);
+    try std.testing.expect(cleaned.len < 256);
+    try std.testing.expect(std.mem.indexOf(u8, cleaned, "data:image/png;base64,[omitted 4096 bytes]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cleaned, "data:image/png;base64,AAAA") != null);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(dir_path);
+
+    var logger = try ActLogger.init(alloc, io, dir_path);
+    defer logger.deinit();
+
+    const blocks = [_]proto.ContentBlock{.{ .image = .{ .data = b64_large, .media_type = "image/png" } }};
+    const msgs = [_]proto.Message{.{ .role = .user, .content = @constCast(&blocks) }};
+    try logger.logAct(io, .{
+        .session_pid = 42,
+        .act_id = 1,
+        .timestamp = 1700000000000,
+        .backend_name = "adaptive",
+        .backend_model = "test",
+        .system_prompt = "sys",
+        .messages_count = 1,
+        .input_messages = &msgs,
+        .tool_definitions = &.{},
+        .llm_response = .{ .http_code = 200, .request_body = raw_json },
+        .execution = .{},
+        .snapshots = &.{},
+    });
+
+    const out_file = try std.fs.path.join(alloc, &.{ dir_path, "act_42_1_1.json" });
+    defer alloc.free(out_file);
+    const f = try std.Io.Dir.cwd().openFile(io, out_file, .{});
+    defer f.close(io);
+    const st = try f.stat(io);
+    try std.testing.expect(st.size < 2048);
+
+    const content = try alloc.alloc(u8, @intCast(st.size));
+    defer alloc.free(content);
+    const n = try utils.readAll(io, f, content);
+    try std.testing.expect(std.mem.indexOf(u8, content[0..n], "[base64 omitted: 4096 bytes]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, content[0..n], "[omitted 4096 bytes]") != null);
+}

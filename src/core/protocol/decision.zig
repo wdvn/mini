@@ -75,6 +75,7 @@ pub const RecoveryClass = enum {
     missing_terminal,
     stream_aborted,
     stream_deadline,
+    provider_error,
     malformed_tool_call,
     truncated_tool_call,
     thinking_loop,
@@ -114,6 +115,7 @@ pub const ResponseRecoveryBudget = struct {
     missing_terminal: u8 = 20,
     stream_aborted: u8 = 4,
     stream_deadline: u8 = 1,
+    provider_error: u8 = 4,
     malformed_tool_call: u8 = 2,
     truncated_tool_call: u8 = 2,
 
@@ -128,6 +130,7 @@ pub const ResponseRecoveryBudget = struct {
             .missing_terminal => &self.missing_terminal,
             .stream_aborted => &self.stream_aborted,
             .stream_deadline => &self.stream_deadline,
+            .provider_error => &self.provider_error,
             .malformed_tool_call => &self.malformed_tool_call,
             .truncated_tool_call => &self.truncated_tool_call,
             .thinking_loop => return .stalled,
@@ -177,6 +180,7 @@ pub fn responseRecoveryClass(validity: ResponseValidity, gen_stop: GenerationSto
     return switch (gen_stop) {
         .stream_aborted => if (validity == .partial_text) null else .stream_aborted,
         .missing_terminal_event => if (validity == .partial_text) null else .missing_terminal,
+        .provider_error => if (validity == .partial_text) null else .provider_error,
         else => switch (validity) {
             .empty, .whitespace_only => .empty_response,
             .malformed_tool_call => .malformed_tool_call,
@@ -685,4 +689,11 @@ test "ISSUE-05: leaked DSML and special token text classifies as malformed_tool_
     try normal.content.append(alloc, .{ .text = try alloc.dupe(u8, "All checks passed.") });
     try std.testing.expectEqual(ResponseValidity.final_text, classifyResponse(&normal, false));
     try std.testing.expectEqual(AgentDecision.deliver_final_answer, decideAgentAction(.natural_end, .final_text, false));
+}
+
+test "responseRecoveryClass classifies empty provider_error distinctly from empty_response" {
+    try std.testing.expectEqual(RecoveryClass.provider_error, responseRecoveryClass(.empty, .provider_error).?);
+    try std.testing.expectEqual(RecoveryClass.provider_error, responseRecoveryClass(.whitespace_only, .provider_error).?);
+    try std.testing.expectEqual(@as(?RecoveryClass, null), responseRecoveryClass(.partial_text, .provider_error));
+    try std.testing.expectEqual(RecoveryClass.empty_response, responseRecoveryClass(.empty, .natural_end).?);
 }

@@ -11,11 +11,14 @@
         // SQLite amalgamation for the metrics store (RFC 002). Vendored rather
         // than linkSystemLibrary: the reference machine has the sqlite3 CLI but
         // neither sqlite3.h nor sqlite3.pc, so `use_pkg_config` fails.
-        // The zip ships no build.zig.zon, so `zig fetch --save` cannot resolve
-        // it — the hash must be pinned by hand.
+        // Use the official autoconf .tar.gz (byte-identical sqlite3.c/sqlite3.h)
+        // instead of the .zip: Zig 0.16.0's zip fetcher fails with FileNotFound
+        // on a fresh global cache because it does not create <global_cache>/tmp.
+        // The tarball ships no build.zig.zon, so `zig fetch --save` cannot
+        // resolve it — the hash must be pinned by hand.
         .sqlite3 = .{
-            .url = "https://sqlite.org/2024/sqlite-amalgamation-3450100.zip",
-            .hash = "N-V-__8AAJfcoQDM1BQ4DfEBd3vjf5ngzLwYes5-_nByzMr5",
+            .url = "https://sqlite.org/2024/sqlite-autoconf-3450100.tar.gz",
+            .hash = "N-V-__8AAHa3wQDpPlqaKlT7sZXWXbMI1LyfRkbCz6TPTzJI",
         },
     },
     .paths = .{

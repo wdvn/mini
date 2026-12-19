@@ -85,6 +85,7 @@ pub fn addAssistantResponse(self: *History, response: *const proto.Response) !bo
                     .tool_result => |tr| {
                         self.alloc.free(tr.tool_use_id);
                         self.alloc.free(tr.content);
+                        types.History.freeImages(self.alloc, tr.images);
                     },
                     .image => |img| {
                         self.alloc.free(img.data);
@@ -105,11 +106,19 @@ pub fn addAssistantResponse(self: *History, response: *const proto.Response) !bo
                     .name = try self.alloc.dupe(u8, tu.name),
                     .input_json = try self.alloc.dupe(u8, tu.input_json),
                 } },
-                .tool_result => |tr| .{ .tool_result = .{
-                    .tool_use_id = try self.alloc.dupe(u8, tr.tool_use_id),
-                    .content = try self.alloc.dupe(u8, tr.content),
-                    .is_error = tr.is_error,
-                } },
+                .tool_result => |tr| blk: {
+                    const tr_id = try self.alloc.dupe(u8, tr.tool_use_id);
+                    errdefer self.alloc.free(tr_id);
+                    const tr_content = try self.alloc.dupe(u8, tr.content);
+                    errdefer self.alloc.free(tr_content);
+                    const tr_images = try types.History.cloneImages(self.alloc, tr.images);
+                    break :blk .{ .tool_result = .{
+                        .tool_use_id = tr_id,
+                        .content = tr_content,
+                        .is_error = tr.is_error,
+                        .images = tr_images,
+                    } };
+                },
                 .image => |img| .{ .image = .{
                     .data = try self.alloc.dupe(u8, img.data),
                     .media_type = try self.alloc.dupe(u8, img.media_type),
@@ -193,10 +202,13 @@ pub fn addAssistantResponse(self: *History, response: *const proto.Response) !bo
                 errdefer self.alloc.free(tr_id);
                 const tr_content = try self.alloc.dupe(u8, tr.content);
                 errdefer self.alloc.free(tr_content);
+                const tr_images = try types.History.cloneImages(self.alloc, tr.images);
+                errdefer types.History.freeImages(self.alloc, tr_images);
                 try list.append(self.alloc, .{ .tool_result = .{
                     .tool_use_id = tr_id,
                     .content = tr_content,
                     .is_error = tr.is_error,
+                    .images = tr_images,
                 } });
             },
             .image => |img| {
@@ -226,35 +238,34 @@ pub fn addAssistantResponse(self: *History, response: *const proto.Response) !bo
 
 /// Appends tool execution results to history (as user message with tool_result blocks).
 pub fn addToolResults(self: *History, results: []const proto.ToolResult) !void {
+    // PSEUDOCODE:
+    // 1. Return immediately if empty.
+    // 2. Allocate ContentBlock slice and deep-clone tool_use_id, content, and images for each result.
+    // 3. On OOM free all previously initialized blocks and the slice.
     if (results.len == 0) return;
     const blocks = try self.alloc.alloc(proto.ContentBlock, results.len);
-    for (results, 0..) |r, i| {
-        blocks[i] = .{ .tool_result = .{
-            .tool_use_id = try self.alloc.dupe(u8, r.tool_use_id),
-            .content = try self.alloc.dupe(u8, r.content),
-            .is_error = r.is_error,
-        } };
+    var initialized: usize = 0;
+    errdefer {
+        for (blocks[0..initialized]) |b| {
+            self.alloc.free(b.tool_result.tool_use_id);
+            self.alloc.free(b.tool_result.content);
+            types.History.freeImages(self.alloc, b.tool_result.images);
+        }
+        self.alloc.free(blocks);
     }
-    try self.msgs.append(self.alloc, .{ .role = .user, .content = blocks, .tier = .recent });
-}
-
-/// Appends tool execution results + attached loop-back images.
-pub fn addToolResultsWithImages(self: *History, results: []const proto.ToolResult, images: []const proto.ImageBlock) !void {
-    const total_blocks = results.len + images.len;
-    if (total_blocks == 0) return;
-    const blocks = try self.alloc.alloc(proto.ContentBlock, total_blocks);
     for (results, 0..) |r, i| {
+        const id_copy = try self.alloc.dupe(u8, r.tool_use_id);
+        errdefer self.alloc.free(id_copy);
+        const content_copy = try self.alloc.dupe(u8, r.content);
+        errdefer self.alloc.free(content_copy);
+        const images_copy = try types.History.cloneImages(self.alloc, r.images);
         blocks[i] = .{ .tool_result = .{
-            .tool_use_id = try self.alloc.dupe(u8, r.tool_use_id),
-            .content = try self.alloc.dupe(u8, r.content),
+            .tool_use_id = id_copy,
+            .content = content_copy,
             .is_error = r.is_error,
+            .images = images_copy,
         } };
-    }
-    for (images, 0..) |img, j| {
-        blocks[results.len + j] = .{ .image = .{
-            .data = try self.alloc.dupe(u8, img.data),
-            .media_type = try self.alloc.dupe(u8, img.media_type),
-        } };
+        initialized += 1;
     }
     try self.msgs.append(self.alloc, .{ .role = .user, .content = blocks, .tier = .recent });
 }

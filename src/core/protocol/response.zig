@@ -218,6 +218,13 @@ pub const Response = struct {
                 .tool_result => |tr| {
                     self.allocator.free(tr.tool_use_id);
                     self.allocator.free(tr.content);
+                    if (tr.images.len > 0) {
+                        for (tr.images) |img| {
+                            self.allocator.free(img.data);
+                            self.allocator.free(img.media_type);
+                        }
+                        self.allocator.free(tr.images);
+                    }
                 },
                 .image => |img| {
                     self.allocator.free(img.data);

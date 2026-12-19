@@ -39,7 +39,6 @@ const grep_tool = @import("../tools/grep.zig");
 const http_lib = @import("../lib/http_request.zig");
 const artifact_tool = @import("../tools/artifact.zig");
 const session_diag = @import("../tools/session_diagnostics.zig");
-const image_attach_tool = @import("../tools/image_attach.zig");
 const artifacts_mod = @import("../core/artifacts.zig");
 const utils = @import("../core/utils.zig");
 const json_mod = @import("../core/json.zig");
@@ -281,12 +280,28 @@ fn jsMiniRead(ctx: ?*c.JSContext, this_val: c.JSValue, argc: c_int, argv: [*c]c.
         if (v > 0) limit = @intCast(v);
     }
 
-    const content = file_tool.readFile(engine.alloc, engine.io, path, offset, limit) catch |e| {
+    const res = file_tool.readFileWithStatus(engine.alloc, engine.io, path, offset, limit) catch |e| {
         return c.JS_ThrowInternalError(ctx, "read error: %s", @errorName(e).ptr);
     };
-    defer engine.alloc.free(content);
+    defer engine.alloc.free(res.output);
 
-    return c.JS_NewStringLen(ctx, content.ptr, content.len);
+    if (res.images.len > 0) {
+        const cap = file_tool.getImageConfig().max_per_turn;
+        for (res.images) |img| {
+            if (engine.images.items.len < cap) {
+                engine.images.append(engine.alloc, img) catch {
+                    engine.alloc.free(img.data);
+                    engine.alloc.free(img.media_type);
+                };
+            } else {
+                engine.alloc.free(img.data);
+                engine.alloc.free(img.media_type);
+            }
+        }
+        engine.alloc.free(res.images);
+    }
+
+    return c.JS_NewStringLen(ctx, res.output.ptr, res.output.len);
 }
 
 // ---------------------------------------------------------------------------
@@ -1062,66 +1077,6 @@ fn jsMiniSetThinking(ctx: ?*c.JSContext, this_val: c.JSValue, argc: c_int, argv:
     return c.JS_ThrowTypeError(ctx, "argument must be string or number");
 }
 
-fn makeMediaResult(ctx: ?*c.JSContext, res: image_attach_tool.AttachResult) c.JSValue {
-    const obj = c.JS_NewObject(ctx);
-    _ = c.JS_SetPropertyStr(ctx, obj, "ok", c.JS_NewBool(ctx, if (res.ok) 1 else 0));
-    _ = c.JS_SetPropertyStr(ctx, obj, "path", c.JS_NewStringLen(ctx, res.path.ptr, res.path.len));
-    _ = c.JS_SetPropertyStr(ctx, obj, "media_type", c.JS_NewStringLen(ctx, res.media_type.ptr, res.media_type.len));
-    _ = c.JS_SetPropertyStr(ctx, obj, "bytes", c.JS_NewInt64(ctx, @intCast(res.bytes)));
-    if (res.message.len > 0) {
-        _ = c.JS_SetPropertyStr(ctx, obj, "message", c.JS_NewStringLen(ctx, res.message.ptr, res.message.len));
-    }
-    return obj;
-}
-
-// ---------------------------------------------------------------------------
-// mini.media(kind, path)
-//   kind: "attach" (image/video generation is handled by MCP tools)
-//   Returns: { ok: bool, path: string, media_type: string, bytes: int, message?: string }
-// ---------------------------------------------------------------------------
-fn jsMiniMedia(ctx: ?*c.JSContext, this_val: c.JSValue, argc: c_int, argv: [*c]c.JSValue) callconv(.c) c.JSValue {
-    // PSEUDOCODE:
-    // 1. Validate argument count and reject kinds other than "attach".
-    // 2. Enforce security policy for "image_attach".
-    // 3. Stage the local image attachment via `image_attach_tool.attachImageDirect`.
-    // 4. Dispatch post-tool-use hook and return result object to JS.
-    _ = this_val;
-    const engine = getEngine(ctx) orelse return JS_UNDEFINED;
-    engine.renewActivity();
-    if (argc < 2) return c.JS_ThrowTypeError(ctx, "mini.media requires kind ('attach') and path arguments");
-
-    const kind = jsStringSlice(ctx, argv[0], engine.alloc) orelse return c.JS_ThrowTypeError(ctx, "invalid kind");
-    defer engine.alloc.free(kind);
-
-    if (!std.mem.eql(u8, kind, "attach")) {
-        return c.JS_ThrowTypeError(ctx, "mini.media only supports kind 'attach'; image/video generation is provided via MCP tools");
-    }
-
-    const image_path = jsStringSlice(ctx, argv[1], engine.alloc) orelse return c.JS_ThrowTypeError(ctx, "invalid path");
-    defer engine.alloc.free(image_path);
-
-    if (guardAndDispatchPre(engine, ctx, "image_attach", image_path, "Security Policy Error: mini.media is blocked by policy")) |v| return v;
-
-    const res = image_attach_tool.attachImageDirect(engine.alloc, engine.io, image_path) catch |e| {
-        return c.JS_ThrowTypeError(ctx, @errorName(e));
-    };
-    defer {
-        engine.alloc.free(res.path);
-        engine.alloc.free(res.media_type);
-        if (res.message.len > 0) engine.alloc.free(res.message);
-    }
-
-    hooks.dispatch(engine.alloc, engine.io, .{
-        .event = "post-tool-use",
-        .tool_name = "image_attach",
-        .input_json = image_path,
-        .tool_result = res.path,
-        .is_error = !res.ok,
-    });
-
-    return makeMediaResult(ctx, res);
-}
-
 
 // ---------------------------------------------------------------------------
 // mini.skill(name, file_path?)
@@ -1207,7 +1162,6 @@ pub fn registerBindings(engine: *Engine) !void {
     _ = c.JS_SetPropertyStr(ctx, mini_obj, "sessionDetail", c.JS_NewCFunction(ctx, jsMiniSessionDetail, "sessionDetail", 1));
     _ = c.JS_SetPropertyStr(ctx, mini_obj, "sessionKill", c.JS_NewCFunction(ctx, jsMiniSessionKill, "sessionKill", 2));
     _ = c.JS_SetPropertyStr(ctx, mini_obj, "setThinking", c.JS_NewCFunction(ctx, jsMiniSetThinking, "setThinking", 1));
-    _ = c.JS_SetPropertyStr(ctx, mini_obj, "media", c.JS_NewCFunction(ctx, jsMiniMedia, "media", 3));
 
     // 4. metadata props
     const pwd_val = utils.getEnvSlice("PWD");

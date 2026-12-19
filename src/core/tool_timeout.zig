@@ -90,8 +90,8 @@ const INLINE_TOOLS = [_][]const u8{
     "glob",          "grep",           "memory_read",
     "memory_write",  "memory_recall",  "memory_delete",
     "memory_forget", "save_skill",     "install_skill",
-    "list_skills",   "compress_done",  "image_attach",
-    "tool_search",   "skills",         "session_diagnostics",
+    "list_skills",   "compress_done",  "tool_search",
+    "skills",        "session_diagnostics",
     "artifact_save", "artifact_list",  "artifact_write",
     "artifact_read",
 };

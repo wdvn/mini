@@ -3,6 +3,7 @@
 //! Provides ToolDefinition (schema passed to model) and ToolResult (execution outcome).
 
 const std = @import("std");
+const types = @import("types.zig");
 
 /// Tool definition sent to the API so AI knows available tools.
 pub const ToolDefinition = struct {
@@ -22,6 +23,8 @@ pub const ToolResult = struct {
     content: []const u8,
     /// True if tool reported an error.
     is_error: bool,
+    /// Optional multimodal image blocks returned natively by the tool.
+    images: []const types.ImageBlock = &.{},
 };
 
 test "ToolResult basic fields" {

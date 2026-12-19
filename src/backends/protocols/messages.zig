@@ -34,9 +34,29 @@ pub fn appendClaudeContentBlock(w: *utils.BufWriter, alloc: Allocator, block: pr
             try w.print("{{\"type\":\"tool_use\",\"id\":\"{s}\",\"name\":\"{s}\",\"input\":{s}}}", .{ tu.id, tu.name, args });
         },
         .tool_result => |tr| {
-            const e = try json.escape(alloc, tr.content);
-            defer alloc.free(e);
-            try w.print("{{\"type\":\"tool_result\",\"tool_use_id\":\"{s}\",\"content\":\"{s}\",\"is_error\":{s}}}", .{ tr.tool_use_id, e, if (tr.is_error) "true" else "false" });
+            // PSEUDOCODE:
+            // 1. If no images, emit string content.
+            // 2. If images present, emit array content with optional text + base64 image blocks.
+            if (tr.images.len == 0) {
+                const e = try json.escape(alloc, tr.content);
+                defer alloc.free(e);
+                try w.print("{{\"type\":\"tool_result\",\"tool_use_id\":\"{s}\",\"content\":\"{s}\",\"is_error\":{s}}}", .{ tr.tool_use_id, e, if (tr.is_error) "true" else "false" });
+            } else {
+                try w.print("{{\"type\":\"tool_result\",\"tool_use_id\":\"{s}\",\"content\":[", .{tr.tool_use_id});
+                var first_part = true;
+                if (tr.content.len > 0) {
+                    const e = try json.escape(alloc, tr.content);
+                    defer alloc.free(e);
+                    try w.print("{{\"type\":\"text\",\"text\":\"{s}\"}}", .{e});
+                    first_part = false;
+                }
+                for (tr.images) |img| {
+                    if (!first_part) try w.writeByte(',');
+                    first_part = false;
+                    try w.print("{{\"type\":\"image\",\"source\":{{\"type\":\"base64\",\"media_type\":\"{s}\",\"data\":\"{s}\"}}}}", .{ img.media_type, img.data });
+                }
+                try w.print("],\"is_error\":{s}}}", .{if (tr.is_error) "true" else "false"});
+            }
         },
         .image => |img| {
             try w.print("{{\"type\":\"image\",\"source\":{{\"type\":\"base64\",\"media_type\":\"{s}\",\"data\":\"{s}\"}}}}", .{ img.media_type, img.data });

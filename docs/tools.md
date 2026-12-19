@@ -292,15 +292,17 @@ Persists a durable semantic fact to `~/.mini/memory/<project_hash>/memory.jsonl`
 
 ---
 
-## 15. `image_attach`
-Stages a local image file on the active turn's attachment queue so multimodal backends (`chat_completions`, `responses`, `messages`) can inspect it on the next model call. Controlled by `MINI_IMAGE_INPUT_ENABLED`, `MINI_IMAGE_INPUT_MAX_PER_TURN`, and `MINI_IMAGE_INPUT_MAX_BYTES`. *(Image/video generation is delegated to MCP servers rather than built-in tools.)*
+## 15. `file_read`
+Deferred built-in tool (discoverable via `tool_search`) that reads local files natively. Text files return line-numbered content (optional `offset`/`limit`). Local image files (PNG, JPEG, GIF, and other supported raster formats, sniffed by magic bytes) return native multimodal image blocks attached directly to the tool result (`function_call_output.output` array on Responses API, `tool_result.content` array on Anthropic Messages API, `role: "tool"` + `user` `image_url` on Chat Completions). Controlled by `MINI_IMAGE_INPUT_ENABLED`, `MINI_IMAGE_INPUT_MAX_PER_TURN`, and `MINI_IMAGE_INPUT_MAX_BYTES`. MCP tools returning `type: "image"` content blocks use the exact same native multimodal pipeline.
 
 - **Input Schema**:
   ```json
   {
     "type": "object",
     "properties": {
-      "path": { "type": "string", "description": "Path to local image file to attach" }
+      "path": { "type": "string", "description": "Path to local text or image file" },
+      "offset": { "type": "integer", "description": "1-based starting line offset for text files (default: 0)" },
+      "limit": { "type": "integer", "description": "Maximum lines to read for text files (default: 2000)" }
     },
     "required": ["path"]
   }
@@ -309,7 +311,7 @@ Stages a local image file on the active turn's attachment queue so multimodal ba
 ---
 
 ## 16. `codeact`
-Evaluates JavaScript synchronously in the embedded QuickJS engine with access to the full `mini.*` runtime API (`mini.read`, `mini.write`, `mini.patch`, `mini.sh`, `mini.glob`, `mini.grep`, `mini.http`, `mini.sessions`, `mini.sessionDetail`, `mini.sessionKill`, `mini.setThinking`, `mini.artifact`, `mini.media`, `mini.skill`, `mini.home`).
+Evaluates JavaScript synchronously in the embedded QuickJS engine with access to the full `mini.*` runtime API (`mini.read`, `mini.write`, `mini.patch`, `mini.sh`, `mini.glob`, `mini.grep`, `mini.http`, `mini.sessions`, `mini.sessionDetail`, `mini.sessionKill`, `mini.setThinking`, `mini.artifact`, `mini.skill`, `mini.home`). Calling `mini.read` on a local image file returns the image summary string to JS and attaches the native image block to the CodeAct result.
 
 - **Input Schema**:
   ```json

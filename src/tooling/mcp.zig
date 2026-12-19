@@ -52,6 +52,210 @@ const tool_timeout = @import("../core/tool_timeout.zig");
 const process_manager = @import("../runtime/process_manager.zig");
 const builtin = @import("builtin");
 
+/// Structured MCP tool call result supporting text and native image blocks.
+pub const McpToolResult = struct {
+    output: []u8,
+    is_error: bool = false,
+    images: []proto.ImageBlock = &.{},
+
+    pub fn deinit(self: McpToolResult, alloc: Allocator) void {
+        alloc.free(self.output);
+        if (self.images.len > 0) {
+            for (self.images) |img| {
+                alloc.free(img.data);
+                alloc.free(img.media_type);
+            }
+            alloc.free(self.images);
+        }
+    }
+};
+
+fn isSupportedImageMime(mime: []const u8) ?[]const u8 {
+    if (std.ascii.eqlIgnoreCase(mime, "image/png")) return "image/png";
+    if (std.ascii.eqlIgnoreCase(mime, "image/jpeg") or std.ascii.eqlIgnoreCase(mime, "image/jpg")) return "image/jpeg";
+    if (std.ascii.eqlIgnoreCase(mime, "image/webp")) return "image/webp";
+    if (std.ascii.eqlIgnoreCase(mime, "image/gif")) return "image/gif";
+    return null;
+}
+
+/// Strip an optional `data:<mime>;base64,` prefix from raw image base64 strings.
+fn stripDataUrlPrefix(raw: []const u8) []const u8 {
+    if (std.mem.startsWith(u8, raw, "data:")) {
+        if (std.mem.indexOf(u8, raw, ";base64,")) |sep_idx| {
+            return raw[sep_idx + ";base64,".len ..];
+        }
+    }
+    return raw;
+}
+
+/// Parse an MCP JSON-RPC `tools/call` response into structured text + native image blocks.
+pub fn parseToolCallResult(
+    alloc: Allocator,
+    resp_json: []const u8,
+    allow_images: bool,
+    max_image_bytes: usize,
+    max_images: usize,
+) !McpToolResult {
+    // PSEUDOCODE:
+    // 1. Parse JSON response; on failure fall back to lightweight findObject/findString.
+    // 2. If top-level `error` exists without `result`, return formatted error result.
+    // 3. Walk `result.content` array: collect text blocks, validate and collect image blocks
+    //    (stripping optional data-URL prefix, enforcing allow/MIME/size/count caps).
+    // 4. If only images were returned, synthesize a short summary text.
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, resp_json, .{ .ignore_unknown_fields = true }) catch {
+        if (json.findObject(resp_json, "result")) |result_obj| {
+            if (json.findString(result_obj, "text")) |text| {
+                return .{ .output = try alloc.dupe(u8, text) };
+            }
+            return .{ .output = try alloc.dupe(u8, result_obj) };
+        }
+        return .{ .output = try alloc.dupe(u8, "MCP: No result") };
+    };
+    defer parsed.deinit();
+
+    if (parsed.value != .object) {
+        return .{ .output = try alloc.dupe(u8, "MCP: No result") };
+    }
+    const root_obj = parsed.value.object;
+
+    if (root_obj.get("result") == null) {
+        if (root_obj.get("error")) |err_val| {
+            const err_str = std.json.Stringify.valueAlloc(alloc, err_val, .{}) catch try alloc.dupe(u8, "unknown error");
+            defer alloc.free(err_str);
+            return .{
+                .output = try std.fmt.allocPrint(alloc, "MCP error: {s}", .{err_str}),
+                .is_error = true,
+            };
+        }
+        return .{ .output = try alloc.dupe(u8, "MCP: No result") };
+    }
+
+    const res_val = root_obj.get("result").?;
+    if (res_val != .object) {
+        const res_str = try std.json.Stringify.valueAlloc(alloc, res_val, .{});
+        return .{ .output = res_str };
+    }
+    const res_obj = res_val.object;
+    const is_error = if (res_obj.get("isError")) |ie| (ie == .bool and ie.bool) else false;
+
+    const content_val = res_obj.get("content") orelse {
+        if (res_obj.get("text")) |t| {
+            if (t == .string) {
+                return .{ .output = try alloc.dupe(u8, t.string), .is_error = is_error };
+            }
+        }
+        const raw = try std.json.Stringify.valueAlloc(alloc, res_val, .{});
+        return .{ .output = raw, .is_error = is_error };
+    };
+
+    if (content_val != .array) {
+        const raw = try std.json.Stringify.valueAlloc(alloc, content_val, .{});
+        return .{ .output = raw, .is_error = is_error };
+    }
+
+    var text_buf = std.ArrayList(u8).empty;
+    errdefer text_buf.deinit(alloc);
+
+    var images = std.ArrayList(proto.ImageBlock).empty;
+    errdefer {
+        for (images.items) |img| {
+            alloc.free(img.data);
+            alloc.free(img.media_type);
+        }
+        images.deinit(alloc);
+    }
+
+    const max_b64_len: usize = (max_image_bytes / 3 + 1) * 4 + 4;
+
+    for (content_val.array.items) |item| {
+        if (item != .object) {
+            if (text_buf.items.len > 0) try text_buf.append(alloc, '\n');
+            const s = try std.json.Stringify.valueAlloc(alloc, item, .{});
+            defer alloc.free(s);
+            try text_buf.appendSlice(alloc, s);
+            continue;
+        }
+        const obj = item.object;
+        const item_type = if (obj.get("type")) |tv| (if (tv == .string) tv.string else "") else "";
+
+        if (std.mem.eql(u8, item_type, "text")) {
+            if (obj.get("text")) |tv| {
+                if (tv == .string) {
+                    if (text_buf.items.len > 0) try text_buf.append(alloc, '\n');
+                    try text_buf.appendSlice(alloc, tv.string);
+                    continue;
+                }
+            }
+        } else if (std.mem.eql(u8, item_type, "image")) {
+            const raw_data = if (obj.get("data")) |dv| (if (dv == .string) dv.string else "") else "";
+            const raw_mime = blk: {
+                if (obj.get("mimeType")) |mv| {
+                    if (mv == .string) break :blk mv.string;
+                }
+                if (obj.get("mime_type")) |mv| {
+                    if (mv == .string) break :blk mv.string;
+                }
+                break :blk "";
+            };
+            const b64 = std.mem.trim(u8, stripDataUrlPrefix(raw_data), " \t\r\n");
+            if (!allow_images) {
+                if (text_buf.items.len > 0) try text_buf.append(alloc, '\n');
+                try text_buf.appendSlice(alloc, "[MCP image omitted: image input disabled]");
+                continue;
+            }
+            const norm_mime = isSupportedImageMime(raw_mime) orelse {
+                if (text_buf.items.len > 0) try text_buf.append(alloc, '\n');
+                const note = try std.fmt.allocPrint(alloc, "[MCP image omitted: unsupported mime '{s}']", .{raw_mime});
+                defer alloc.free(note);
+                try text_buf.appendSlice(alloc, note);
+                continue;
+            };
+            if (b64.len == 0 or b64.len > max_b64_len) {
+                if (text_buf.items.len > 0) try text_buf.append(alloc, '\n');
+                const note = try std.fmt.allocPrint(alloc, "[MCP image omitted: invalid or oversized payload ({d} base64 bytes)]", .{b64.len});
+                defer alloc.free(note);
+                try text_buf.appendSlice(alloc, note);
+                continue;
+            }
+            if (images.items.len >= max_images) {
+                if (text_buf.items.len > 0) try text_buf.append(alloc, '\n');
+                const note = try std.fmt.allocPrint(alloc, "[MCP image omitted: max per-call limit ({d}) reached]", .{max_images});
+                defer alloc.free(note);
+                try text_buf.appendSlice(alloc, note);
+                continue;
+            }
+            const data_copy = try alloc.dupe(u8, b64);
+            errdefer alloc.free(data_copy);
+            const mime_copy = try alloc.dupe(u8, norm_mime);
+            errdefer alloc.free(mime_copy);
+            try images.append(alloc, .{ .data = data_copy, .media_type = mime_copy });
+            continue;
+        }
+
+        if (text_buf.items.len > 0) try text_buf.append(alloc, '\n');
+        const fallback = try std.json.Stringify.valueAlloc(alloc, item, .{});
+        defer alloc.free(fallback);
+        try text_buf.appendSlice(alloc, fallback);
+    }
+
+    if (text_buf.items.len == 0 and images.items.len > 0) {
+        const note = try std.fmt.allocPrint(alloc, "Returned {d} image(s) ({s}).", .{ images.items.len, images.items[0].media_type });
+        defer alloc.free(note);
+        try text_buf.appendSlice(alloc, note);
+    }
+
+    const out_text = try text_buf.toOwnedSlice(alloc);
+    errdefer alloc.free(out_text);
+    const out_images: []proto.ImageBlock = if (images.items.len > 0) try images.toOwnedSlice(alloc) else &.{};
+    if (images.items.len == 0) images.deinit(alloc);
+
+    return .{
+        .output = out_text,
+        .is_error = is_error,
+        .images = out_images,
+    };
+}
+
 // ---------------------------------------------------------------------------
 // I/O helper
 // ---------------------------------------------------------------------------
@@ -474,8 +678,15 @@ pub fn injectTimeoutSchema(alloc: std.mem.Allocator, schema_json: []const u8) ![
         main.stderrPrint("[mcp] {s}: {d} tools discovered\n", .{ self.name, self.tools.items.len });
     }
 
-    /// Call tool by raw name (without prefix). Returns owned result.
-    pub fn callTool(self: *McpServer, tool_name: []const u8, arguments_json: []const u8) ![]u8 {
+    /// Call tool by raw name (without prefix). Returns owned structured result with optional images.
+    pub fn callToolDetailed(
+        self: *McpServer,
+        tool_name: []const u8,
+        arguments_json: []const u8,
+        allow_images: bool,
+        max_image_bytes: usize,
+        max_images: usize,
+    ) !McpToolResult {
         const esc_tool = try json.escape(self.alloc, tool_name);
         defer self.alloc.free(esc_tool);
 
@@ -499,14 +710,20 @@ pub fn injectTimeoutSchema(alloc: std.mem.Allocator, schema_json: []const u8) ![
         const resp = try self.call("tools/call", params);
         defer self.alloc.free(resp);
 
-        // Extract text from result.content[0].text
-        if (json.findObject(resp, "result")) |result_obj| {
-            if (json.findString(result_obj, "text")) |text| {
-                return self.alloc.dupe(u8, text);
+        return parseToolCallResult(self.alloc, resp, allow_images, max_image_bytes, max_images);
+    }
+
+    /// Call tool by raw name (without prefix). Returns owned text result (drops images).
+    pub fn callTool(self: *McpServer, tool_name: []const u8, arguments_json: []const u8) ![]u8 {
+        const res = try self.callToolDetailed(tool_name, arguments_json, false, 0, 0);
+        if (res.images.len > 0) {
+            for (res.images) |img| {
+                self.alloc.free(img.data);
+                self.alloc.free(img.media_type);
             }
-            return self.alloc.dupe(u8, result_obj);
+            self.alloc.free(res.images);
         }
-        return self.alloc.dupe(u8, "MCP: No result");
+        return res.output;
     }
 
     /// Close stdin/stdout pipes exactly once (idempotent, thread-safe).
@@ -976,16 +1193,36 @@ pub const McpClientManager = struct {
         try self.servers.append(self.alloc, server);
     }
 
-    /// Find and invoke tool by prefixed name. Returns null if not found.
-    pub fn callTool(self: *McpClientManager, prefixed_name: []const u8, arguments_json: []const u8) ?[]u8 {
+    /// Find and invoke tool by prefixed name returning structured text + native image blocks.
+    pub fn callToolDetailed(
+        self: *McpClientManager,
+        prefixed_name: []const u8,
+        arguments_json: []const u8,
+        allow_images: bool,
+        max_image_bytes: usize,
+        max_images: usize,
+    ) ?McpToolResult {
         for (self.servers.items) |*server| {
             for (server.tools.items) |tool| {
                 if (std.mem.eql(u8, tool.prefixed_name, prefixed_name)) {
-                    return server.callTool(tool.tool_name, arguments_json) catch null;
+                    return server.callToolDetailed(tool.tool_name, arguments_json, allow_images, max_image_bytes, max_images) catch null;
                 }
             }
         }
         return null;
+    }
+
+    /// Find and invoke tool by prefixed name. Returns null if not found.
+    pub fn callTool(self: *McpClientManager, prefixed_name: []const u8, arguments_json: []const u8) ?[]u8 {
+        const res = self.callToolDetailed(prefixed_name, arguments_json, false, 0, 0) orelse return null;
+        if (res.images.len > 0) {
+            for (res.images) |img| {
+                self.alloc.free(img.data);
+                self.alloc.free(img.media_type);
+            }
+            self.alloc.free(res.images);
+        }
+        return res.output;
     }
 
     /// Get list of all remote tools as ToolDefinition to send to API.
@@ -1183,5 +1420,65 @@ test "mcp shutdown escalates to SIGKILL when child ignores SIGTERM" {
     server.shutdown();
     const elapsed_ms = utils.milliTimestamp() - t0;
     try std.testing.expect(elapsed_ms < 3000);
+}
+
+test "mcp parseToolCallResult extracts mixed text and native image blocks" {
+    const alloc = std.testing.allocator;
+    const resp =
+        \\{"jsonrpc":"2.0","id":1,"result":{"content":[
+        \\  {"type":"text","text":"Screenshot taken"},
+        \\  {"type":"image","mimeType":"image/png","data":"iVBORw0KGgo="}
+        \\]}}
+    ;
+    const res = try parseToolCallResult(alloc, resp, true, 1024 * 1024, 5);
+    defer res.deinit(alloc);
+    try std.testing.expect(!res.is_error);
+    try std.testing.expectEqualStrings("Screenshot taken", res.output);
+    try std.testing.expectEqual(@as(usize, 1), res.images.len);
+    try std.testing.expectEqualStrings("image/png", res.images[0].media_type);
+    try std.testing.expectEqualStrings("iVBORw0KGgo=", res.images[0].data);
+}
+
+test "mcp parseToolCallResult handles image-only, data URL prefix, isError, disabled, and max cap" {
+    const alloc = std.testing.allocator;
+
+    // Image-only + data URL prefix stripping + image/jpg normalization
+    const img_only =
+        \\{"jsonrpc":"2.0","id":2,"result":{"content":[
+        \\  {"type":"image","mimeType":"image/jpg","data":"data:image/jpeg;base64,/9j/4AAQ"}
+        \\]}}
+    ;
+    const r1 = try parseToolCallResult(alloc, img_only, true, 1024, 5);
+    defer r1.deinit(alloc);
+    try std.testing.expect(!r1.is_error);
+    try std.testing.expectEqual(@as(usize, 1), r1.images.len);
+    try std.testing.expectEqualStrings("image/jpeg", r1.images[0].media_type);
+    try std.testing.expectEqualStrings("/9j/4AAQ", r1.images[0].data);
+    try std.testing.expect(std.mem.indexOf(u8, r1.output, "Returned 1 image(s)") != null);
+
+    // isError: true + allow_images = false
+    const err_resp =
+        \\{"jsonrpc":"2.0","id":3,"result":{"isError":true,"content":[
+        \\  {"type":"text","text":"failed"},
+        \\  {"type":"image","mimeType":"image/png","data":"AAAA"}
+        \\]}}
+    ;
+    const r2 = try parseToolCallResult(alloc, err_resp, false, 1024, 5);
+    defer r2.deinit(alloc);
+    try std.testing.expect(r2.is_error);
+    try std.testing.expectEqual(@as(usize, 0), r2.images.len);
+    try std.testing.expect(std.mem.indexOf(u8, r2.output, "image input disabled") != null);
+
+    // max_images cap
+    const multi_resp =
+        \\{"jsonrpc":"2.0","id":4,"result":{"content":[
+        \\  {"type":"image","mimeType":"image/png","data":"AAAA"},
+        \\  {"type":"image","mimeType":"image/png","data":"BBBB"}
+        \\]}}
+    ;
+    const r3 = try parseToolCallResult(alloc, multi_resp, true, 1024, 1);
+    defer r3.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), r3.images.len);
+    try std.testing.expect(std.mem.indexOf(u8, r3.output, "max per-call limit") != null);
 }
 

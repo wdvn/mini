@@ -230,7 +230,7 @@ Every key in `config.json` maps 1:1 to an environment variable. The **JSON Key**
 
 | Variable | JSON Key | Type | Default | Description |
 |---|---|---|---|---|
-| `MINI_IMAGE_INPUT_ENABLED` | `image_input_enabled` | Boolean | `1` | Enables `@image:<path>` prompt parsing and the `image_attach` / `mini.media("attach", path)` vision loop-back tool. |
+| `MINI_IMAGE_INPUT_ENABLED` | `image_input_enabled` | Boolean | `1` | Enables `@image:<path>` prompt parsing and native multimodal image outputs from `file_read`, `mini.read`, and MCP `type: "image"` tool results. |
 | `MINI_IMAGE_INPUT_MAX_PER_TURN` | `image_input_max_per_turn` | Integer | `5` | Maximum image attachments parsed/attached in a single turn. |
 | `MINI_IMAGE_INPUT_MAX_BYTES` | `image_input_max_bytes` | Integer | `10485760` | Maximum file size for input images (default: 10 MB). |
 

@@ -136,14 +136,25 @@ pub const ActLogger = struct {
 
         var sanitized = data;
 
-        // Redact large base64 image blocks inside input_messages without mutating caller's history.
+        // Redact large base64 image blocks inside input_messages (top-level .image
+        // and native .tool_result.images) without mutating caller's history.
         var has_large_image = false;
         for (data.input_messages) |msg| {
             for (msg.content) |b| {
-                if (b == .image and b.image.data.len > base64_redact_threshold) {
-                    has_large_image = true;
-                    break;
+                switch (b) {
+                    .image => |img| if (img.data.len > base64_redact_threshold) {
+                        has_large_image = true;
+                        break;
+                    },
+                    .tool_result => |tr| for (tr.images) |img| {
+                        if (img.data.len > base64_redact_threshold) {
+                            has_large_image = true;
+                            break;
+                        }
+                    },
+                    else => {},
                 }
+                if (has_large_image) break;
             }
             if (has_large_image) break;
         }
@@ -151,9 +162,12 @@ pub const ActLogger = struct {
         var redacted_msgs: ?[]proto.Message = null;
         var temp_allocations = std.ArrayList([]u8).empty;
         var temp_block_slices = std.ArrayList([]proto.ContentBlock).empty;
+        var temp_image_slices = std.ArrayList([]proto.ImageBlock).empty;
         defer {
             for (temp_allocations.items) |s| self.alloc.free(s);
             temp_allocations.deinit(self.alloc);
+            for (temp_image_slices.items) |is| self.alloc.free(is);
+            temp_image_slices.deinit(self.alloc);
             for (temp_block_slices.items) |bs| self.alloc.free(bs);
             temp_block_slices.deinit(self.alloc);
             if (redacted_msgs) |rm| self.alloc.free(rm);
@@ -165,10 +179,20 @@ pub const ActLogger = struct {
             for (data.input_messages, 0..) |msg, mi| {
                 var msg_has_large = false;
                 for (msg.content) |b| {
-                    if (b == .image and b.image.data.len > base64_redact_threshold) {
-                        msg_has_large = true;
-                        break;
+                    switch (b) {
+                        .image => |img| if (img.data.len > base64_redact_threshold) {
+                            msg_has_large = true;
+                            break;
+                        },
+                        .tool_result => |tr| for (tr.images) |img| {
+                            if (img.data.len > base64_redact_threshold) {
+                                msg_has_large = true;
+                                break;
+                            }
+                        },
+                        else => {},
                     }
+                    if (msg_has_large) break;
                 }
                 if (!msg_has_large) {
                     msgs_copy[mi] = msg;
@@ -177,12 +201,44 @@ pub const ActLogger = struct {
                 const blocks_copy = try self.alloc.alloc(proto.ContentBlock, msg.content.len);
                 try temp_block_slices.append(self.alloc, blocks_copy);
                 for (msg.content, 0..) |b, bi| {
-                    if (b == .image and b.image.data.len > base64_redact_threshold) {
-                        const marker = try std.fmt.allocPrint(self.alloc, "[base64 omitted: {d} bytes]", .{b.image.data.len});
-                        try temp_allocations.append(self.alloc, marker);
-                        blocks_copy[bi] = .{ .image = .{ .data = marker, .media_type = b.image.media_type } };
-                    } else {
-                        blocks_copy[bi] = b;
+                    switch (b) {
+                        .image => |img| {
+                            if (img.data.len > base64_redact_threshold) {
+                                const marker = try std.fmt.allocPrint(self.alloc, "[base64 omitted: {d} bytes]", .{img.data.len});
+                                try temp_allocations.append(self.alloc, marker);
+                                blocks_copy[bi] = .{ .image = .{ .data = marker, .media_type = img.media_type } };
+                            } else {
+                                blocks_copy[bi] = b;
+                            }
+                        },
+                        .tool_result => |tr| {
+                            var tr_has_large = false;
+                            for (tr.images) |img| {
+                                if (img.data.len > base64_redact_threshold) {
+                                    tr_has_large = true;
+                                    break;
+                                }
+                            }
+                            if (!tr_has_large) {
+                                blocks_copy[bi] = b;
+                                continue;
+                            }
+                            const imgs_copy = try self.alloc.alloc(proto.ImageBlock, tr.images.len);
+                            try temp_image_slices.append(self.alloc, imgs_copy);
+                            for (tr.images, 0..) |img, ii| {
+                                if (img.data.len > base64_redact_threshold) {
+                                    const marker = try std.fmt.allocPrint(self.alloc, "[base64 omitted: {d} bytes]", .{img.data.len});
+                                    try temp_allocations.append(self.alloc, marker);
+                                    imgs_copy[ii] = .{ .data = marker, .media_type = img.media_type };
+                                } else {
+                                    imgs_copy[ii] = img;
+                                }
+                            }
+                            var tr_copy = tr;
+                            tr_copy.images = imgs_copy;
+                            blocks_copy[bi] = .{ .tool_result = tr_copy };
+                        },
+                        else => blocks_copy[bi] = b,
                     }
                 }
                 var m_copy = msg;
@@ -326,4 +382,58 @@ test "ActLogger redacts large base64 images in helper and logAct output" {
     const n = try utils.readAll(io, f, content);
     try std.testing.expect(std.mem.indexOf(u8, content[0..n], "[base64 omitted: 4096 bytes]") != null);
     try std.testing.expect(std.mem.indexOf(u8, content[0..n], "[omitted 4096 bytes]") != null);
+}
+
+test "ActLogger.logAct redacts large base64 inside tool_result.images" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    const b64_large = try alloc.alloc(u8, 2048);
+    defer alloc.free(b64_large);
+    @memset(b64_large, 'R');
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(dir_path);
+
+    var logger = try ActLogger.init(alloc, io, dir_path);
+    defer logger.deinit();
+
+    const imgs = [_]proto.ImageBlock{.{ .data = b64_large, .media_type = "image/png" }};
+    const blocks = [_]proto.ContentBlock{.{ .tool_result = .{
+        .tool_use_id = "call_1",
+        .content = "Image file: /tmp/a.png (image/png, 1024 bytes)",
+        .is_error = false,
+        .images = &imgs,
+    } }};
+    const msgs = [_]proto.Message{.{ .role = .user, .content = @constCast(&blocks) }};
+    try logger.logAct(io, .{
+        .session_pid = 99,
+        .act_id = 2,
+        .timestamp = 1700000000001,
+        .backend_name = "adaptive",
+        .backend_model = "test",
+        .system_prompt = "sys",
+        .messages_count = 1,
+        .input_messages = &msgs,
+        .tool_definitions = &.{},
+        .llm_response = .{ .http_code = 200 },
+        .execution = .{},
+        .snapshots = &.{},
+    });
+
+    const out_file = try std.fs.path.join(alloc, &.{ dir_path, "act_99_2_1.json" });
+    defer alloc.free(out_file);
+    const f = try std.Io.Dir.cwd().openFile(io, out_file, .{});
+    defer f.close(io);
+    const st = try f.stat(io);
+    try std.testing.expect(st.size < 2048);
+
+    const content = try alloc.alloc(u8, @intCast(st.size));
+    defer alloc.free(content);
+    const n = try utils.readAll(io, f, content);
+    try std.testing.expect(std.mem.indexOf(u8, content[0..n], "[base64 omitted: 2048 bytes]") != null);
+    // Caller's original message must remain unmutated.
+    try std.testing.expectEqual(@as(usize, 2048), blocks[0].tool_result.images[0].data.len);
 }

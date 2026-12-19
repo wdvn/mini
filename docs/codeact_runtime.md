@@ -220,13 +220,6 @@ Persists a deliverable (such as an implementation plan, architectural diagram, o
   - `metadata` (`object`, optional): Key-value metadata annotations.
 - **Returns**: `string` — Absolute file path where the artifact is saved. Triggers the `artifact_saved` lifecycle hook for external live-preview consumers.
 
-#### `mini.media(kind, path)`
-Attaches a local image file to the active turn for multimodal vision loop-back (`kind` must be `"attach"`; extensible image/video generation is provided via MCP tools).
-- **Arguments**:
-  - `kind` (`string`): Must be `"attach"`.
-  - `path` (`string`): Path to a local PNG/JPEG/WEBP/GIF file.
-- **Returns**: `object` — `{ ok: boolean, path: string, media_type: string, bytes: number, message?: string }`.
-
 #### `mini.sessions()` / `mini.sessionDetail(pid)` / `mini.sessionKill(pid, signal?)`
 Inspects active or recent session journals and manages child/peer session processes:
 - `mini.sessions()`: Lists tracked sessions from `~/.mini/sessions/`.

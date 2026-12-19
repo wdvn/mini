@@ -64,3 +64,39 @@ test "messages processLine handles Anthropic content block deltas and message_st
     try std.testing.expectEqual(protocols.TerminalEventKind.response_completion, ctx.terminal_event_kind);
     try std.testing.expectEqual(proto.StopReason.end_turn, ctx.response.stop_reason);
 }
+
+test "messages buildRequestBody emits native multimodal content array in tool_result" {
+    const alloc = std.testing.allocator;
+    const imgs = [_]proto.ImageBlock{.{ .data = "iVBORw0KGgo=", .media_type = "image/png" }};
+    const msgs = [_]proto.Message{.{
+        .role = .user,
+        .content = &.{
+            .{ .tool_result = .{
+                .tool_use_id = "toolu_1",
+                .content = "Image file: /tmp/a.png (image/png, 8 bytes)",
+                .is_error = false,
+                .images = &imgs,
+            } },
+        },
+    }};
+
+    const body = try protocols.messages.buildRequestBody(
+        alloc,
+        "claude-3-7-sonnet",
+        4096,
+        null,
+        "sys",
+        &msgs,
+        &.{},
+    );
+    defer alloc.free(body);
+
+    try std.testing.expect(std.mem.indexOf(
+        u8,
+        body,
+        "{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_1\",\"content\":[" ++
+            "{\"type\":\"text\",\"text\":\"Image file: /tmp/a.png (image/png, 8 bytes)\"}," ++
+            "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"iVBORw0KGgo=\"}}" ++
+            "],\"is_error\":false}",
+    ) != null);
+}

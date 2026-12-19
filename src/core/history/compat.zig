@@ -107,6 +107,7 @@ pub fn convertOrphanToolResults(self: *History, valid_tool_ids: *const std.Strin
                 };
                 self.alloc.free(block.tool_result.content);
                 self.alloc.free(block.tool_result.tool_use_id);
+                types.History.freeImages(self.alloc, block.tool_result.images);
                 new_blocks[bi] = .{ .text = formatted };
             } else {
                 new_blocks[bi] = block;

@@ -147,6 +147,83 @@ test "responses buildRequestBody nests image blocks inside a message item" {
     try std.testing.expect(std.mem.indexOf(u8, body, "},{\"type\":\"input_image\"") == null);
 }
 
+test "responses buildRequestBody emits native multimodal array inside function_call_output" {
+    const alloc = std.testing.allocator;
+    const prof = provider.getProfile("openai");
+
+    const imgs = [_]proto.ImageBlock{.{ .data = "iVBORw0KGgo=", .media_type = "image/png" }};
+    const msgs = [_]proto.Message{.{
+        .role = .user,
+        .content = &.{
+            .{ .tool_result = .{
+                .tool_use_id = "call-img",
+                .content = "Image file: /tmp/a.png (image/png, 1x1, 33 bytes)",
+                .is_error = false,
+                .images = &imgs,
+            } },
+        },
+    }};
+
+    const body = try protocols.responses.buildRequestBody(
+        alloc,
+        prof,
+        "deepseek-flash",
+        4096,
+        false,
+        "high",
+        null,
+        "",
+        &msgs,
+        &.{},
+    );
+    defer alloc.free(body);
+
+    try std.testing.expect(std.mem.indexOf(
+        u8,
+        body,
+        "\"input\":[{\"type\":\"function_call_output\",\"call_id\":\"call-img\",\"output\":[" ++
+            "{\"type\":\"input_text\",\"text\":\"Image file: /tmp/a.png (image/png, 1x1, 33 bytes)\"}," ++
+            "{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64,iVBORw0KGgo=\"}" ++
+            "]}]",
+    ) != null);
+    // Must not emit a synthetic follow-up user message item.
+    try std.testing.expect(std.mem.indexOf(u8, body, "{\"type\":\"message\",\"role\":\"user\"") == null);
+
+    // Image-only tool result omits input_text.
+    const msgs_no_text = [_]proto.Message{.{
+        .role = .user,
+        .content = &.{
+            .{ .tool_result = .{
+                .tool_use_id = "call-img-only",
+                .content = "",
+                .is_error = false,
+                .images = &imgs,
+            } },
+        },
+    }};
+    const body2 = try protocols.responses.buildRequestBody(
+        alloc,
+        prof,
+        "deepseek-flash",
+        4096,
+        false,
+        "high",
+        null,
+        "",
+        &msgs_no_text,
+        &.{},
+    );
+    defer alloc.free(body2);
+    try std.testing.expect(std.mem.indexOf(
+        u8,
+        body2,
+        "\"input\":[{\"type\":\"function_call_output\",\"call_id\":\"call-img-only\",\"output\":[" ++
+            "{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64,iVBORw0KGgo=\"}" ++
+            "]}]",
+    ) != null);
+    try std.testing.expect(std.mem.indexOf(u8, body2, "input_text") == null);
+}
+
 test "responses processLine parses usage on response.completed (G1)" {
     // Regression for RFC 002 G1: the terminal event carried a usage object that
     // was silently ignored, so every act served by the Responses protocol lost

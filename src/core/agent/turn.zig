@@ -17,7 +17,6 @@ const journal_mod = @import("../journal.zig");
 const task_manager_mod = @import("../task/manager.zig");
 const task_retention_mod = @import("../task/retention.zig");
 const prompts_mod = @import("../prompts.zig");
-const image_attach_tool = @import("../../tools/image_attach.zig");
 const hooks_mod = @import("../hooks.zig");
 const act_queue = @import("../act_queue.zig");
 const loop_mod = @import("loop.zig");
@@ -981,8 +980,6 @@ pub fn executeTurnWorker(
 ) !proto.TurnResult {
     loop_mod.activateTurnHooks(self);
     defer loop_mod.deactivateTurnHooks();
-
-    image_attach_tool.clearTurnAttachments(self.alloc);
 
     var turn_arena = std.heap.ArenaAllocator.init(self.alloc);
     defer turn_arena.deinit();

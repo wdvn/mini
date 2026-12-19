@@ -82,6 +82,9 @@ pub const TokenEstimator = struct {
                 .tool_result => |tr| {
                     total += 20; // overhead
                     total += self.estimate(tr.content);
+                    for (tr.images) |img| {
+                        total += @as(u32, @intCast(@max(85, img.data.len / 1000)));
+                    }
                 },
                 .image => |img| {
                     // Direct calculation without caching raw base64 in StringHashMap

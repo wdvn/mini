@@ -58,7 +58,8 @@ test "prompts: meta-knowledge includes Provider Adapters and JS Extensions" {
     try testing.expect(std.mem.indexOf(u8, sp, "mini.setThinking") != null);
     try testing.expect(std.mem.indexOf(u8, sp, "mini.sessionDetail") != null);
     try testing.expect(std.mem.indexOf(u8, sp, "mini.skill") != null);
-    try testing.expect(std.mem.indexOf(u8, sp, "mini.media") != null);
+    try testing.expect(std.mem.indexOf(u8, sp, "mini.media") == null);
+    try testing.expect(std.mem.indexOf(u8, sp, "image_attach") == null);
 }
 
 test "prompts: no behavioural rules remain in the system prompt" {

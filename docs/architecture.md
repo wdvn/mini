@@ -16,7 +16,7 @@ src/
 ├── main.zig              # Composition root: CLI parsing, DI wiring, execution dispatcher
 ├── core/                 # Agent loop, config, history, metrics, journaling, CAS, tasks
 ├── runtime/              # QuickJS engine, JS bindings (mini.*), background process manager
-├── tools/                # Native tool implementations (bash, file, grep, http, image_attach, subagents)
+├── tools/                # Native tool implementations (bash, file, grep, http, subagents)
 ├── tooling/              # Tool registry, multi-tier policy guards, MCP client
 ├── ui/                   # Terminal line editor (UTF-8), REPL, streaming chat renderer
 ├── backends/             # Adaptive client, wire protocols, provider profiles, JS shims
@@ -118,7 +118,7 @@ The CodeAct runtime executes model-generated JavaScript in a controlled environm
   - Command execution (`mini.sh`, `mini.shStream`, `mini.shBackground`)
   - Process lifecycle (`mini.jobStatus`, `mini.jobLogs`, `mini.jobKill`)
   - Network & session telemetry (`mini.http`, `mini.sessions`, `mini.sessionDetail`, `mini.sessionKill`)
-  - Skill, knowledge & vision attachment (`mini.skill`, `mini.artifact`, `mini.media("attach", path)`)
+  - Skill & artifact helpers (`mini.skill`, `mini.artifact`)
   - Dynamic thinking regulation (`mini.setThinking`)
 - **Safety Interceptor**: Automatically converts legacy pseudo-XML tags (such as `<file_read>` or `<bash>`) into syntactically valid JavaScript before evaluation.
 
@@ -135,9 +135,9 @@ All tool executions—whether initiated via CodeAct `mini.*` calls or direct JSO
 `mini-agent` normalizes wire differences across AI providers through a unified adaptive backend stack:
 
 - **Unified Adaptive Client (`backends/adaptive.zig`)**: Routes requests for OpenAI-compatible gateways, Anthropic Claude, and Ollama through modular wire protocol serializers under `src/backends/protocols/`:
-  - `chat_completions.zig` (`POST /chat/completions`) — supports `image_url` base64 image inputs.
-  - `responses.zig` (`POST /responses`) — supports `input_image` parts inside `message` items and reasoning effort normalization via `backends/capabilities.zig`.
-  - `messages.zig` (`POST /messages`) — Anthropic Messages API streaming, extended thinking budgets, prompt caching, and base64 `image` blocks.
+  - `chat_completions.zig` (`POST /chat/completions`) — supports `image_url` base64 image inputs (and `role: "tool"` + follow-up `user` `image_url` for multimodal tool results).
+  - `responses.zig` (`POST /responses`) — supports `input_image` parts inside `message` items and natively inside `function_call_output.output` arrays, plus reasoning effort normalization via `backends/capabilities.zig`.
+  - `messages.zig` (`POST /messages`) — Anthropic Messages API streaming, extended thinking budgets, prompt caching, and base64 `image` blocks (including inside `tool_result.content` arrays).
   - `decisions.zig` (`POST /api/alpha/decisions`) — OpenRouter Decision Models text-only protocol.
 - **Dual-Protocol Auto-Negotiation & Cache**: Automatically arbitrates between Chat Completions and Responses APIs and caches the working protocol per session.
 - **Provider Profiles (`backends/providers/mod.zig`)**: Dedicated profiles for `deepseek`, `qwen`, `minimax`, `glm`, `kimi`, `xai`, `openai`, `vllm`, `agnes`, and `generic`, plus custom ES5 JS adapters (`backends/js_provider.zig`) and `<思考>`/`<推理>` thinking tag filtering (`backends/thinking_filter.zig`).

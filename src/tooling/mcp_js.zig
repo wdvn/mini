@@ -60,15 +60,14 @@ fn jsMcpFetch(ctx: ?*c.JSContext, this_val: c.JSValue, argc: c_int, argv: [*c]c.
     const headers = std.mem.span(headers_z);
     const body: ?[]const u8 = if (std.mem.len(body_z) > 0) std.mem.span(body_z) else null;
 
-    // MCP responses can be large (tool results) — allow 2MB, well above the
-    // 30KB tool-protocol default used for AI-context fetches.
+    // MCP responses can be large (tool results + screenshots) — allow 16MB.
     var res = http_lib.fetch(alloc, io, .{
         .url = url,
         .method = "POST",
         .body = body,
         .headers_json = headers,
         .timeout_s = timeout_s,
-        .max_body_size = 2 * 1024 * 1024,
+        .max_body_size = 16 * 1024 * 1024,
     }) catch |e| {
         return c.JS_ThrowInternalError(ctx, "mcp http error: %s", @errorName(e).ptr);
     };

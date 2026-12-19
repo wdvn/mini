@@ -11,7 +11,6 @@ const json_mod = @import("../json.zig");
 const utils = @import("../utils.zig");
 const signals = @import("../signals.zig");
 const tools_mod = @import("../../tooling/registry.zig");
-const image_attach_tool = @import("../../tools/image_attach.zig");
 const prompts_mod = @import("../prompts.zig");
 const main = @import("../../main.zig");
 const loop_mod = @import("loop.zig");
@@ -154,6 +153,7 @@ fn postProcessToolResult(
     act_id: usize,
     tu: proto.ToolUse,
     result: []const u8,
+    images: []const proto.ImageBlock,
     is_err: bool,
     results: *ArrayList(proto.ToolResult),
     allocated_strings: *ArrayList([]u8),
@@ -168,11 +168,15 @@ fn postProcessToolResult(
     } else null;
     const truncated: []const u8 = truncated_owned orelse result;
 
-    try results.append(self.alloc, .{ .tool_use_id = tu.id, .content = truncated, .is_error = is_err });
-    if (!is_err and loop_monitor.isReadOnlyTool(tu.name)) {
+    try results.append(self.alloc, .{
+        .tool_use_id = tu.id,
+        .content = truncated,
+        .is_error = is_err,
+        .images = images,
+    });
+    if (!is_err and images.len == 0 and loop_monitor.isReadOnlyTool(tu.name)) {
         self.storeToolCache(tu.name, loop_monitor.fuzzyArgsHash(tu.input_json), truncated) catch {};
     }
-
 }
 
 /// Executes a single tool call, handles caching, snapshot tracking, output truncation, and returns duration.
@@ -182,12 +186,13 @@ pub fn executeSingleTool(
     tu: proto.ToolUse,
     results: *ArrayList(proto.ToolResult),
     allocated_strings: *ArrayList([]u8),
+    allocated_image_slices: *ArrayList([]proto.ImageBlock),
     any_tool_err: *bool,
 ) !u64 {
     // PSEUDOCODE:
     // 1. Check dedupe cache for read-only tools
-    // 2. Snapshot file if mutating, execute tool
-    // 3. Post-process result, render finish, return duration
+    // 2. Snapshot file if mutating, execute tool (capturing output + optional native images)
+    // 3. Track allocated images for cleanup, post-process result, render finish, return duration
     if (try checkToolDedupeCache(self, tu, results, allocated_strings)) return 0;
 
     const start_tool_ms = utils.milliTimestamp();
@@ -201,6 +206,7 @@ pub fn executeSingleTool(
 
     var is_err = false;
     var budget_ms: u64 = 0;
+    var images: []proto.ImageBlock = &.{};
     // Promoting the invoked tool keeps its schema visible for the
     // following acts even when the model calls a deferred tool directly
     // (no tool_search round-trip). Grow-only, so the cache prefix is safe.
@@ -214,16 +220,34 @@ pub fn executeSingleTool(
         };
         budget_ms = exec_out.budget_ms;
         is_err = exec_out.is_error;
+        images = exec_out.images;
         if (is_err) any_tool_err.* = true;
         break :blk exec_out.output;
     };
     if (signals.isInterrupted()) {
         self.alloc.free(result);
+        if (images.len > 0) {
+            for (images) |img| {
+                self.alloc.free(img.data);
+                self.alloc.free(img.media_type);
+            }
+            self.alloc.free(images);
+        }
         return error.Interrupted;
+    }
+    errdefer if (images.len > 0) {
+        for (images) |img| {
+            self.alloc.free(img.data);
+            self.alloc.free(img.media_type);
+        }
+        self.alloc.free(images);
+    };
+    if (images.len > 0) {
+        try allocated_image_slices.append(self.alloc, images);
     }
     try allocated_strings.append(self.alloc, result);
 
-    try postProcessToolResult(self, act_id, tu, result, is_err, results, allocated_strings);
+    try postProcessToolResult(self, act_id, tu, result, images, is_err, results, allocated_strings);
 
     const end_tool_ms = utils.milliTimestamp();
     const dur_ms = if (end_tool_ms >= start_tool_ms) @as(u64, @intCast(end_tool_ms - start_tool_ms)) else 0;
@@ -245,17 +269,10 @@ pub fn executeSingleTool(
     return dur_ms;
 }
 
-/// Flushes tool execution results and any generated media attachments to history.
+/// Flushes tool execution results (including native multimodal images) to history.
 pub fn recordToolResultsToHistory(self: *AgentLoop, results: []const proto.ToolResult) !void {
-    // PSEUDOCODE: If results non-empty, attach media if available and record in history
     if (results.len == 0) return;
-    const turn_attached = image_attach_tool.getTurnAttachments();
-    if (turn_attached.len > 0) {
-        try self.history.addToolResultsWithImages(results, turn_attached);
-        image_attach_tool.clearTurnAttachments(self.alloc);
-    } else {
-        try self.history.addToolResults(results);
-    }
+    try self.history.addToolResults(results);
 }
 
 /// Dispatches single tool execution, returning duration and whether the loop should break.
@@ -265,10 +282,11 @@ pub fn dispatchSingleToolUse(
     tu: proto.ToolUse,
     results: *ArrayList(proto.ToolResult),
     allocated_strings: *ArrayList([]u8),
+    allocated_image_slices: *ArrayList([]proto.ImageBlock),
     any_tool_err: *bool,
 ) !struct { dur_ms: u64, should_break: bool } {
     // PSEUDOCODE: dispatch a single tool execution and report duration.
-    const dur = try executeSingleTool(self, act_id, tu, results, allocated_strings, any_tool_err);
+    const dur = try executeSingleTool(self, act_id, tu, results, allocated_strings, allocated_image_slices, any_tool_err);
     return .{ .dur_ms = dur, .should_break = false };
 }
 
@@ -356,6 +374,17 @@ pub fn executeTools(self: *AgentLoop, act_id: usize, response: *const proto.Resp
         for (allocated_strings.items) |s| self.alloc.free(s);
         allocated_strings.deinit(self.alloc);
     }
+    var allocated_image_slices = ArrayList([]proto.ImageBlock).empty;
+    defer {
+        for (allocated_image_slices.items) |slice| {
+            for (slice) |img| {
+                self.alloc.free(img.data);
+                self.alloc.free(img.media_type);
+            }
+            self.alloc.free(slice);
+        }
+        allocated_image_slices.deinit(self.alloc);
+    }
     var total_dur_ms: u64 = 0;
     var tool_count: usize = 0;
     var had_verification = false;
@@ -408,7 +437,7 @@ pub fn executeTools(self: *AgentLoop, act_id: usize, response: *const proto.Resp
                     .name = try self.alloc.dupe(u8, tu.name),
                     .args_hash = args_hash,
                 });
-                const outcome = dispatchSingleToolUse(self, act_id, tu, &results, &allocated_strings, &any_tool_err) catch |e| {
+                const outcome = dispatchSingleToolUse(self, act_id, tu, &results, &allocated_strings, &allocated_image_slices, &any_tool_err) catch |e| {
                     if (e == error.Interrupted) {
                         interrupted_from_idx = idx;
                         break;

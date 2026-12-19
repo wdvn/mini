@@ -83,10 +83,20 @@ pub fn appendChatTools(w: *utils.BufWriter, alloc: Allocator, tools: []const pro
 }
 
 pub fn appendChatToolResultMessages(w: *utils.BufWriter, alloc: Allocator, msg: proto.Message, first_msg: *bool) !bool {
+    // PSEUDOCODE:
+    // 1. Scan for tool_result blocks, other non-tool blocks, and images nested in tool results.
+    // 2. Emit one role="tool" message per tool_result with its string content.
+    // 3. Return true if non-tool blocks or nested tool images remain to be emitted as a user message.
     var has_tool_results = false;
     var has_other_blocks = false;
+    var has_tool_images = false;
     for (msg.content) |block| {
-        if (block == .tool_result) has_tool_results = true else has_other_blocks = true;
+        if (block == .tool_result) {
+            has_tool_results = true;
+            if (block.tool_result.images.len > 0) has_tool_images = true;
+        } else {
+            has_other_blocks = true;
+        }
     }
     if (!has_tool_results) return true;
 
@@ -102,7 +112,7 @@ pub fn appendChatToolResultMessages(w: *utils.BufWriter, alloc: Allocator, msg: 
             , .{ tr.tool_use_id, escaped });
         }
     }
-    return has_other_blocks;
+    return has_other_blocks or has_tool_images;
 }
 
 pub fn appendChatContentBlocks(w: *utils.BufWriter, alloc: Allocator, content: []const proto.ContentBlock) !void {
@@ -124,6 +134,15 @@ pub fn appendChatContentBlocks(w: *utils.BufWriter, alloc: Allocator, content: [
                 try w.print(
                     \\{{"type":"image_url","image_url":{{"url":"data:{s};base64,{s}"}}}}
                 , .{ img.media_type, img.data });
+            },
+            .tool_result => |tr| {
+                for (tr.images) |img| {
+                    if (!first_cb) try w.writeByte(',');
+                    first_cb = false;
+                    try w.print(
+                        \\{{"type":"image_url","image_url":{{"url":"data:{s};base64,{s}"}}}}
+                    , .{ img.media_type, img.data });
+                }
             },
             else => {},
         }
@@ -185,7 +204,7 @@ pub fn appendChatMessage(
     var has_images = false;
     var reasoning_text: ?[]const u8 = null;
     for (msg.content) |b| {
-        if (b == .image) has_images = true else if (b == .thinking) reasoning_text = b.thinking.thinking;
+        if (b == .image or (b == .tool_result and b.tool_result.images.len > 0)) has_images = true else if (b == .thinking) reasoning_text = b.thinking.thinking;
     }
 
     if (has_images) {

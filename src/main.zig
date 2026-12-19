@@ -62,7 +62,6 @@ pub const graph_store_mod = @import("core/memact/graph_store.zig");
 pub const tokens_mod = @import("core/memact/tokens.zig");
 pub const policy_mod = @import("core/memact/policy.zig");
 pub const media_lib = @import("lib/media.zig");
-pub const image_attach_tool = @import("tools/image_attach.zig");
 pub const file_mod = @import("tools/file.zig");
 pub const cas_mod = @import("core/cas.zig");
 pub const task_types_mod = @import("core/task/types.zig");

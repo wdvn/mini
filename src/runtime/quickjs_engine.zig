@@ -12,6 +12,7 @@ const utils = @import("../core/utils.zig");
 const main = @import("../main.zig");
 const hooks = @import("../core/hooks.zig");
 const tool_timeout = @import("../core/tool_timeout.zig");
+const proto = @import("../core/protocol.zig");
 
 pub const c = @cImport({
     @cInclude("quickjs.h");
@@ -39,12 +40,20 @@ pub const ExecutionResult = struct {
     return_value_json: ?[]const u8 = null,
     error_message: ?[]const u8 = null,
     stack_trace: ?[]const u8 = null,
+    images: []proto.ImageBlock = &.{},
 
     pub fn deinit(self: *ExecutionResult) void {
         self.alloc.free(self.stdout);
         if (self.return_value_json) |v| self.alloc.free(v);
         if (self.error_message) |m| self.alloc.free(m);
         if (self.stack_trace) |s| self.alloc.free(s);
+        if (self.images.len > 0) {
+            for (self.images) |img| {
+                self.alloc.free(img.data);
+                self.alloc.free(img.media_type);
+            }
+            self.alloc.free(self.images);
+        }
     }
 };
 
@@ -60,6 +69,8 @@ pub const Engine = struct {
     max_cpu_burst_ms: i64 = 5000,
     /// Same-response dedup guard for CodeAct JS tool calls.
     seen_calls: std.ArrayListUnmanaged(SeenCall) = .empty,
+    /// Multimodal image blocks produced during the current eval (e.g. via mini.read).
+    images: std.ArrayListUnmanaged(proto.ImageBlock) = .empty,
 
     const MAX_OUTPUT_BUFFER = 64 * 1024;
     const SeenCall = struct { name: []const u8, args_hash: u64 };
@@ -138,7 +149,17 @@ pub const Engine = struct {
         try js_bindings.registerBindings(self);
     }
 
+    pub fn clearImages(self: *Engine) void {
+        for (self.images.items) |img| {
+            self.alloc.free(img.data);
+            self.alloc.free(img.media_type);
+        }
+        self.images.deinit(self.alloc);
+        self.images = .empty;
+    }
+
     pub fn deinit(self: *Engine) void {
+        self.clearImages();
         self.deinitSeenCalls(self.alloc);
         if (self.ctx) |ctx| {
             c.JS_FreeContext(ctx);
@@ -281,6 +302,7 @@ pub const Engine = struct {
             }
         }
 
+        self.clearImages();
         const stdout_out = try self.alloc.dupe(u8, self.output_buf.items);
         return ExecutionResult{
             .alloc = self.alloc,
@@ -309,6 +331,7 @@ pub const Engine = struct {
         try self.resetContext();
         const ctx = self.ctx.?;
         self.output_buf.clearRetainingCapacity();
+        self.clearImages();
         self.renewActivity();
         self.is_interrupted = false;
 
@@ -334,7 +357,13 @@ pub const Engine = struct {
         defer c.JS_FreeValue(ctx, val);
 
         const return_json = try stringifyReturnValue(self, ctx, val);
+        errdefer if (return_json) |rj| self.alloc.free(rj);
         const stdout_out = try self.alloc.dupe(u8, self.output_buf.items);
+        errdefer self.alloc.free(stdout_out);
+        const out_images: []proto.ImageBlock = if (self.images.items.len > 0)
+            try self.images.toOwnedSlice(self.alloc)
+        else
+            &.{};
         return ExecutionResult{
             .alloc = self.alloc,
             .stdout = stdout_out,
@@ -342,6 +371,7 @@ pub const Engine = struct {
             .return_value_json = return_json,
             .error_message = null,
             .stack_trace = null,
+            .images = out_images,
         };
     }
 };

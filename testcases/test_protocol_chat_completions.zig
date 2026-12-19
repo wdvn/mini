@@ -67,3 +67,43 @@ test "chat_completions processLine handles text and [DONE]" {
     try std.testing.expectEqual(true, ctx.terminal_event_received);
     try std.testing.expectEqual(protocols.TerminalEventKind.done_marker, ctx.terminal_event_kind);
 }
+
+test "chat_completions buildRequestBody emits role=tool then user image_url for tool_result images" {
+    const alloc = std.testing.allocator;
+    const prof = provider.getProfile("generic");
+    const imgs = [_]proto.ImageBlock{.{ .data = "iVBORw0KGgo=", .media_type = "image/png" }};
+    const msgs = [_]proto.Message{.{
+        .role = .user,
+        .content = &.{
+            .{ .tool_result = .{
+                .tool_use_id = "call_1",
+                .content = "Image file: /tmp/a.png (image/png, 8 bytes)",
+                .is_error = false,
+                .images = &imgs,
+            } },
+        },
+    }};
+
+    const body = try protocols.chat_completions.buildRequestBody(
+        alloc,
+        prof,
+        "gpt-4o-mini",
+        4096,
+        false,
+        false,
+        null,
+        null,
+        false,
+        "sys",
+        &msgs,
+        &.{},
+    );
+    defer alloc.free(body);
+
+    try std.testing.expect(std.mem.indexOf(
+        u8,
+        body,
+        "{\"role\":\"tool\",\"tool_call_id\":\"call_1\",\"content\":\"Image file: /tmp/a.png (image/png, 8 bytes)\"}," ++
+            "{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,iVBORw0KGgo=\"}}]}",
+    ) != null);
+}

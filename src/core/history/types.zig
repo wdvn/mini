@@ -55,6 +55,7 @@ pub const History = struct {
                 .tool_result => |tr| {
                     alloc.free(tr.tool_use_id);
                     alloc.free(tr.content);
+                    freeImages(alloc, tr.images);
                 },
                 .image => |img| {
                     alloc.free(img.data);
@@ -95,6 +96,41 @@ pub const History = struct {
         self.active_turn_start = self.msgs.items.len;
     }
 
+    /// Frees a slice of ImageBlock owned by History (no-op for empty static slice).
+    pub fn freeImages(alloc: Allocator, images: []const proto.ImageBlock) void {
+        if (images.len == 0) return;
+        for (images) |img| {
+            alloc.free(img.data);
+            alloc.free(img.media_type);
+        }
+        alloc.free(images);
+    }
+
+    /// Deep-clones a slice of ImageBlock (returns empty static slice when len == 0).
+    pub fn cloneImages(alloc: Allocator, images: []const proto.ImageBlock) ![]proto.ImageBlock {
+        // PSEUDOCODE:
+        // 1. Return empty static slice when input is empty (never allocate 0).
+        // 2. Allocate target slice and dupe each data/media_type pair with errdefer cleanup.
+        if (images.len == 0) return &.{};
+        const out = try alloc.alloc(proto.ImageBlock, images.len);
+        var initialized: usize = 0;
+        errdefer {
+            for (out[0..initialized]) |img| {
+                alloc.free(img.data);
+                alloc.free(img.media_type);
+            }
+            alloc.free(out);
+        }
+        for (images, 0..) |img, i| {
+            const data_copy = try alloc.dupe(u8, img.data);
+            errdefer alloc.free(data_copy);
+            const mime_copy = try alloc.dupe(u8, img.media_type);
+            out[i] = .{ .data = data_copy, .media_type = mime_copy };
+            initialized += 1;
+        }
+        return out;
+    }
+
     pub fn cloneContentBlock(alloc: Allocator, block: proto.ContentBlock) !proto.ContentBlock {
         // PSEUDOCODE: Deep-clone a ContentBlock using the provided allocator.
         return switch (block) {
@@ -108,11 +144,19 @@ pub const History = struct {
                 .name = try alloc.dupe(u8, tu.name),
                 .input_json = try alloc.dupe(u8, tu.input_json),
             } },
-            .tool_result => |tr| .{ .tool_result = .{
-                .tool_use_id = try alloc.dupe(u8, tr.tool_use_id),
-                .content = try alloc.dupe(u8, tr.content),
-                .is_error = tr.is_error,
-            } },
+            .tool_result => |tr| blk: {
+                const id_copy = try alloc.dupe(u8, tr.tool_use_id);
+                errdefer alloc.free(id_copy);
+                const content_copy = try alloc.dupe(u8, tr.content);
+                errdefer alloc.free(content_copy);
+                const images_copy = try cloneImages(alloc, tr.images);
+                break :blk .{ .tool_result = .{
+                    .tool_use_id = id_copy,
+                    .content = content_copy,
+                    .is_error = tr.is_error,
+                    .images = images_copy,
+                } };
+            },
             .image => |img| .{ .image = .{
                 .data = try alloc.dupe(u8, img.data),
                 .media_type = try alloc.dupe(u8, img.media_type),
@@ -137,7 +181,6 @@ pub const History = struct {
     pub const addAssistantText = append.addAssistantText;
     pub const addAssistantResponse = append.addAssistantResponse;
     pub const addToolResults = append.addToolResults;
-    pub const addToolResultsWithImages = append.addToolResultsWithImages;
     pub const addSystemErrorObservation = append.addSystemErrorObservation;
     pub const addAssistantObservation = append.addAssistantObservation;
     pub const addSystemEventObservation = append.addSystemEventObservation;

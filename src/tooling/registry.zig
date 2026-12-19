@@ -42,7 +42,6 @@ const compress = @import("../tools/compress.zig");
 const memory_tool = @import("../tools/memory.zig");
 const artifact_tool = @import("../tools/artifact.zig");
 const session_diag = @import("../tools/session_diagnostics.zig");
-const image_attach_tool = @import("../tools/image_attach.zig");
 const mcp_mod = @import("mcp.zig");
 const hooks = @import("../core/hooks.zig");
 const process_manager = @import("../runtime/process_manager.zig");
@@ -68,13 +67,35 @@ var g_allowlist: ?[]const u8 = null;
 /// Blocklist comma-separated. Null = nothing blocked.
 var g_blocklist: ?[]const u8 = null;
 
-/// Vision loop-back capability gate
+/// Multimodal image input capability gates (shared by `file_read`, `mini.read`, and MCP).
 var g_image_input_enabled: bool = true;
+var g_image_max_bytes: usize = 10 * 1024 * 1024;
+var g_image_max_per_turn: u8 = 5;
 
 pub fn setImageInputEnabled(enabled: bool) void {
     while (!g_registry_mutex.tryLock()) {}
     g_image_input_enabled = enabled;
+    const max_bytes = g_image_max_bytes;
+    const max_per_turn = g_image_max_per_turn;
     g_registry_mutex.unlock();
+    file_tool.setImageConfig(.{
+        .enabled = enabled,
+        .max_bytes = max_bytes,
+        .max_per_turn = max_per_turn,
+    });
+}
+
+pub fn setImageInputConfig(enabled: bool, max_bytes: usize, max_per_turn: u8) void {
+    while (!g_registry_mutex.tryLock()) {}
+    g_image_input_enabled = enabled;
+    g_image_max_bytes = max_bytes;
+    g_image_max_per_turn = max_per_turn;
+    g_registry_mutex.unlock();
+    file_tool.setImageConfig(.{
+        .enabled = enabled,
+        .max_bytes = max_bytes,
+        .max_per_turn = max_per_turn,
+    });
 }
 
 /// Configure MCP manager fallback when no built-in tool matches.
@@ -110,6 +131,17 @@ pub const ToolExecOutcome = struct {
     /// How the call ended (A3). A deadline kill is not a failure of the work:
     /// the model must be able to tell them apart to avoid blind retries.
     termination: tool_timeout.Termination = .completed,
+    /// Optional multimodal image blocks returned natively by the tool.
+    images: []proto.ImageBlock = &.{},
+
+    pub fn deinitImages(self: ToolExecOutcome, alloc: Allocator) void {
+        if (self.images.len == 0) return;
+        for (self.images) |img| {
+            alloc.free(img.data);
+            alloc.free(img.media_type);
+        }
+        alloc.free(self.images);
+    }
 };
 
 fn okOutcome(output: []u8) ToolExecOutcome {
@@ -121,7 +153,7 @@ fn fromBashOutcome(res: bash_tool.ToolOutcome) ToolExecOutcome {
 }
 
 fn fromFileOutcome(res: file_tool.ToolOutcome) ToolExecOutcome {
-    return .{ .output = res.output, .is_error = res.is_error };
+    return .{ .output = res.output, .is_error = res.is_error, .images = res.images };
 }
 
 fn executeToolInternalDetailed(alloc: Allocator, io: std.Io, name: []const u8, input_json: []const u8) !ToolExecOutcome {
@@ -141,7 +173,6 @@ fn executeToolInternalDetailed(alloc: Allocator, io: std.Io, name: []const u8, i
     if (std.mem.eql(u8, name, "compress_done")) return okOutcome(try compress.compressDoneTool(alloc, io, input_json));
     if (std.mem.eql(u8, name, "memory_write")) return okOutcome(try memory_tool.memoryWriteTool(alloc, io, input_json));
     if (std.mem.eql(u8, name, "session_diagnostics")) return okOutcome(try session_diag.executeTool(alloc, io, input_json));
-    if (std.mem.eql(u8, name, "image_attach")) return okOutcome(try image_attach_tool.attachImageTool(alloc, io, input_json));
     if (std.mem.eql(u8, name, "skills")) return okOutcome(try executeSkills(alloc, io, input_json));
     if (std.mem.eql(u8, name, "tool_search")) return okOutcome(try executeToolSearch(alloc, input_json));
     if (std.mem.eql(u8, name, "codeact")) return executeCodeActToolDetailed(alloc, io, input_json);
@@ -155,9 +186,14 @@ fn executeToolInternalDetailed(alloc: Allocator, io: std.Io, name: []const u8, i
     // MCP fallback: names follow "server__toolname" format
     while (!g_registry_mutex.tryLock()) {}
     const mgr = g_mcp;
+    const img_enabled = g_image_input_enabled;
+    const img_max_bytes = g_image_max_bytes;
+    const img_max_per_turn = g_image_max_per_turn;
     g_registry_mutex.unlock();
     if (mgr) |m| {
-        if (m.callTool(name, input_json)) |result| return okOutcome(result);
+        if (m.callToolDetailed(name, input_json, img_enabled, img_max_bytes, img_max_per_turn)) |res| {
+            return .{ .output = res.output, .is_error = res.is_error, .images = res.images };
+        }
     }
 
     return .{
@@ -192,7 +228,10 @@ fn executeCodeActToolDetailed(alloc: Allocator, io: std.Io, input_json: []const 
         if (res.stdout.len == 0 and res.return_value_json == null) {
             try out_buf.writeAll(prompts_mod.codeact_output_empty_notice);
         }
-        return .{ .output = try alloc.dupe(u8, out_buf.list.items), .is_error = false };
+        const out_text = try alloc.dupe(u8, out_buf.list.items);
+        const codeact_images = res.images;
+        res.images = &.{};
+        return .{ .output = out_text, .is_error = false, .images = codeact_images };
     } else {
         return .{
             .output = try std.fmt.allocPrint(
@@ -283,6 +322,7 @@ pub fn executeToolDetailed(alloc: Allocator, io: std.Io, name: []const u8, input
             return outcome;
         }
         alloc.free(outcome.output);
+        outcome.deinitImages(alloc);
         cancelForTool(name);
         return .{
             .output = try tool_timeout.formatTimeoutError(alloc, name, budget_ms),
@@ -294,6 +334,7 @@ pub fn executeToolDetailed(alloc: Allocator, io: std.Io, name: []const u8, input
     }
     if (signals.isInterrupted()) {
         alloc.free(outcome.output);
+        outcome.deinitImages(alloc);
         return error.Interrupted;
     }
 
@@ -377,7 +418,9 @@ pub fn deinitSchemaInjection(alloc: Allocator) void {
 /// Execute tool by name.
 /// Returns string result. Caller must free.
 pub fn executeTool(alloc: Allocator, io: std.Io, name: []const u8, input_json: []const u8) ![]u8 {
-    return (try executeToolDetailed(alloc, io, name, input_json)).output;
+    const out = try executeToolDetailed(alloc, io, name, input_json);
+    out.deinitImages(alloc);
+    return out.output;
 }
 
 // ---------------------------------------------------------------------------
@@ -504,16 +547,16 @@ pub var definitions = blk: {
         ,
     },
     .{
-        .name = "image_attach",
-        .description = "Attach a local image file to the conversation for multi-turn inspection and vision loop-back.",
+        .name = "file_read",
+        .description = "Read a local file. For text files, returns line-numbered content (optional offset/limit). For local image files (PNG, JPEG, GIF, and other supported raster formats), returns the image natively as multimodal content.",
         .input_schema_json =
-        \\{"type":"object","properties":{"path":{"type":"string","description":"Path to local image file to attach"}},"required":["path"]}
+        \\{"type":"object","properties":{"path":{"type":"string","description":"Path to local text or image file"},"offset":{"type":"integer","description":"1-based starting line offset for text files (default: 0)"},"limit":{"type":"integer","description":"Maximum lines to read for text files (default: 2000)"}},"required":["path"]}
         ,
     },
     // Meta-tool that materializes deferred tool schemas on demand.
     .{
         .name = "tool_search",
-        .description = "Search currently hidden tool schemas by name or keyword. Returns full definitions (name, description, input_schema) of matching deferred tools, which stay visible for the rest of the session. Use this to discover MCP tools, subagent/media/artifact tools before calling them.",
+        .description = "Search currently hidden tool schemas by name or keyword. Returns full definitions (name, description, input_schema) of matching deferred tools, which stay visible for the rest of the session. Use this to discover MCP tools, file_read (for local files/images), subagent/artifact tools before calling them.",
         .input_schema_json =
         \\{"type":"object","properties":{"query":{"type":"string","description":"Tool name or keyword to match against hidden tool names and descriptions"},"limit":{"type":"integer","description":"Max matches to return (default 10)"}},"required":["query"]}
         ,
@@ -523,17 +566,16 @@ pub var definitions = blk: {
     break :blk defs;
 };
 
-/// Core tool names (always sent to API).
-/// file_read / glob / grep intentionally excluded: the model must use bash
-/// (cat/sed/find/rg) or CodeAct (mini.read/mini.glob/mini.grep) instead.
-/// Internal dispatch for these names is still supported in executeTool().
+/// Core tool names (always sent to API in eager mode).
+/// glob / grep intentionally excluded: the model must use bash (find/rg) or
+/// CodeAct (mini.glob/mini.grep) instead. Internal dispatch is still supported.
 const core_tools = [_][]const u8{
     "codeact",        "bash",                "file_write",
     "file_edit",      "http_request",        "invoke_subagent",
     "batch_invoke_subagents", "skills",      "session_diagnostics",
     "artifact_write", "artifact_read",       "artifact_list",
     "compress_done",  "memory_write",
-    "image_attach",
+    "file_read",
 };
 
 /// Tools always sent in deferred mode (never hidden behind tool_search).
@@ -552,7 +594,7 @@ const essential_tools = [_][]const u8{
 const deferred_tools = [_][]const u8{
     "codeact",         "batch_invoke_subagents",
     "session_diagnostics", "artifact_write",  "artifact_read",
-    "artifact_list",       "image_attach",
+    "artifact_list",       "file_read",
 };
 
 /// Grow-only session promotion set, stored in a static buffer.
@@ -1198,11 +1240,6 @@ pub fn isPermitted(name: []const u8) bool {
         if (cur_depth >= max_depth) return false;
     }
 
-    // Capability gate for vision attachment tool
-    if (std.mem.eql(u8, name, "image_attach")) {
-        if (!g_image_input_enabled) return false;
-    }
-
     const norm_name = normalizeToolName(name);
 
     while (!g_registry_mutex.tryLock()) {}
@@ -1657,6 +1694,32 @@ test "registry: executeToolDetailed reports bash exit!=0 and unknown tool as err
     const unknown = try executeToolDetailed(alloc, io, "nonexistent_tool_xyz", "{}");
     defer alloc.free(unknown.output);
     try std.testing.expect(unknown.is_error);
+
+    const removed_attach = try executeToolDetailed(alloc, io, "image_attach", "{\"path\":\"/tmp/x.png\"}");
+    defer alloc.free(removed_attach.output);
+    try std.testing.expect(removed_attach.is_error);
+}
+
+test "registry: file_read is discoverable via tool_search for images while image_attach is removed" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    setPolicy(null, null);
+    setMcpManager(null);
+    setDeferredToolsEnabled(true);
+    resetPromotedTools();
+
+    for (definitions) |td| {
+        try std.testing.expect(!std.mem.eql(u8, td.name, "image_attach"));
+    }
+
+    const out = try executeTool(alloc, std.testing.io, "tool_search",
+        \\{"query":"image","limit":5}
+    );
+    try std.testing.expect(std.mem.indexOf(u8, out, "\"name\":\"file_read\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "image_attach") == null);
+    resetPromotedTools();
 }
 
 test "registry: timeout_ms schemas are comptime-owned (no allocation = no exit leak)" {

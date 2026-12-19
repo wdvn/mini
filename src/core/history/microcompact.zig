@@ -259,6 +259,7 @@ pub fn shrinkOversizedToolResultsWithOffload(
                 .tool_use_id = b.tool_result.tool_use_id,
                 .content = replacement,
                 .is_error = b.tool_result.is_error,
+                .images = b.tool_result.images,
             } };
             shrunk += 1;
         }
@@ -277,16 +278,53 @@ pub const ImagePruneReport = struct {
     bytes_freed: usize,
 };
 
-/// Extract the `image_ordinal`-th file path mentioned in `"Attached image: <path> ("`
-/// inside `.tool_result` or `.text` blocks of the same message.
+/// Extract the `image_ordinal`-th file path mentioned after `"Image file: "` or
+/// `"Attached image: "` inside `haystack` (slicing up to `" ("` or CR/LF).
+/// Falls back to the last matched path if fewer paths than images appear.
+fn extractImagePathFromText(haystack: []const u8, image_ordinal: usize) ?[]const u8 {
+    // PSEUDOCODE:
+    // 1. Scan `haystack` from left to right for either "Image file: " or "Attached image: ".
+    // 2. Slice up to " (" or CR/LF and trim whitespace.
+    // 3. Return the ordinal match if reached, otherwise remember as last_path.
+    const prefixes = [_][]const u8{ "Image file: ", "Attached image: " };
+    var match_idx: usize = 0;
+    var last_path: ?[]const u8 = null;
+    var pos: usize = 0;
+    while (pos < haystack.len) {
+        var best_found: ?usize = null;
+        var best_len: usize = 0;
+        for (prefixes) |prefix| {
+            if (std.mem.indexOfPos(u8, haystack, pos, prefix)) |found| {
+                if (best_found == null or found < best_found.?) {
+                    best_found = found;
+                    best_len = prefix.len;
+                }
+            }
+        }
+        const found = best_found orelse break;
+        const after = haystack[found + best_len ..];
+        var end = after.len;
+        if (std.mem.indexOf(u8, after, " (")) |p_idx| end = @min(end, p_idx);
+        if (std.mem.indexOfAny(u8, after, "\r\n")) |nl_idx| end = @min(end, nl_idx);
+        const path = std.mem.trim(u8, after[0..end], " \t");
+        if (path.len > 0) {
+            last_path = path;
+            if (match_idx == image_ordinal) return path;
+            match_idx += 1;
+        }
+        pos = found + best_len;
+    }
+    return last_path;
+}
+
+/// Extract the `image_ordinal`-th file path mentioned in `"Image file: <path> ("`
+/// or `"Attached image: <path> ("` inside `.tool_result` or `.text` blocks of the same message.
 /// Falls back to the last matched path if fewer paths than images appear.
 fn extractAttachedImagePath(blocks: []const proto.ContentBlock, image_ordinal: usize) ?[]const u8 {
     // PSEUDOCODE:
-    // 1. Scan tool_result and text blocks for "Attached image: ".
-    // 2. Slice up to " (" or CR/LF and trim whitespace.
-    // 3. Return the ordinal match if present, otherwise the last match seen.
-    const prefix = "Attached image: ";
-    var match_idx: usize = 0;
+    // 1. Scan tool_result and text blocks for image path prefixes.
+    // 2. Return the first match at `image_ordinal`, otherwise remember last path seen.
+    var remaining = image_ordinal;
     var last_path: ?[]const u8 = null;
     for (blocks) |b| {
         const haystack: []const u8 = switch (b) {
@@ -294,40 +332,55 @@ fn extractAttachedImagePath(blocks: []const proto.ContentBlock, image_ordinal: u
             .text => |t| t,
             else => continue,
         };
-        var pos: usize = 0;
-        while (std.mem.indexOfPos(u8, haystack, pos, prefix)) |found| {
-            const after = haystack[found + prefix.len ..];
-            var end = after.len;
-            if (std.mem.indexOf(u8, after, " (")) |p_idx| end = @min(end, p_idx);
-            if (std.mem.indexOfAny(u8, after, "\r\n")) |nl_idx| end = @min(end, nl_idx);
-            const path = std.mem.trim(u8, after[0..end], " \t");
-            if (path.len > 0) {
-                last_path = path;
-                if (match_idx == image_ordinal) return path;
-                match_idx += 1;
+        if (extractImagePathFromText(haystack, remaining)) |p| {
+            last_path = p;
+            // Count matches in this block to adjust ordinal for subsequent blocks.
+            const prefixes = [_][]const u8{ "Image file: ", "Attached image: " };
+            var count: usize = 0;
+            var pos: usize = 0;
+            while (pos < haystack.len) {
+                var best_found: ?usize = null;
+                var best_len: usize = 0;
+                for (prefixes) |prefix| {
+                    if (std.mem.indexOfPos(u8, haystack, pos, prefix)) |found| {
+                        if (best_found == null or found < best_found.?) {
+                            best_found = found;
+                            best_len = prefix.len;
+                        }
+                    }
+                }
+                const found = best_found orelse break;
+                count += 1;
+                pos = found + best_len;
             }
-            pos = found + prefix.len;
+            if (remaining < count) return p;
+            remaining -= count;
         }
     }
     return last_path;
 }
 
-/// Replace oldest already-seen `.image` blocks with compact text placeholders
+/// Replace oldest already-seen `.image` blocks (both top-level `.image` and
+/// `tool_result.images`) with compact text placeholders
 /// `[Old image omitted to save context: <path> (<media_type>)]` (or `<media_type>`
 /// when no path is available), keeping at most `max_keep` newest images and
 /// strictly protecting unconsumed images after the last assistant message.
 pub fn pruneOldImages(self: *History, max_keep: usize) ImagePruneReport {
     // PSEUDOCODE:
     // 1. Find latest assistant message; return no-op if none (all images unseen).
-    // 2. Count total `.image` blocks; return no-op if <= max_keep.
+    // 2. Count total images across both top-level `.image` blocks and `tool_result.images`.
     // 3. Walk messages 0..=last_assistant_idx, replacing oldest `total - max_keep`
-    //    image blocks with compact placeholder text and freeing raw base64 buffers.
+    //    images with compact placeholder text and freeing raw base64 buffers.
     var last_assistant_idx: ?usize = null;
     var total_images: usize = 0;
     for (self.msgs.items, 0..) |msg, idx| {
         if (msg.role == .assistant) last_assistant_idx = idx;
         for (msg.content) |b| {
-            if (b == .image) total_images += 1;
+            switch (b) {
+                .image => total_images += 1,
+                .tool_result => |tr| total_images += tr.images.len,
+                else => {},
+            }
         }
     }
     const cutoff = last_assistant_idx orelse return .{ .omitted = 0, .bytes_freed = 0 };
@@ -342,7 +395,7 @@ pub fn pruneOldImages(self: *History, max_keep: usize) ImagePruneReport {
         var msg = &self.msgs.items[mi];
         var has_img = false;
         for (msg.content) |b| {
-            if (b == .image) {
+            if (b == .image or (b == .tool_result and b.tool_result.images.len > 0)) {
                 has_img = true;
                 break;
             }
@@ -352,27 +405,106 @@ pub fn pruneOldImages(self: *History, max_keep: usize) ImagePruneReport {
         const rebuilt = self.alloc.alloc(proto.ContentBlock, msg.content.len) catch break;
         var img_ord: usize = 0;
         for (msg.content, 0..) |b, bi| {
-            if (b == .image) {
-                if (omitted < to_omit) {
-                    const placeholder = (if (extractAttachedImagePath(msg.content, img_ord)) |path|
-                        std.fmt.allocPrint(self.alloc, prompts_mod.omitted_image_path_fmt, .{ path, b.image.media_type })
-                    else
-                        std.fmt.allocPrint(self.alloc, prompts_mod.omitted_image_mime_fmt, .{b.image.media_type})) catch {
+            switch (b) {
+                .image => |img| {
+                    if (omitted < to_omit) {
+                        const placeholder = (if (extractAttachedImagePath(msg.content, img_ord)) |path|
+                            std.fmt.allocPrint(self.alloc, prompts_mod.omitted_image_path_fmt, .{ path, img.media_type })
+                        else
+                            std.fmt.allocPrint(self.alloc, prompts_mod.omitted_image_mime_fmt, .{img.media_type})) catch {
+                            rebuilt[bi] = b;
+                            img_ord += 1;
+                            continue;
+                        };
+                        bytes_freed += img.data.len;
+                        self.alloc.free(img.data);
+                        self.alloc.free(img.media_type);
+                        rebuilt[bi] = .{ .text = placeholder };
+                        omitted += 1;
+                    } else {
                         rebuilt[bi] = b;
-                        img_ord += 1;
+                    }
+                    img_ord += 1;
+                },
+                .tool_result => |tr| {
+                    if (tr.images.len == 0 or omitted >= to_omit) {
+                        rebuilt[bi] = b;
+                        continue;
+                    }
+                    const omit_count = @min(tr.images.len, to_omit - omitted);
+                    const keep_count = tr.images.len - omit_count;
+
+                    var content_buf = std.ArrayList(u8).empty;
+                    var build_ok = true;
+                    content_buf.appendSlice(self.alloc, tr.content) catch {
+                        build_ok = false;
+                    };
+                    if (build_ok) {
+                        var k: usize = 0;
+                        while (k < omit_count) : (k += 1) {
+                            const img = tr.images[k];
+                            if (content_buf.items.len > 0) {
+                                content_buf.append(self.alloc, '\n') catch {
+                                    build_ok = false;
+                                    break;
+                                };
+                            }
+                            const placeholder = (if (extractImagePathFromText(tr.content, k)) |path|
+                                std.fmt.allocPrint(self.alloc, prompts_mod.omitted_image_path_fmt, .{ path, img.media_type })
+                            else
+                                std.fmt.allocPrint(self.alloc, prompts_mod.omitted_image_mime_fmt, .{img.media_type})) catch {
+                                build_ok = false;
+                                break;
+                            };
+                            defer self.alloc.free(placeholder);
+                            content_buf.appendSlice(self.alloc, placeholder) catch {
+                                build_ok = false;
+                                break;
+                            };
+                        }
+                    }
+
+                    if (!build_ok) {
+                        content_buf.deinit(self.alloc);
+                        rebuilt[bi] = b;
+                        continue;
+                    }
+
+                    const new_content = content_buf.toOwnedSlice(self.alloc) catch {
+                        content_buf.deinit(self.alloc);
+                        rebuilt[bi] = b;
                         continue;
                     };
-                    bytes_freed += b.image.data.len;
-                    self.alloc.free(b.image.data);
-                    self.alloc.free(b.image.media_type);
-                    rebuilt[bi] = .{ .text = placeholder };
-                    omitted += 1;
-                } else {
-                    rebuilt[bi] = b;
-                }
-                img_ord += 1;
-            } else {
-                rebuilt[bi] = b;
+
+                    const kept_imgs: []proto.ImageBlock = if (keep_count == 0)
+                        &.{}
+                    else
+                        self.alloc.alloc(proto.ImageBlock, keep_count) catch {
+                            self.alloc.free(new_content);
+                            rebuilt[bi] = b;
+                            continue;
+                        };
+                    if (keep_count > 0) {
+                        @memcpy(kept_imgs, tr.images[omit_count..]);
+                    }
+
+                    for (tr.images[0..omit_count]) |img| {
+                        bytes_freed += img.data.len;
+                        self.alloc.free(img.data);
+                        self.alloc.free(img.media_type);
+                    }
+                    self.alloc.free(tr.images);
+                    self.alloc.free(tr.content);
+
+                    rebuilt[bi] = .{ .tool_result = .{
+                        .tool_use_id = tr.tool_use_id,
+                        .content = new_content,
+                        .is_error = tr.is_error,
+                        .images = kept_imgs,
+                    } };
+                    omitted += omit_count;
+                },
+                else => rebuilt[bi] = b,
             }
         }
         self.alloc.free(msg.content);
@@ -521,7 +653,7 @@ test "isReFetchable recognises the allowed set and is case-insensitive" {
 
 fn addAttachedImageTurn(alloc: std.mem.Allocator, h: *History, id: []const u8, path: []const u8, mime: []const u8, data_len: usize) !void {
     const a_blocks = try alloc.alloc(proto.ContentBlock, 1);
-    a_blocks[0] = .{ .tool_use = .{ .id = try alloc.dupe(u8, id), .name = try alloc.dupe(u8, "image_attach"), .input_json = try alloc.dupe(u8, "{}") } };
+    a_blocks[0] = .{ .tool_use = .{ .id = try alloc.dupe(u8, id), .name = try alloc.dupe(u8, "file_read"), .input_json = try alloc.dupe(u8, "{}") } };
     try h.msgs.append(alloc, .{ .role = .assistant, .content = a_blocks });
 
     const note = try std.fmt.allocPrint(alloc, "Attached image: {s} ({s}, {d} bytes)", .{ path, mime, data_len });
@@ -530,6 +662,36 @@ fn addAttachedImageTurn(alloc: std.mem.Allocator, h: *History, id: []const u8, p
     const u_blocks = try alloc.alloc(proto.ContentBlock, 2);
     u_blocks[0] = .{ .tool_result = .{ .tool_use_id = try alloc.dupe(u8, id), .content = note, .is_error = false } };
     u_blocks[1] = .{ .image = .{ .data = img_data, .media_type = try alloc.dupe(u8, mime) } };
+    try h.msgs.append(alloc, .{ .role = .user, .content = u_blocks });
+}
+
+fn addToolResultImagesTurn(
+    alloc: std.mem.Allocator,
+    h: *History,
+    id: []const u8,
+    tool_name: []const u8,
+    note_text: []const u8,
+    count: usize,
+    mime: []const u8,
+    data_len: usize,
+) !void {
+    const a_blocks = try alloc.alloc(proto.ContentBlock, 1);
+    a_blocks[0] = .{ .tool_use = .{ .id = try alloc.dupe(u8, id), .name = try alloc.dupe(u8, tool_name), .input_json = try alloc.dupe(u8, "{}") } };
+    try h.msgs.append(alloc, .{ .role = .assistant, .content = a_blocks });
+
+    const imgs = try alloc.alloc(proto.ImageBlock, count);
+    for (0..count) |i| {
+        const d = try alloc.alloc(u8, data_len);
+        @memset(d, 'D');
+        imgs[i] = .{ .data = d, .media_type = try alloc.dupe(u8, mime) };
+    }
+    const u_blocks = try alloc.alloc(proto.ContentBlock, 1);
+    u_blocks[0] = .{ .tool_result = .{
+        .tool_use_id = try alloc.dupe(u8, id),
+        .content = try alloc.dupe(u8, note_text),
+        .is_error = false,
+        .images = imgs,
+    } };
     try h.msgs.append(alloc, .{ .role = .user, .content = u_blocks });
 }
 
@@ -605,4 +767,62 @@ test "pruneOldImages uses media_type fallback when no Attached image path exists
     const rep = pruneOldImages(&h, 0);
     try testing.expectEqual(@as(usize, 1), rep.omitted);
     try testing.expectEqualStrings("[Old image omitted to save context: image/jpeg]", h.msgs.items[0].content[1].text);
+}
+
+test "pruneOldImages prunes tool_result.images partially and fully and protects trailing unseen" {
+    const alloc = testing.allocator;
+    var h = History.init(alloc);
+    defer h.deinit();
+
+    try h.addUser("inspect native tool images");
+    try addToolResultImagesTurn(
+        alloc,
+        &h,
+        "tr1",
+        "file_read",
+        "Image file: /tmp/foo.png (image/png, 10x10, 200 bytes)",
+        1,
+        "image/png",
+        200,
+    );
+    try addToolResultImagesTurn(
+        alloc,
+        &h,
+        "tr2",
+        "browser__screenshot",
+        "Image file: /tmp/s1.png (image/png, 100 bytes)\nImage file: /tmp/s2.png (image/png, 100 bytes)",
+        2,
+        "image/png",
+        100,
+    );
+    try h.addAssistantText("saw all 3");
+
+    // Trailing unseen tool_result image after last assistant must be protected.
+    try addToolResultImagesTurn(
+        alloc,
+        &h,
+        "tr3",
+        "file_read",
+        "Image file: /tmp/fresh.png (image/png, 300 bytes)",
+        1,
+        "image/png",
+        300,
+    );
+
+    // Total images = 4; keep 2 => omit 2 (1 from tr1, 1 of 2 from tr2).
+    const rep = pruneOldImages(&h, 2);
+    try testing.expectEqual(@as(usize, 2), rep.omitted);
+    try testing.expectEqual(@as(usize, 300), rep.bytes_freed);
+
+    const tr1 = h.msgs.items[2].content[0].tool_result;
+    try testing.expectEqual(@as(usize, 0), tr1.images.len);
+    try testing.expect(std.mem.indexOf(u8, tr1.content, "[Old image omitted to save context: /tmp/foo.png (image/png)]") != null);
+
+    const tr2 = h.msgs.items[4].content[0].tool_result;
+    try testing.expectEqual(@as(usize, 1), tr2.images.len);
+    try testing.expect(std.mem.indexOf(u8, tr2.content, "[Old image omitted to save context: /tmp/s1.png (image/png)]") != null);
+
+    // Trailing unseen image remains intact.
+    const tr3 = h.msgs.items[7].content[0].tool_result;
+    try testing.expectEqual(@as(usize, 1), tr3.images.len);
 }

@@ -45,6 +45,8 @@ pub const ToolResultBlock = struct {
     content: []const u8,
     /// Indicates whether tool execution failed.
     is_error: bool,
+    /// Optional multimodal image blocks returned natively by the tool.
+    images: []const ImageBlock = &.{},
 };
 
 /// Image block attached in a message.

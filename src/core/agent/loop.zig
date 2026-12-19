@@ -32,7 +32,6 @@ const proto = @import("../protocol.zig");
 const config_mod = @import("../config.zig");
 const history_mod = @import("../history.zig");
 const tools_mod = @import("../../tooling/registry.zig");
-const image_attach_tool = @import("../../tools/image_attach.zig");
 const json_mod = @import("../json.zig");
 const adaptive_mod = @import("../../backends/adaptive.zig");
 const provider = @import("../../backends/provider.zig");
@@ -541,16 +540,16 @@ pub const AgentLoop = struct {
         return backend;
     }
 
-    /// Configures tool execution policy and vision attachment limits.
+    /// Configures tool execution policy and native image input limits.
     fn initMediaAndTools(config: *const config_mod.Config) void {
-        // PSEUDOCODE: Set tool policies, deferred loading, and image attachment bounds
+        // PSEUDOCODE: Set tool policies, deferred loading, and native image input bounds.
         tools_mod.setPolicy(config.tool_allowlist, config.tool_blocklist);
-        tools_mod.setImageInputEnabled(config.image_input_enabled);
+        tools_mod.setImageInputConfig(
+            config.image_input_enabled,
+            config.image_input_max_bytes,
+            config.image_input_max_per_turn,
+        );
         tools_mod.setDeferredToolsEnabled(config.deferred_tool_loading);
-        image_attach_tool.setConfig(.{
-            .max_bytes = config.image_input_max_bytes,
-            .max_per_turn = config.image_input_max_per_turn,
-        });
     }
 
     /// Initializes procedural graph store if enabled for the active project.

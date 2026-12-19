@@ -79,13 +79,37 @@ pub fn appendResponsesContentBlock(
             , .{ tu.id, tu.name, escaped_args });
         },
         .tool_result => |tr| {
+            // PSEUDOCODE:
+            // 1. If no images, emit standard string output field.
+            // 2. If images present, emit native array output containing optional input_text + input_image parts.
             if (!first_item.*) try w.writeByte(',');
             first_item.* = false;
-            const escaped = try json.escape(alloc, tr.content);
-            defer alloc.free(escaped);
-            try w.print(
-                \\{{"type":"function_call_output","call_id":"{s}","output":"{s}"}}
-            , .{ tr.tool_use_id, escaped });
+            if (tr.images.len == 0) {
+                const escaped = try json.escape(alloc, tr.content);
+                defer alloc.free(escaped);
+                try w.print(
+                    \\{{"type":"function_call_output","call_id":"{s}","output":"{s}"}}
+                , .{ tr.tool_use_id, escaped });
+            } else {
+                try w.print(
+                    \\{{"type":"function_call_output","call_id":"{s}","output":[
+                , .{tr.tool_use_id});
+                var first_part = true;
+                if (tr.content.len > 0) {
+                    const escaped = try json.escape(alloc, tr.content);
+                    defer alloc.free(escaped);
+                    try w.print("{{\"type\":\"input_text\",\"text\":\"{s}\"}}", .{escaped});
+                    first_part = false;
+                }
+                for (tr.images) |img| {
+                    if (!first_part) try w.writeByte(',');
+                    first_part = false;
+                    try w.print(
+                        \\{{"type":"input_image","image_url":"data:{s};base64,{s}"}}
+                    , .{ img.media_type, img.data });
+                }
+                try w.writeAll("]}");
+            }
         },
         // Handled by appendResponsesImageMessage: an `input_image` is only valid
         // as a content part of a message item, never as a top-level input item.

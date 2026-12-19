@@ -79,9 +79,9 @@ For providers requiring custom transformations that cannot be captured in static
 
 ### 2.4. Wire Protocols & Multimodal Image Input (`src/backends/protocols/`)
 
-- **`chat_completions.zig` (`POST /chat/completions`)**: Standard OpenAI Chat Completions; serializes `ImageBlock` parts as `{"type":"image_url","image_url":{"url":"data:<mime>;base64,..."}}`.
-- **`responses.zig` (`POST /responses`)**: OpenAI Responses API; nests `input_image` parts inside a `message` item and normalizes `reasoning.effort` against model capabilities (`capabilities.normalizeEffortForModel`).
-- **`messages.zig` (`POST /messages`)**: Anthropic Messages API with `image` base64 source blocks.
+- **`chat_completions.zig` (`POST /chat/completions`)**: Standard OpenAI Chat Completions; serializes `ImageBlock` parts as `{"type":"image_url","image_url":{"url":"data:<mime>;base64,..."}}` and emits multimodal tool results as `role: "tool"` text followed by a `role: "user"` message containing `image_url` parts.
+- **`responses.zig` (`POST /responses`)**: OpenAI Responses API; nests `input_image` parts inside `message` items for user prompts and directly inside `function_call_output.output` arrays (`[input_text, input_image]`) for multimodal tool results, and normalizes `reasoning.effort` against model capabilities (`capabilities.normalizeEffortForModel`).
+- **`messages.zig` (`POST /messages`)**: Anthropic Messages API with `image` base64 source blocks (including inside `tool_result.content` arrays).
 - **`decisions.zig` (`POST /api/alpha/decisions`)**: OpenRouter Decision Models protocol (text-only `state.query`).
 
 ---

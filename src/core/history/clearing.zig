@@ -210,6 +210,7 @@ pub fn clearOldToolResults(self: *History, cfg: Config, input_tokens: u64, est: 
                 continue;
             };
             self.alloc.free(block.tool_result.content);
+            types.History.freeImages(self.alloc, block.tool_result.images);
             applied += t;
             new_blocks[bi] = .{ .tool_result = .{
                 // The id slice is moved, not copied: it stays owned by History
@@ -217,6 +218,7 @@ pub fn clearOldToolResults(self: *History, cfg: Config, input_tokens: u64, est: 
                 .tool_use_id = block.tool_result.tool_use_id,
                 .content = ph,
                 .is_error = block.tool_result.is_error,
+                .images = &.{},
             } };
         }
         self.alloc.free(msg.content);

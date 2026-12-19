@@ -80,7 +80,7 @@ pub const default_system_prompt =
     \\     * Shell & Background Job Management: `mini.sh(command, opts?)` (sync), `mini.shStream(command, opts?)`, `mini.shBackground(command, opts?)` (returns a jobId), `mini.jobStatus(jobId)`, `mini.jobLogs(jobId, lines?)`, `mini.jobKill(jobId, signal?)`.
     \\     * Network & Session Management: `mini.http(method, url, opts?)` -> `{ status, body, truncated, headers }`, `mini.sessions()`, `mini.sessionDetail(pid)`, `mini.sessionKill(pid, signal?)`.
     \\     * Skills & Cognitive Modulation: `mini.skill(name, file_path?)`, `mini.setThinking("low"|"medium"|"high"|"none"|tokens)`.
-    \\     * Media & Artifacts: `mini.artifact(name, content, metadata?)`, `mini.media("attach", path)`.
+    \\     * Artifacts: `mini.artifact(name, content, metadata?)`.
     \\     * Context Properties: `mini.workspaceRoot`, `mini.sessionId`, `mini.home`, `mini.env(varName)`.
     \\   - Each act runs in a fresh `JSContext` (no `const`/`let` leakage across turns); mutating operations are checked against the allowlist/blocklist policy.
     \\

@@ -173,7 +173,7 @@ Every key in `config.json` maps 1:1 to an environment variable. The **JSON Key**
 | `MINI_DYNAMIC_THINKING` | `dynamic_thinking_enabled` | Boolean | `1` | Enables adaptive thinking governor, adjusting reasoning effort per turn based on complexity. |
 | `MINI_DROP_THINKING_IN_HISTORY` | `drop_thinking_in_history` | Boolean | `1` | Set `0` to keep reasoning blocks in multi-turn conversation history. |
 | `MINI_THINKING_TEMPERATURE` | `thinking_temperature` | Float | `1.0` | Temperature applied while the thinking governor is active. |
-| `MINI_SLOW_TURN_THRESHOLD_SECS` | `slow_turn_threshold_secs` | Integer | `120` | Execution latency threshold (in seconds) before emitting a slow-turn diagnostic alert. |
+| `MINI_SLOW_TURN_THRESHOLD_SECS` | `slow_turn_threshold_secs` | Integer | `300` | Execution latency threshold (in seconds) before emitting a slow-turn diagnostic alert. |
 | `MINI_THINKING_BUDGET` | `thinking_budget_tokens` | Integer | `null` | Anthropic extended thinking token budget. Values below `1024` are ignored. |
 | `MINI_MAX_TOKENS_CONTINUE_CAP` | `max_tokens_continue_cap` | Integer | `3` | Maximum automatic continuation turns if generation is truncated by `max_tokens`. |
 

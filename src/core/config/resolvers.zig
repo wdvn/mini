@@ -265,7 +265,7 @@ pub fn resolveReasoningAndMediaSettings(env_map: *const std.process.Environ.Map,
         if (env_map.get("MINI_SLOW_TURN_THRESHOLD_SECS")) |s| {
             if (std.fmt.parseInt(u32, s, 10)) |val| break :blk val else |_| {}
         }
-        break :blk 120;
+        break :blk 300;
     };
     const thinking_budget: ?u32 = blk: {
         if (env_map.get("MINI_THINKING_BUDGET")) |s| {
@@ -461,4 +461,17 @@ pub fn load(alloc: Allocator, env_map: *const std.process.Environ.Map, io: std.I
     applyLoopAndSessionToConfig(&cfg, env_map, &l);
     applyReasoningMediaPlanningToConfig(&cfg, &r, &p);
     return cfg;
+}
+
+test "resolveReasoningAndMediaSettings defaults slow_turn_threshold_secs to 300 and honors env override" {
+    const alloc = std.testing.allocator;
+    var env_map = std.process.Environ.Map.init(alloc);
+    defer env_map.deinit();
+
+    const default_settings = resolveReasoningAndMediaSettings(&env_map, "");
+    try std.testing.expectEqual(@as(u32, 300), default_settings.slow_turn_threshold_secs);
+
+    try env_map.put("MINI_SLOW_TURN_THRESHOLD_SECS", "45");
+    const override_settings = resolveReasoningAndMediaSettings(&env_map, "");
+    try std.testing.expectEqual(@as(u32, 45), override_settings.slow_turn_threshold_secs);
 }

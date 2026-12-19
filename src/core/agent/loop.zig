@@ -270,9 +270,6 @@ pub fn activeAgent() ?*AgentLoop {
     return agent;
 }
 
-
-
-
 /// Maximum retries on rate limit.
 const MAX_RATE_LIMIT_RETRIES = 12;
 /// Initial delay on rate limit (seconds).
@@ -472,6 +469,7 @@ pub const AgentLoop = struct {
 
     pub const Error = error{
         LLMAuthenticationError,
+        LLMClientError,
         LLMRateLimitExceeded,
         LLMProviderUnavailable,
         LLMMalformedJsonOutput,
@@ -506,7 +504,9 @@ pub const AgentLoop = struct {
                     proto_mode,
                     config.openai_provider,
                 );
-                if (config.openai_provider_js) |src| { c.provider_js_list = &.{src}; }
+                if (config.openai_provider_js) |src| {
+                    c.provider_js_list = &.{src};
+                }
                 break :blk c;
             }
             if (config.anthropic_key) |key| {
@@ -948,10 +948,10 @@ pub const AgentLoop = struct {
         }) catch {};
     }
 
-/// Record that a skill's content was read this session so the
-/// post-compaction reinject block can restate it. `skills` (operation=detail)
-/// and `file_read` of a SKILL.md path are the two signals.
-fn recordSkillLoaded(self: *AgentLoop, tool_name: []const u8, input_json: ?[]const u8) void {
+    /// Record that a skill's content was read this session so the
+    /// post-compaction reinject block can restate it. `skills` (operation=detail)
+    /// and `file_read` of a SKILL.md path are the two signals.
+    fn recordSkillLoaded(self: *AgentLoop, tool_name: []const u8, input_json: ?[]const u8) void {
         if (std.mem.eql(u8, tool_name, "skills")) {
             const op = json_mod.findString(input_json orelse "", "operation") orelse return;
             if (!std.mem.eql(u8, op, "detail")) return;
@@ -1135,7 +1135,9 @@ fn recordSkillLoaded(self: *AgentLoop, tool_name: []const u8, input_json: ?[]con
                 proto_mode,
                 cfg.openai_provider,
             );
-            if (cfg.openai_provider_js) |src| { client.provider_js_list = &.{src}; }
+            if (cfg.openai_provider_js) |src| {
+                client.provider_js_list = &.{src};
+            }
             self.backend = .{ .client = client };
         }
 
@@ -1243,7 +1245,7 @@ fn recordSkillLoaded(self: *AgentLoop, tool_name: []const u8, input_json: ?[]con
         msg_blocks[0] = .{ .text = try alloc.dupe(u8, query) };
         const user_msg = proto.Message{ .role = .user, .content = msg_blocks };
 
-        var resp = self.backend.send(expansion_system_prompt, &.{ user_msg }, &[_]proto.ToolDefinition{}, null, null) catch {
+        var resp = self.backend.send(expansion_system_prompt, &.{user_msg}, &[_]proto.ToolDefinition{}, null, null) catch {
             // Graceful degrade: Path A results stand alone.
             alloc.free(msg_blocks[0].text);
             alloc.free(msg_blocks);
@@ -1291,8 +1293,7 @@ fn recordSkillLoaded(self: *AgentLoop, tool_name: []const u8, input_json: ?[]con
 
     /// End-of-turn LLM extraction of durable facts/lessons
     /// into the declarative store (`semantic` / `project_state` records with
-    /// meaningful self-reported confidence, optional `related_tool` mapped to
-    /// a procedural-graph `node_ref`). Wired from `executeTurnWorker` when
+    /// meaningful self-reported confidence). Wired from `executeTurnWorker` when
     /// `memact_extract != "off"`. No-op on failure (extraction must never
     /// break the turn outcome).
     ///
@@ -1310,9 +1311,8 @@ fn recordSkillLoaded(self: *AgentLoop, tool_name: []const u8, input_json: ?[]con
         // 2. Build extraction request: user request + recent tools + final message.
         // 3. "sync" -> run inline; "async" (default) -> dispatch to a detached
         //    worker thread and return immediately (no turn-completion delay).
-        // 4. Worker parses JSON array of {content, keywords, type, confidence,
-        //    related_tool} and appends eligible records to the store (cap 5,
-        //    content >= 20 chars).
+        // 4. Worker parses JSON array of {content, keywords, type, confidence}
+        //    and appends eligible records to the store (cap 5, content >= 20 chars).
         if (self.memory_store == null) return;
         if (!self.config.memact_enabled) return;
         if (std.mem.eql(u8, self.config.memact_extract, "off")) return;
@@ -1447,7 +1447,7 @@ fn recordSkillLoaded(self: *AgentLoop, tool_name: []const u8, input_json: ?[]con
             self.backend.setThinkingBudget(prev_budget);
         }
 
-        var resp = self.backend.send(extraction_system_prompt, &.{ user_msg }, &[_]proto.ToolDefinition{}, null, null) catch {
+        var resp = self.backend.send(extraction_system_prompt, &.{user_msg}, &[_]proto.ToolDefinition{}, null, null) catch {
             self.alloc.free(msg_blocks);
             return;
         };
@@ -1535,19 +1535,7 @@ fn recordSkillLoaded(self: *AgentLoop, tool_name: []const u8, input_json: ?[]con
                 else => "semantic",
             };
 
-            // related_tool -> procedural graph node_ref (dangling-safe).
-            var node_ref: ?u32 = null;
-            if (obj.get("related_tool")) |v| {
-                const tool_name = switch (v) {
-                    .string => |s| s,
-                    else => "",
-                };
-                if (tool_name.len > 0) {
-                    if (self.pg_store) |pg| {
-                        node_ref = pg.matchNode(tool_name);
-                    }
-                }
-            }
+            const node_ref: ?u32 = null;
 
             // Keywords (optional).
             var kw_owned_list = ArrayList([]u8).empty;
@@ -1738,29 +1726,6 @@ fn recordSkillLoaded(self: *AgentLoop, tool_name: []const u8, input_json: ?[]con
                 try mem_buf.print("- [{s} | {s}] {s}\n", .{ entry.type, date_str, entry_text });
             } else {
                 try mem_buf.print("- [{s}] {s}\n", .{ entry.type, entry_text });
-            }
-
-            // Graph enrichment. A record carrying `node_ref`
-            // is enriched with its 2-hop procedural context (causes/effects +
-            // guidance/pitfalls). Dangling refs degrade to the plain record.
-            if (entry.node_ref) |node_ref| {
-                if (self.pg_store) |pg| {
-                    const ctx = pg.enrichNode(alloc, node_ref, 4) catch null;
-                    if (ctx) |ctx_text| {
-                        const ctx_tokens = self.token_estimator.estimate(ctx_text);
-                        if (budget_used + ctx_tokens <= budget) {
-                            budget_used += ctx_tokens;
-                            // Indent the context lines under the record.
-                            var ctx_it = std.mem.splitScalar(u8, ctx_text, '\n');
-                            while (ctx_it.next()) |line| {
-                                if (line.len > 0) {
-                                    try mem_buf.print("    {s}\n", .{line});
-                                }
-                            }
-                        }
-                        alloc.free(ctx_text);
-                    }
-                }
             }
 
             count += 1;
@@ -2589,47 +2554,35 @@ fn recordSkillLoaded(self: *AgentLoop, tool_name: []const u8, input_json: ?[]con
         }
     }
 
-    /// Build and append a `.summarized`-tier user message at the
-    /// next history index containing (a) skill names read this session and
-    /// (b) the task reminder. Skips silently when there is nothing to
-    /// reinject or when the last message is an unmatched assistant tool_use.
+    /// Build and append a `.summarized`-tier user message containing skill
+    /// names read this session. Skips when no skills were read or when the last
+    /// message is an unmatched assistant tool_use.
     fn reinjectPostCompactContext(self: *AgentLoop, act_id: usize) void {
+        if (self.read_skills.items.len == 0) return;
         if (hasTrailingPendingToolUse(self.history.messages())) return;
         var bw = utils.BufWriter.init(self.alloc);
         errdefer bw.deinit();
 
-        var has_content = false;
-
-        // (a) read-skill names (restated because their content was dropped)
-        if (self.read_skills.items.len > 0) {
-            bw.writeAll(prompts_mod.post_compact_skills_prefix) catch return;
-            var first = true;
-            for (self.read_skills.items) |name| {
-                if (!first) bw.writeAll(", ") catch return;
-                bw.print("`{s}`", .{name}) catch return;
-                first = false;
-            }
-            has_content = true;
+        bw.writeAll(prompts_mod.post_compact_skills_prefix) catch return;
+        var first = true;
+        for (self.read_skills.items) |name| {
+            if (!first) bw.writeAll(", ") catch return;
+            bw.print("`{s}`", .{name}) catch return;
+            first = false;
         }
-
-        // (b) task reminder (original request, restated — cf. pg_task_reminder_fmt)
-        if (self.current_user_request) |req| {
-            const trunc = if (req.len > 200) req[0..200] ++ "..." else req;
-            bw.print(prompts_mod.pg_task_reminder_fmt, .{trunc}) catch return;
-            has_content = true;
-        }
-
-        if (!has_content) return;
 
         const block = bw.toOwnedSlice() catch return;
         defer self.alloc.free(block);
 
         self.history.addUser(block) catch return;
+        // Mark as .summarized so compaction.isUserTurnStart never counts this
+        // synthetic reminder as a real user turn.
+        self.history.msgs.items[self.history.msgs.items.len - 1].tier = .summarized;
 
         if (self.journal) |*j| {
-            j.recordEvent(self.io, act_id, .post_compact_reinject, "post-compact skill/task re-injected") catch {};
+            j.recordEvent(self.io, act_id, .post_compact_reinject, "post-compact skills re-injected") catch {};
         }
-        if (!utils.isSubagent()) main.stderrPrint("[agent] Re-injected post-compact context (skills/task).\n", .{});
+        if (!utils.isSubagent()) main.stderrPrint("[agent] Re-injected post-compact skills.\n", .{});
     }
 
     const agent_execution = @import("execution.zig");
@@ -2979,3 +2932,29 @@ test "memact - maybeExtractMemories is no-op when terminating or interrupted" {
     try std.testing.expect(loop.extraction_thread == null);
 }
 
+test "reinjectPostCompactContext skips empty skills and tags skills reminder as summarized" {
+    const alloc = std.testing.allocator;
+    var loop: AgentLoop = undefined;
+    loop.alloc = alloc;
+    loop.io = std.testing.io;
+    loop.history = history_mod.History.init(alloc);
+    defer loop.history.deinit();
+    loop.read_skills = .empty;
+    defer loop.read_skills.deinit(alloc);
+    loop.current_user_request = "active goal";
+    loop.journal = null;
+
+    // Empty read_skills -> no redundant task reminder appended.
+    loop.reinjectPostCompactContext(1);
+    try std.testing.expectEqual(@as(usize, 0), loop.history.len());
+
+    // Non-empty read_skills -> appends one .summarized message with skill names only.
+    const skill_name = try alloc.dupe(u8, "zig-expert");
+    defer alloc.free(skill_name);
+    try loop.read_skills.append(alloc, skill_name);
+    loop.reinjectPostCompactContext(2);
+    try std.testing.expectEqual(@as(usize, 1), loop.history.len());
+    const msg = loop.history.msgs.items[0];
+    try std.testing.expect(msg.tier.? == .summarized);
+    try std.testing.expectEqualStrings("[Skills already read this session] `zig-expert`", msg.content[0].text);
+}

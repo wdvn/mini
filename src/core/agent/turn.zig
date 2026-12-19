@@ -482,6 +482,31 @@ fn handleAuthActError(self: *AgentLoop, act_id: usize, e: anyerror) ActErrorReso
     return .fail_turn;
 }
 
+fn handleClientActError(self: *AgentLoop, act_id: usize, e: anyerror) ActErrorResolution {
+    // PSEUDOCODE:
+    // 1. Render raw backend error payload so user sees exact API message.
+    // 2. Print non-retryable client/config error hint and record .act_failed in journal.
+    // 3. Terminate turn cleanly with .fail_turn (no transient retry storm).
+    if (main.ui_repl.current_renderer) |r| {
+        r.showBackendError(self.last_backend_http_code, self.last_backend_raw_error);
+    } else {
+        AgentLoop.printRawBackendResponse(self.last_backend_raw_error, self.last_backend_http_code);
+    }
+    main.stderrPrint("\n\x1b[31m[agent] ⛔ Backend client/config error (HTTP {d})! Check model name, endpoint URL, or request parameters.\x1b[0m\n", .{self.last_backend_http_code});
+    if (self.journal) |*j| j.recordError(self.io, act_id, .act_failed, "Backend client/config error — abort", .{
+        .backend = self.backend.name(),
+        .model = self.backend.model(),
+        .error_name = @errorName(e),
+        .http_code = self.last_backend_http_code,
+        .attempt = self.current_act_attempt,
+        .raw_snippet = self.last_backend_raw_error,
+    }) catch {};
+    self.last_generation_stop = .provider_error;
+    self.last_step_outcome = .provider_failure;
+    self.last_turn_outcome = .failed;
+    return .fail_turn;
+}
+
 fn recordThrottledJournal(self: *AgentLoop, act_id: usize, e: anyerror) void {
     if (self.journal) |*j| {
         const is_rate_limit = (e == error.LLMRateLimitExceeded);
@@ -724,6 +749,7 @@ pub fn handleActError(
     switch (e) {
         error.Interrupted => return handleInterruptedActError(self, act_id),
         error.LLMAuthenticationError => return handleAuthActError(self, act_id, e),
+        error.LLMClientError => return handleClientActError(self, act_id, e),
         error.LLMRateLimitExceeded, error.LLMProviderUnavailable => return handleThrottledActError(self, act_id, e, try_count, rate_limit_retries, history_len),
         error.LLMContextWindowExceeded => return handleContextExceededActError(self, act_id, e, try_count, max_retries, history_len),
         // Transport-level failures are transient by nature: the LLM proxy or
@@ -804,6 +830,7 @@ test "issue26: non-transport errors are not swallowed into the backoff path" {
     try std.testing.expect(!isTransientTransportError(error.LLMRateLimitExceeded));
     try std.testing.expect(!isTransientTransportError(error.LLMProviderUnavailable));
     try std.testing.expect(!isTransientTransportError(error.LLMAuthenticationError));
+    try std.testing.expect(!isTransientTransportError(error.LLMClientError));
     try std.testing.expect(!isTransientTransportError(error.LLMContextWindowExceeded));
     try std.testing.expect(!isTransientTransportError(error.OutOfMemory));
     try std.testing.expect(!isTransientTransportError(error.Interrupted));

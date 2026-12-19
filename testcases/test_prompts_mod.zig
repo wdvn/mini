@@ -46,6 +46,8 @@ test "prompts: modular subpackages and symbols are accessible" {
     try testing.expect(!@hasDecl(prompts_mod, "skills_list_intro"));
     try testing.expect(!@hasDecl(prompts_mod, "stop_sequence_continuation"));
     try testing.expect(!@hasDecl(prompts_mod, "explicit_stop_continuation"));
+    try testing.expect(!@hasDecl(prompts_mod, "pg_context_header_fmt"));
+    try testing.expect(!@hasDecl(prompts_mod, "pg_task_reminder_fmt"));
 }
 
 test "prompts: meta-knowledge includes Provider Adapters and JS Extensions" {
@@ -86,6 +88,59 @@ test "prompts: centralized framing, compaction and runtime markers re-export cle
     try testing.expectEqualStrings(prompts_mod.agent_messages.codeact_output_header, prompts_mod.codeact_output_header);
     try testing.expectEqualStrings(prompts_mod.agent_messages.decisions_request_questions_json, prompts_mod.decisions_request_questions_json);
     try testing.expectEqualStrings(prompts_mod.agent_messages.system_event_envelope_fmt, prompts_mod.system_event_envelope_fmt);
-    try testing.expectEqualStrings(prompts_mod.agent_messages.pg_context_header_fmt, prompts_mod.pg_context_header_fmt);
-    try testing.expectEqualStrings(prompts_mod.agent_messages.pg_task_reminder_fmt, prompts_mod.pg_task_reminder_fmt);
+}
+
+test "prompts: cleaned deprecated/noisy/contradictory strings stay absent" {
+    // 1. Phantom _work/plan.md removed from compaction and loop-guard notices
+    try testing.expect(std.mem.indexOf(u8, prompts_mod.compaction_default_instruction, "_work/plan.md") == null);
+    try testing.expect(std.mem.indexOf(u8, prompts_mod.loop_guard_repeat_fmt, "_work/plan.md") == null);
+    try testing.expect(std.mem.indexOf(u8, prompts_mod.loop_guard_readonly_fmt, "_work/plan.md") == null);
+    try testing.expect(std.mem.indexOf(u8, prompts_mod.loop_guard_compaction_count_fmt, "_work/plan.md") == null);
+
+    // 2. Broken unquoted pipe hint removed; clearing offload marker preserved
+    try testing.expect(std.mem.indexOf(u8, prompts_mod.truncate_offload_marker_fmt, "full output: ") != null);
+    try testing.expect(std.mem.indexOf(u8, prompts_mod.truncate_offload_marker_fmt, "ERROR|WARN|fail") == null);
+
+    // 3. Unknown tool hint points to tool_search instead of skills
+    try testing.expect(std.mem.indexOf(u8, prompts_mod.tool_not_found_fmt, "tool_search") != null);
+    try testing.expect(std.mem.indexOf(u8, prompts_mod.tool_not_found_fmt, "'skills'") == null);
+
+    // 4. Redundant [System] double-prefix removed from <system-event> advisories
+    try testing.expect(!std.mem.startsWith(u8, prompts_mod.thinking_tail_hint_fmt, "[System]"));
+    try testing.expect(!std.mem.startsWith(u8, prompts_mod.recovery_advisory_stream_aborted, "[System]"));
+    try testing.expect(!std.mem.startsWith(u8, prompts_mod.recovery_advisory_stream_deadline, "[System]"));
+
+    // 5. Factual accuracy of default_system_prompt
+    const sp = prompts_mod.default_system_prompt;
+    try testing.expect(std.mem.indexOf(u8, sp, "`<server>__<tool>`") != null);
+    try testing.expect(std.mem.indexOf(u8, sp, "`mcp_<server>_<tool>`") == null);
+    try testing.expect(std.mem.indexOf(u8, sp, "anthropic`|`gemini`|`ollama") == null);
+    try testing.expect(std.mem.indexOf(u8, sp, "native tool calling (`bash`, `file_read`") == null);
+    try testing.expect(std.mem.indexOf(u8, sp, "(`bash`, `file_write`, `file_edit`, `http_request`, `skills`, `tool_search`") != null);
+
+    // 6. Tool definitions match actual implementations
+    const defs = mini.tools_mod.getDefinitions();
+    var checked: usize = 0;
+    for (defs) |td| {
+        if (std.mem.eql(u8, td.name, "compress_done")) {
+            try testing.expect(std.mem.indexOf(u8, td.input_schema_json, "keep_tail") == null);
+            try testing.expect(std.mem.indexOf(u8, td.description, "[Phase Summary]") == null);
+            try testing.expect(std.mem.indexOf(u8, td.input_schema_json, "[Phase Summary]") == null);
+            checked += 1;
+        } else if (std.mem.eql(u8, td.name, "file_edit")) {
+            try testing.expect(std.mem.indexOf(u8, td.description, "replace_all") == null);
+            try testing.expect(std.mem.indexOf(u8, td.input_schema_json, "replace_all") == null);
+            checked += 1;
+        } else if (std.mem.eql(u8, td.name, "skills")) {
+            try testing.expect(std.mem.indexOf(u8, td.input_schema_json, "\"search\"") != null);
+            try testing.expect(std.mem.indexOf(u8, td.input_schema_json, "\"query\"") != null);
+            try testing.expect(std.mem.indexOf(u8, td.input_schema_json, "\"limit\"") != null);
+            try testing.expect(std.mem.indexOf(u8, td.description, "~/.mini/skills") == null);
+            checked += 1;
+        } else if (std.mem.eql(u8, td.name, "bash")) {
+            try testing.expect(std.mem.startsWith(u8, td.description, "Execute shell commands via bash"));
+            checked += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 4), checked);
 }

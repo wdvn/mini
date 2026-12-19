@@ -42,9 +42,7 @@ pub const system_event_envelope_fmt = messages.system_event_envelope_fmt;
 pub const tool_timeout_error_fmt = messages.tool_timeout_error_fmt;
 pub const tool_timeout_partial_status_fmt = messages.tool_timeout_partial_status_fmt;
 
-// memory, procedural graph, compaction & resume re-exports
-pub const pg_context_header_fmt = messages.pg_context_header_fmt;
-pub const pg_task_reminder_fmt = messages.pg_task_reminder_fmt;
+// memory, compaction & resume re-exports
 pub const memact_expansion_system_prompt = messages.memact_expansion_system_prompt;
 pub const memact_extraction_system_prompt = messages.memact_extraction_system_prompt;
 pub const memact_extraction_user_prompt_head = messages.memact_extraction_user_prompt_head;

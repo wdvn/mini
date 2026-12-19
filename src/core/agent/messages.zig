@@ -65,10 +65,9 @@ pub const orphan_tool_call_note_fmt =
 /// Format args: {s} = tool_result content.
 pub const orphan_tool_result_fmt = "[Observation]: {s}";
 
-/// Truncation marker with disk offload recovery hint.
-/// Format args: {d} = omitted byte count, {s} = offload path, {s} = offload path.
-pub const truncate_offload_marker_fmt =
-    "[... {d} bytes omitted · full output: {s}]\n[· hint: grep ERROR|WARN|fail {s} to recover the middle ...]";
+/// Truncation marker with disk offload pointer (parsed by clearing.extractOffloadPath).
+/// Format args: {d} = omitted byte count, {s} = offload path.
+pub const truncate_offload_marker_fmt = "[... {d} bytes omitted · full output: {s}]";
 
 /// Truncation marker fallback when offload file could not be created.
 /// Format args: {d} = omitted byte count.
@@ -120,7 +119,7 @@ pub const tool_timeout_partial_status_fmt =
 
 /// Format args: {s} = trimmed thinking tail.
 pub const thinking_tail_hint_fmt =
-    "[System] The previous response's reasoning was truncated at the max_tokens limit. You stopped here:\n\n{s}\n\nResume from that point with MINIMAL reasoning (keep thinking to a few sentences), then emit the next tool call. Do not re-derive completed analysis.";
+    "The previous response's reasoning was truncated at the max_tokens limit. You stopped here:\n\n{s}\n\nResume from that point with MINIMAL reasoning (keep thinking to a few sentences), then emit the next tool call. Do not re-derive completed analysis.";
 
 pub const recovery_advisory_thinking_only =
     "The model response contained internal reasoning/thinking only, without any actionable output or tool invocation. Please provide the necessary tool calls or final response to proceed.";
@@ -132,10 +131,10 @@ pub const recovery_advisory_missing_terminal =
     "The model response stream terminated unexpectedly without a terminal event. Please resume and provide the complete tool call or response.";
 
 pub const recovery_advisory_stream_aborted =
-    "[System] The previous response stream was interrupted before completion. Do NOT repeat the exact same oversized generation unchanged — SPLIT into a smaller, faster step/tool call.";
+    "The previous response stream was interrupted before completion. Do NOT repeat the exact same oversized generation unchanged — SPLIT into a smaller, faster step/tool call.";
 
 pub const recovery_advisory_stream_deadline =
-    "[System] The previous response stream exceeded the maximum wall-clock generation deadline (not an idle timeout). Retrying the same long generation will hit the cap again — choose one of: (1) SPLIT into smaller incremental steps, (2) PIVOT to a shorter response or tool call.";
+    "The previous response stream exceeded the maximum wall-clock generation deadline (not an idle timeout). Retrying the same long generation will hit the cap again — choose one of: (1) SPLIT into smaller incremental steps, (2) PIVOT to a shorter response or tool call.";
 
 pub const recovery_advisory_malformed_tool_call =
     "Your previous tool call was malformed (invalid JSON arguments or an empty tool name) and could not be executed. Re-emit exactly ONE well-formed tool call with valid JSON-object arguments. Do not include the malformed block.";
@@ -155,18 +154,6 @@ pub const incomplete_response_continuation =
 // ===========================================================================
 // Memory, MemAct & compaction prompts
 // ===========================================================================
-
-// ---------------------------------------------------------------------------
-// Procedural graph & post-compact reminders
-// ---------------------------------------------------------------------------
-
-/// Prompt framing for procedural context enrichment on a memory node.
-/// Format args: {s} = node name, {s} = formatted edge guidance lines.
-pub const pg_context_header_fmt = "[Procedural Context ({s})]\n{s}";
-
-/// Task reminder line appended on post-compact context reinjection.
-/// Format args: {s} = truncated user request.
-pub const pg_task_reminder_fmt = "\n🎯 Current task reminder: \"{s}\" — tailor your next step to make direct progress on this task.\n";
 
 // ---------------------------------------------------------------------------
 // MemAct query expansion & memory extraction prompts
@@ -194,7 +181,6 @@ pub const memact_extraction_user_prompt_head =
     "Output a JSON array only, each item: {\"content\": \"<informative sentence, min 20 chars>\", " ++
     "\"keywords\": [\"k1\",\"k2\"], \"type\": \"semantic\"|\"project_state\", " ++
     "\"confidence\": 0.0-1.0 (1.0 = confirmed by a successful test/build, lower = inferred), " ++
-    "\"related_tool\": \"<tool name if a tool caused/verified it else null>\", " ++
     "\"supersedes\": \"<existing record id from the list below if this updates, corrects, or rejects it, else null>\"}. " ++
     "Rules: Do NOT record speculative, unconfirmed, or rejected proposals as active project_state. " ++
     "If the user rejected or changed a previous direction, explicitly state what was rejected and set \"supersedes\" to that outdated record's id. " ++
@@ -255,30 +241,29 @@ pub const compaction_default_instruction =
     \\- Copy binding user instructions verbatim under `## Constraints & Preferences`.
     \\- If a previous summary is present, MERGE and UPDATE it — keep still-valid Goal, Constraints, Progress, Next Steps, read-files, modified-files, and offload paths.
     \\- Summarize large tool outputs concisely; never paste verbatim dumps. Keep exact file paths and offload pointers.
-    \\- If `_work/plan.md` exists or was updated, reflect its current status.
 ;
 
 /// Loop-guard reminder when the same tool call/command is repeated >= threshold.
 /// Format args: {s} = tool name, {d} = repeat count.
 pub const loop_guard_repeat_fmt =
-    "Loop guard: tool '{s}' was called with identical arguments {d} times in this turn. Stop repeating the same inspection — check `_work/plan.md` or previous outputs, then move directly to the next edit or concrete deliverable.";
+    "Loop guard: tool '{s}' was called with identical arguments {d} times in this turn. Use the earlier output or try a different step.";
 
 /// Loop-guard reminder when exploration ratio is high with no file writes.
 /// Format args: {d} = readonly count, {d} = total calls.
 pub const loop_guard_readonly_fmt =
-    "Loop guard: {d}/{d} tool calls in this turn are read-only with no file edits/writes yet. Record findings and next steps in `_work/plan.md` (Goal / Next steps / Status) and proceed to concrete edits or answer the user.";
+    "Loop guard: {d}/{d} tool calls in this turn have been read-only. If you have enough context, proceed to the needed edits or answer directly.";
 
 /// Loop-guard warning when Layer 3 compacts repeatedly in a single turn.
 /// Format args: {d} = compaction count in this turn.
 pub const loop_guard_compaction_count_fmt =
-    "Loop guard: Layer 3 compaction has run {d} times in this single turn. Persist key state to `_work/plan.md` and converge on the deliverable instead of continuing broad exploration.";
+    "Loop guard: Layer 3 compaction has run {d} times in this turn. Focus remaining steps on completing the task.";
 
 /// Prefix wrapper for MemAct summary message placed at history[1].
 /// Format args: {s} = summary text.
 pub const memact_context_summary_fmt = "[MemAct Context Summary]\n{s}";
 
 /// Prefix for post-compact read skills reinjection.
-pub const post_compact_skills_prefix = "\n[Skills already read this session] ";
+pub const post_compact_skills_prefix = "[Skills already read this session] ";
 
 // ---------------------------------------------------------------------------
 // Task resume, artifacts, tool discovery & decision protocol prompts
@@ -304,7 +289,7 @@ pub const artifact_not_found_fmt = "@artifact:{s} (not found)";
 
 /// Tool registry / discovery navigation hints returned to the model.
 /// Format args: {s} = tool name.
-pub const tool_not_found_fmt = "Tool does not exist: '{s}'. Use 'skills' tool to view available tools.";
+pub const tool_not_found_fmt = "Tool does not exist: '{s}'. Use 'tool_search' to discover available hidden or MCP tools.";
 /// Format args: {s} = tool name.
 pub const tool_denied_by_policy_fmt = "Tool '{s}' is denied by current policy.";
 /// Format args: {s} = search query.

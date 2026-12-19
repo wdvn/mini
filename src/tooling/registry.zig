@@ -409,9 +409,9 @@ pub var definitions = blk: {
     },
     .{
         .name = "bash",
-        .description = "Execute shell commands via /bin/sh. Returns stdout and stderr. CWD is the project root. Dangerous commands (rm -rf /, dd, shutdown...) are blocked. You MUST provide a non-empty, actionable shell command in the 'command' argument (e.g. {\"command\": \"ls -la\"}). Never invoke with empty arguments or an empty command string.",
+        .description = "Execute shell commands via bash (falls back to /bin/sh). Returns stdout and stderr. CWD is the project root. Dangerous commands (rm -rf /, dd, shutdown...) are blocked.",
         .input_schema_json =
-        \\{"type":"object","properties":{"command":{"type":"string","description":"The exact shell command to execute. Must be a non-empty string. Never pass an empty or blank string.","minLength":1},"timeout_ms":{"type":"integer","description":"Optional per-call timeout in milliseconds (default 600000, clamped 1000..3600000)."}},"required":["command"]}
+        \\{"type":"object","properties":{"command":{"type":"string","description":"The exact shell command to execute. Must be a non-empty string.","minLength":1},"timeout_ms":{"type":"integer","description":"Optional per-call timeout in milliseconds (default 600000, clamped 1000..3600000)."}},"required":["command"]}
         ,
     },
     // NOTE: file_read removed from exposed tool list — force the model to use
@@ -425,9 +425,9 @@ pub var definitions = blk: {
     },
     .{
         .name = "file_edit",
-        .description = "Edit part of a file by replacing old_string with new_string. old_string must be unique in the file, or use replace_all=true.",
+        .description = "Edit part of a file by replacing old_string with new_string. old_string must be unique in the file.",
         .input_schema_json =
-        \\{"type":"object","properties":{"path":{"type":"string","description":"File path to edit"},"old_string":{"type":"string","description":"Exact substring to replace"},"new_string":{"type":"string","description":"Replacement text"},"replace_all":{"type":"boolean","description":"Replace all occurrences (default: false)"}},"required":["path","old_string","new_string"]}
+        \\{"type":"object","properties":{"path":{"type":"string","description":"File path to edit"},"old_string":{"type":"string","description":"Exact substring to replace"},"new_string":{"type":"string","description":"Replacement text"}},"required":["path","old_string","new_string"]}
         ,
     },
     // NOTE: glob and grep removed from exposed tool list — force the model to
@@ -456,9 +456,9 @@ pub var definitions = blk: {
     },
     .{
         .name = "compress_done",
-        .description = "Compress a FINISHED phase of work out of the live context: replace the raw intermediate messages (tool calls/results) of a completed sub-task with a single one-line summary, while offloading the raw detail to disk for crash recovery. Call this immediately after a self-contained sub-task/phase is done so its raw output stops occupying the context window. The summary MUST state what was accomplished and any artifacts/paths produced.",
+        .description = "Run Layer 3 context compaction after completing a self-contained phase: offloads older messages to disk and replaces them with a structured summary incorporating your phase note.",
         .input_schema_json =
-        \\{"type":"object","properties":{"summary":{"type":"string","description":"One-line summary of the finished phase (what was done + key outputs/paths). Shown to the model as [Phase Summary]."},"keep_tail":{"type":"string","description":"Optional number of most-recent messages to always keep (current window). Default 8."}},"required":["summary"]}
+        \\{"type":"object","properties":{"summary":{"type":"string","description":"Concise summary of what the finished phase accomplished and key outputs/paths."}},"required":["summary"]}
         ,
     },
     .{
@@ -470,9 +470,9 @@ pub var definitions = blk: {
     },
     .{
         .name = "skills",
-        .description = "Inspect available skills (from ~/.mini/skills and .agent/skills) and tools. operation=\"list\" lists all, operation=\"detail\" with name=<skill|tool> shows details. Optional file_path loads sub-resources (references/, templates/, scripts/). Skills are directories containing SKILL.md with YAML frontmatter.",
+        .description = "Inspect available skills (global and project) and tools. operation=\"list\" lists all, operation=\"search\" matches skills by keyword (query, limit), operation=\"detail\" with name=<skill|tool> shows details (optional file_path loads sub-resources under references/, templates/, scripts/).",
         .input_schema_json =
-        \\{"type":"object","properties":{"operation":{"type":"string","enum":["list","detail"],"description":"list or detail"},"name":{"type":"string","description":"Skill or tool name (for detail)"},"file_path":{"type":"string","description":"Optional sub-path relative to skill folder (e.g. 'references/api.md', 'templates/spec.md')"}},"required":[]}
+        \\{"type":"object","properties":{"operation":{"type":"string","enum":["list","search","detail"],"description":"list, search, or detail"},"name":{"type":"string","description":"Skill or tool name (for detail)"},"query":{"type":"string","description":"Keyword to match skill names and descriptions (for search)"},"limit":{"type":"integer","description":"Max matches to return (for search, default 10)"},"file_path":{"type":"string","description":"Optional sub-path relative to skill folder (e.g. 'references/api.md', 'templates/spec.md')"}},"required":[]}
         ,
     },
     .{
@@ -537,10 +537,7 @@ const core_tools = [_][]const u8{
 };
 
 /// Tools always sent in deferred mode (never hidden behind tool_search).
-/// Includes the two context-management primitives (`invoke_subagent`,
-/// `compress_done`) because the Execution Strategy prompt actively directs the
-/// model to use them — hiding them behind tool_search would make the guidance
-/// reference tools the model cannot see.
+/// Includes context-management primitives (`invoke_subagent`, `compress_done`, `memory_write`).
 const essential_tools = [_][]const u8{
     "bash",       "file_write", "file_edit",
     "http_request", "skills",   "tool_search",

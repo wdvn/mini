@@ -819,6 +819,24 @@ fn handleMaxTokensStop(
     return proto.ActTransition{ .next_act = {} };
 }
 
+/// Classify an HTTP status code into a typed AgentLoop error after any
+/// recoverable 400/422 checks (context overflow, role compatibility) have run.
+pub fn classifyHttpStatusError(http_code: u32) ?AgentLoop.Error {
+    // PSEUDOCODE:
+    // 1. 401/403 -> non-retryable auth/permission error.
+    // 2. 429 -> rate limit (retry with backoff).
+    // 3. 408 or 5xx -> transient provider unavailability (retry with backoff).
+    // 4. Other 4xx (e.g. 404 model_not_found, non-overflow 400/422, 405, 413) -> fail-fast client/config error.
+    // 5. < 400 or >= 600 -> null.
+    return switch (http_code) {
+        401, 403 => error.LLMAuthenticationError,
+        429 => error.LLMRateLimitExceeded,
+        408, 500...599 => error.LLMProviderUnavailable,
+        400, 402, 404...407, 409...428, 430...499 => error.LLMClientError,
+        else => null,
+    };
+}
+
 fn checkContextExceededHttp(raw: []const u8) !void {
     const is_param_max_tokens = std.mem.indexOf(u8, raw, "\"param\":\"max_tokens\"") != null or
         std.mem.indexOf(u8, raw, "\"param\": \"max_tokens\"") != null or
@@ -1056,9 +1074,6 @@ pub fn executeStep(
 
     if (response.http_code >= 400) {
         self.setLastErrorContext(response.http_code, response.raw_debug_info);
-        if (response.http_code == 401 or response.http_code == 403) return error.LLMAuthenticationError;
-        if (response.http_code == 429) return error.LLMRateLimitExceeded;
-        if (response.http_code >= 500 and response.http_code < 600) return error.LLMProviderUnavailable;
         if (response.http_code == 400 or response.http_code == 422) {
             if (response.raw_debug_info) |raw| {
                 try checkContextExceededHttp(raw);
@@ -1067,6 +1082,7 @@ pub fn executeStep(
                 }
             }
         }
+        if (classifyHttpStatusError(response.http_code)) |err| return err;
     }
 
     const js_code_opt = if (self.config.execution_mode != .tools)
@@ -1312,4 +1328,20 @@ test "history rollback cleans retry advisories across multiple attempts" {
     const t3 = (try nextResponseRecoveryTransition(.empty, .missing_terminal_event, &budget)).?;
     try std.testing.expectEqual(proto.FailureReason.provider_unavailable, t3.fail);
     try std.testing.expectEqual(baseline_len, history.len());
+}
+
+test "classifyHttpStatusError maps 404 and non-transient 4xx to LLMClientError" {
+    try std.testing.expectEqual(@as(?AgentLoop.Error, null), classifyHttpStatusError(200));
+    try std.testing.expectEqual(@as(?AgentLoop.Error, null), classifyHttpStatusError(399));
+    try std.testing.expectEqual(@as(?AgentLoop.Error, error.LLMClientError), classifyHttpStatusError(400));
+    try std.testing.expectEqual(@as(?AgentLoop.Error, error.LLMAuthenticationError), classifyHttpStatusError(401));
+    try std.testing.expectEqual(@as(?AgentLoop.Error, error.LLMAuthenticationError), classifyHttpStatusError(403));
+    try std.testing.expectEqual(@as(?AgentLoop.Error, error.LLMClientError), classifyHttpStatusError(404));
+    try std.testing.expectEqual(@as(?AgentLoop.Error, error.LLMClientError), classifyHttpStatusError(405));
+    try std.testing.expectEqual(@as(?AgentLoop.Error, error.LLMProviderUnavailable), classifyHttpStatusError(408));
+    try std.testing.expectEqual(@as(?AgentLoop.Error, error.LLMClientError), classifyHttpStatusError(413));
+    try std.testing.expectEqual(@as(?AgentLoop.Error, error.LLMClientError), classifyHttpStatusError(422));
+    try std.testing.expectEqual(@as(?AgentLoop.Error, error.LLMRateLimitExceeded), classifyHttpStatusError(429));
+    try std.testing.expectEqual(@as(?AgentLoop.Error, error.LLMProviderUnavailable), classifyHttpStatusError(500));
+    try std.testing.expectEqual(@as(?AgentLoop.Error, error.LLMProviderUnavailable), classifyHttpStatusError(503));
 }

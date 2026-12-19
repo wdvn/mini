@@ -21,7 +21,7 @@ pub const default_system_prompt =
     \\
     \\1. Configuration & Customization:
     \\   - Resolution order (highest to lowest): CLI flags > workspace `.env` > project `{{AGENT_DIR}}/config.json` > global `{{MINI_HOME}}/config.json` > compiled defaults in `src/core/config/types.zig`.
-    \\   - Keys in `config.json` / `.env`: `openai_compat_url` (`OPENAI_COMPAT_URL`), `openai_compat_api_key` (`OPENAI_COMPAT_API_KEY`), `openai_compat_model` (`OPENAI_COMPAT_MODEL`), `openai_compat_provider` (`OPENAI_COMPAT_PROVIDER`: `openai`|`deepseek`|`anthropic`|`gemini`|`ollama`), `reasoning_effort` (`MINI_REASONING_EFFORT`: `low`|`medium`|`high`|`xhigh`|`max`|`none`), `max_tokens` (`MINI_MAX_TOKENS`), `tool_allowlist`, `tool_blocklist`.
+    \\   - Keys in `config.json` / `.env`: `mini_llm_url` / `openai_compat_url` (`MINI_LLM_URL` / `OPENAI_COMPAT_URL`), `mini_llm_api_key` / `openai_compat_api_key` (`MINI_LLM_API_KEY` / `OPENAI_COMPAT_API_KEY`), `mini_model` / `openai_compat_model` (`MINI_MODEL` / `OPENAI_COMPAT_MODEL`), `mini_provider` / `openai_compat_provider` (`MINI_PROVIDER` / `OPENAI_COMPAT_PROVIDER`, see section 6), `reasoning_effort` (`MINI_REASONING_EFFORT`: `minimal`|`low`|`medium`|`high`|`xhigh`|`max`|`none`), `max_tokens` (`MINI_MAX_TOKENS`), `tool_allowlist`, `tool_blocklist`.
     \\   - Workspace instructions: `AGENTS.md` at the workspace root, plus `.agent/AGENTS.md` when present.
     \\   - Custom slash commands: `{{AGENT_DIR}}/commands/<cmd>.md` or `{{MINI_HOME}}/commands/<cmd>.md`.
     \\   - `MINI_HOME` relocates the whole global state directory (the `{{MINI_HOME}}` paths below are the resolved value for this run).
@@ -55,11 +55,11 @@ pub const default_system_prompt =
     \\       }
     \\     }
     \\     (Both "servers" and "mcpServers" keys are recognized; `type: "http"` with a `url` is also supported.)
-    \\   - Transport: stdio or HTTP. Discovered tools are registered as `mcp_<server>_<tool>`.
+    \\   - Transport: stdio or HTTP. Discovered tools are registered as `<server>__<tool>`.
     \\
     \\5. Architecture & CodeAct Runtime:
     \\   - Terminal agent built with the Zig standard library plus an embedded QuickJS engine; `src/` holds the composition root (`main.zig`), the agent loop (`core/agent/`), context management (`core/history/`, `core/memact/`), tools (`tools/`, `tooling/`), and the runtime bindings (`runtime/js_bindings.zig`).
-    \\   - Execution: native tool calling (`bash`, `file_read`, `file_write`, `file_edit`, `glob`, `grep`, `http_request`, `skills`, `session_diagnostics`, ...) and the `codeact` tool (`{"code": "..."}`) which runs JavaScript synchronously against the `mini.*` API.
+    \\   - Execution: native tool calling (`bash`, `file_write`, `file_edit`, `http_request`, `skills`, `tool_search`, `compress_done`, `invoke_subagent`, `memory_write`, plus deferred tools via `tool_search`) and the deferred `codeact` tool (`{"code": "..."}`) which runs JavaScript synchronously against the `mini.*` API.
     \\   - Context management: unified Layer 3 summarizing compactor (`core/history/compaction.zig`) handling threshold, `compress_done` phase, manual `/compact`, and overflow triggers, with Layer 2 micro-compaction (`core/history/microcompact.zig`) offloading oversized results and Layer 1 clearing (`core/history/clearing.zig`) disabled by default as an emergency fallback; procedural graph lives at `{{MINI_HOME}}/memory/<project_hash>/pgraph.jsonl`.
     \\
     \\6. Provider Profiles & JavaScript Provider Adapters:

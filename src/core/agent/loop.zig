@@ -339,8 +339,12 @@ pub const AgentLoop = struct {
     last_backend_raw_error: ?[]u8 = null,
     /// Number of acts executed in the last turn.
     last_turn_acts: usize = 0,
-    /// Completion tokens received in the last turn.
+    /// Estimated completion tokens received in the last turn (fallback when backend omits usage).
     last_turn_completion_tokens: usize = 0,
+    /// Measured provider prompt tokens summed across acts in the last turn.
+    last_turn_prompt_tokens: usize = 0,
+    /// Measured provider completion tokens summed across acts in the last turn.
+    last_turn_measured_completion_tokens: usize = 0,
     /// Whether the previous act encountered an error (tool failure or JS error).
     last_act_failed: bool = false,
     /// Phase classification of the previous act for dynamic reasoning modulation (ISSUE-01).
@@ -398,6 +402,8 @@ pub const AgentLoop = struct {
     last_step_outcome: proto.StepOutcome = .final_answer,
     response_recovery_budget: proto.ResponseRecoveryBudget = .{},
     turn_recovery_attempts: usize = 0,
+    /// Per-act recovery attempts (reset on each fresh act and valid action progress).
+    act_recovery_attempts: usize = 0,
     last_agent_message: ?[]const u8 = null,
     last_turn_outcome: proto.TurnOutcome = .completed,
     current_act_attempt: usize = 1,
@@ -681,6 +687,7 @@ pub const AgentLoop = struct {
             .last_step_outcome = .final_answer,
             .response_recovery_budget = .{},
             .turn_recovery_attempts = 0,
+            .act_recovery_attempts = 0,
             .last_agent_message = null,
             .last_turn_outcome = .completed,
             .current_act_attempt = 1,
@@ -837,13 +844,17 @@ pub const AgentLoop = struct {
 
     /// In-place countdown timer for retries on the same line (with Braille spinner) via TurnRenderer.
     /// Supports immediate interruption upon receiving Ctrl+C.
-    pub fn waitWithInplaceCountdown(self: *AgentLoop, backoff_s: u64, attempt: usize, max_attempts: usize) !void {
+    pub fn waitWithInplaceCountdownLabeled(self: *AgentLoop, backoff_s: u64, attempt: usize, max_attempts: usize, reason: []const u8) !void {
         if (main.ui_repl.current_renderer) |r| {
-            try r.waitRetryCountdown(self.io, backoff_s, attempt, max_attempts);
+            try r.waitRetryCountdownLabeled(self.io, backoff_s, attempt, max_attempts, reason);
         } else {
             var dummy = chat_stream.TurnRenderer.init(std.heap.page_allocator, self.io);
-            try dummy.waitRetryCountdown(self.io, backoff_s, attempt, max_attempts);
+            try dummy.waitRetryCountdownLabeled(self.io, backoff_s, attempt, max_attempts, reason);
         }
+    }
+
+    pub fn waitWithInplaceCountdown(self: *AgentLoop, backoff_s: u64, attempt: usize, max_attempts: usize) !void {
+        try self.waitWithInplaceCountdownLabeled(backoff_s, attempt, max_attempts, "Rate limit / 503");
     }
 
     const agent_step = @import("step.zig");
@@ -2420,6 +2431,8 @@ pub const AgentLoop = struct {
             "[agent] Omitted {d} old image(s) from history ({d} KB freed).\n",
             .{ report.omitted, report.bytes_freed / 1024 },
         );
+        // Pin the pruned history into history.jsonl so omitted base64 blobs do not persist on disk.
+        if (self.task_mgr) |tm| tm.snapshotAfterCompaction(self.io, &self.history);
     }
 
     /// Layer 3 (proposal §7): decide whether this act should compact, and if so

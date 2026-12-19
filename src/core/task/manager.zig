@@ -200,11 +200,39 @@ pub const TaskManager = struct {
 };
 
 /// Duplicates the first line of `text`, truncated to at most `max` bytes
-/// (owned by caller).
+/// aligned on a valid UTF-8 codepoint boundary (owned by caller).
 fn firstLine(alloc: Allocator, text: []const u8, max: usize) ![]u8 {
+    // PSEUDOCODE:
+    // 1. Find first newline boundary.
+    // 2. Clamp to `max` bytes and walk back past any UTF-8 continuation byte (10xxxxxx).
     var end: usize = 0;
     while (end < text.len and text[end] != '\n') end += 1;
     const slice = text[0..end];
-    const len = @min(slice.len, max);
+    var len = @min(slice.len, max);
+    if (len < slice.len) {
+        while (len > 0 and (slice[len] & 0xC0) == 0x80) len -= 1;
+    }
     return alloc.dupe(u8, slice[0..len]);
+}
+
+test "firstLine truncates on UTF-8 boundary so JSON title stays a string" {
+    const alloc = std.testing.allocator;
+    const vn = "dùng tool tìm kiếm trên mạng để đối chiếu với phương pháp tạo nội dung tự động của mini";
+    const title = try firstLine(alloc, vn, 80);
+    defer alloc.free(title);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(title));
+    try std.testing.expect(title.len <= 80);
+
+    const rec = types.TaskRecord{
+        .task_id = "t1",
+        .project_hash = 1,
+        .request_hash = 2,
+        .status = .running,
+        .created_at = 0,
+        .updated_at = 0,
+        .title = title,
+    };
+    const json_line = try std.json.Stringify.valueAlloc(alloc, rec, .{});
+    defer alloc.free(json_line);
+    try std.testing.expect(std.mem.indexOf(u8, json_line, "\"title\":\"") != null);
 }

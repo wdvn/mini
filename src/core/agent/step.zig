@@ -242,8 +242,8 @@ pub fn modulateReasoningEffort(loop: *AgentLoop, act_id: usize) void {
         effective_budget = decision.budget;
     }
 
-    if ((loop.last_recovery_class == .stream_aborted or loop.last_recovery_class == .provider_error) and loop.turn_recovery_attempts > 0) {
-        effective_effort = stepDownEffortOnStreamAbort(effective_effort, loop.turn_recovery_attempts);
+    if ((loop.last_recovery_class == .stream_aborted or loop.last_recovery_class == .provider_error) and loop.act_recovery_attempts > 0) {
+        effective_effort = stepDownEffortOnStreamAbort(effective_effort, loop.act_recovery_attempts);
         if (effective_budget != null) {
             effective_budget = defaultBudgetForEffort(effective_effort);
         }
@@ -664,10 +664,22 @@ fn markRecoveryExhausted(loop: *AgentLoop) void {
 fn markValidActionProgress(loop: *AgentLoop) void {
     // PSEUDOCODE:
     // 1. Treat a valid action as a recovery boundary.
-    // 2. Reset consecutive continuation pressure for later truncation.
+    // 2. Reset consecutive continuation pressure and per-act recovery counter.
     loop.response_recovery_budget = .{};
+    loop.act_recovery_attempts = 0;
     loop.max_tokens_continues = 0;
     loop.stop_sequence_continues = 0;
+}
+
+fn recoveryCountdownLabel(class: proto.RecoveryClass) []const u8 {
+    return switch (class) {
+        .provider_error => "Provider stream error",
+        .stream_aborted => "Stream interrupted",
+        .stream_deadline => "Stream deadline exceeded",
+        .thinking_only, .thinking_loop => "Incomplete reasoning",
+        .empty_response, .missing_terminal => "Empty response",
+        .malformed_tool_call, .truncated_tool_call => "Invalid tool call",
+    };
 }
 
 /// P0-B: Build a thinking-tail hint for a truncated (max_tokens) thinking-only response.
@@ -755,6 +767,7 @@ fn handleResponseRecovery(
     );
     if (transition == .retry_same_act) {
         loop.turn_recovery_attempts += 1;
+        loop.act_recovery_attempts += 1;
         loop.last_agent_decision = .retry_transient;
         loop.last_step_outcome = .transient_retry;
 
@@ -803,9 +816,10 @@ fn handleResponseRecovery(
             }
         }
 
-        const backoff_s = responseRecoveryBackoffSeconds(recovery_class, loop.turn_recovery_attempts);
+        const backoff_s = responseRecoveryBackoffSeconds(recovery_class, loop.act_recovery_attempts);
         if (backoff_s > 0) {
-            try loop.waitWithInplaceCountdown(backoff_s, loop.turn_recovery_attempts, 1);
+            const max_retries: usize = @max(loop.act_recovery_attempts, @as(usize, 3));
+            try loop.waitWithInplaceCountdownLabeled(backoff_s, loop.act_recovery_attempts, max_retries, recoveryCountdownLabel(recovery_class));
         }
         return transition;
     }
@@ -1140,7 +1154,13 @@ pub fn executeStep(
     // Measured input tokens are the only trustworthy clearing trigger (§5.1):
     // an estimator over a message array answers a different question than the
     // provider's own count of what it actually billed.
-    if (response.usage.prompt_tokens > 0) self.last_measured_input_tokens = response.usage.prompt_tokens;
+    if (response.usage.prompt_tokens > 0) {
+        self.last_measured_input_tokens = response.usage.prompt_tokens;
+        self.last_turn_prompt_tokens += @intCast(response.usage.prompt_tokens);
+    }
+    if (response.usage.completion_tokens > 0) {
+        self.last_turn_measured_completion_tokens += @intCast(response.usage.completion_tokens);
+    }
     if (self.journal) |*j| j.recordEvent(self.io, act_id, .llm_generation_ended, "LLM generation ended") catch {};
 
     if (response.http_code >= 400) {
@@ -1239,6 +1259,7 @@ pub fn executeStep(
                 else => false,
             }) try self.closeOrphanedToolUses(&response);
             self.response_recovery_budget = .{};
+            self.act_recovery_attempts = 0;
             self.last_recovery_class = null;
             self.last_step_outcome = .continuation_requested;
             if (gen_stop == .max_tokens) {
@@ -1264,6 +1285,7 @@ pub fn executeStep(
             const was_added = try self.history.addAssistantResponse(&response);
             _ = scanResponseContent(self, act_id, &response, was_added);
             self.response_recovery_budget = .{};
+            self.act_recovery_attempts = 0;
             self.last_recovery_class = null;
             if (extractAssistantText(self.alloc, &response)) |text| {
                 if (self.last_agent_message) |old| self.alloc.free(old);

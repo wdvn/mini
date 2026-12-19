@@ -69,12 +69,15 @@ pub const ActErrorResolution = enum {
 fn resetTurnMetrics(self: *AgentLoop, user_text: []const u8) void {
     self.last_turn_acts = 0;
     self.last_turn_completion_tokens = 0;
+    self.last_turn_prompt_tokens = 0;
+    self.last_turn_measured_completion_tokens = 0;
     self.last_generation_stop = .missing_terminal_event;
     self.last_response_validity = .empty;
     self.last_agent_decision = .request_continuation;
     self.last_step_outcome = .final_answer;
     self.response_recovery_budget = .{};
     self.turn_recovery_attempts = 0;
+    self.act_recovery_attempts = 0;
     if (self.last_agent_message) |old| {
         self.alloc.free(old);
         self.last_agent_message = null;
@@ -894,6 +897,7 @@ fn runActRetryLoop(
     // PSEUDOCODE:
     // Record act_history_checkpoint as the pristine baseline before any retry attempts.
     self.current_act_attempt = 0;
+    self.act_recovery_attempts = 0;
     self.overflow_compacted_this_act = false;
     self.overflow_fallback_this_act = false;
     self.act_history_checkpoint = self.history.len();

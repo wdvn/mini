@@ -138,6 +138,59 @@ test "history log: snapshot line pins baseline and deltas apply on top" {
     try std.testing.expectEqualStrings("reply", restored.messages()[1].content[0].text);
 }
 
+test "history log: writeSnapshot atomically rewrites file, reclaims pre-snapshot bytes, and preserves monotonic seq across reopen" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const dir = "/tmp/test_mini_task_snap_atomic";
+    const cwd = std.Io.Dir.cwd();
+    cwd.deleteTree(io, dir) catch {};
+    defer cwd.deleteTree(io, dir) catch {};
+
+    const tid = "f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0";
+    var log = try HistoryLog.init(alloc, io, dir, tid);
+    defer log.deinit();
+
+    const big_payload = try alloc.alloc(u8, 65536 + 1024);
+    defer alloc.free(big_payload);
+    @memset(big_payload, 'A');
+    const big_msgs = [_]mini.protocol_mod.Message{
+        try textMessage(alloc, big_payload),
+    };
+    defer freeMessages(alloc, &big_msgs);
+    try log.appendDelta(io, &big_msgs);
+    try std.testing.expectEqual(@as(u64, 1), log.seq);
+    try std.testing.expect((try fileSize(io, log.file_path)) > 65536);
+
+    const small_base = [_]mini.protocol_mod.Message{
+        try textMessage(alloc, "compact"),
+    };
+    defer freeMessages(alloc, &small_base);
+    try log.writeSnapshot(io, &small_base);
+    try std.testing.expectEqual(@as(u64, 2), log.seq);
+    try std.testing.expect((try fileSize(io, log.file_path)) < 1024);
+
+    const tmp_path = try std.fmt.allocPrint(alloc, "{s}.tmp.{d}", .{ log.file_path, std.c.getpid() });
+    defer alloc.free(tmp_path);
+    try std.testing.expectError(error.FileNotFound, cwd.access(io, tmp_path, .{}));
+
+    var reopened = try HistoryLog.init(alloc, io, dir, tid);
+    defer reopened.deinit();
+    try std.testing.expectEqual(@as(u64, 2), reopened.seq);
+
+    const next_delta = [_]mini.protocol_mod.Message{
+        try textMessage(alloc, "after"),
+    };
+    defer freeMessages(alloc, &next_delta);
+    try reopened.appendDelta(io, &next_delta);
+    try std.testing.expectEqual(@as(u64, 3), reopened.seq);
+
+    var restored = try HistoryLog.restoreHistory(alloc, io, dir, tid);
+    defer HistoryLog.freeRestored(alloc, restored);
+    try std.testing.expectEqual(@as(usize, 2), restored.len());
+    try std.testing.expectEqualStrings("compact", restored.messages()[0].content[0].text);
+    try std.testing.expectEqualStrings("after", restored.messages()[1].content[0].text);
+}
+
 test "history log: torn last line is truncated and ignored" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;

@@ -80,36 +80,17 @@ pub fn appendResponsesContentBlock(
         },
         .tool_result => |tr| {
             // PSEUDOCODE:
-            // 1. If no images, emit standard string output field.
-            // 2. If images present, emit native array output containing optional input_text + input_image parts.
+            // 1. Always emit standard string output for function_call_output so OpenAI-compatible
+            //    Responses gateways do not stringify array outputs into raw base64 text tokens.
+            // 2. Any tr.images are emitted immediately afterward by appendResponsesImageMessage
+            //    inside a `{"type":"message","role":"user","content":[{"type":"input_image",...}]}` item.
             if (!first_item.*) try w.writeByte(',');
             first_item.* = false;
-            if (tr.images.len == 0) {
-                const escaped = try json.escape(alloc, tr.content);
-                defer alloc.free(escaped);
-                try w.print(
-                    \\{{"type":"function_call_output","call_id":"{s}","output":"{s}"}}
-                , .{ tr.tool_use_id, escaped });
-            } else {
-                try w.print(
-                    \\{{"type":"function_call_output","call_id":"{s}","output":[
-                , .{tr.tool_use_id});
-                var first_part = true;
-                if (tr.content.len > 0) {
-                    const escaped = try json.escape(alloc, tr.content);
-                    defer alloc.free(escaped);
-                    try w.print("{{\"type\":\"input_text\",\"text\":\"{s}\"}}", .{escaped});
-                    first_part = false;
-                }
-                for (tr.images) |img| {
-                    if (!first_part) try w.writeByte(',');
-                    first_part = false;
-                    try w.print(
-                        \\{{"type":"input_image","image_url":"data:{s};base64,{s}"}}
-                    , .{ img.media_type, img.data });
-                }
-                try w.writeAll("]}");
-            }
+            const escaped = try json.escape(alloc, tr.content);
+            defer alloc.free(escaped);
+            try w.print(
+                \\{{"type":"function_call_output","call_id":"{s}","output":"{s}"}}
+            , .{ tr.tool_use_id, escaped });
         },
         // Handled by appendResponsesImageMessage: an `input_image` is only valid
         // as a content part of a message item, never as a top-level input item.
@@ -118,8 +99,9 @@ pub fn appendResponsesContentBlock(
     }
 }
 
-/// Emits all image blocks of a message as one `message` item whose content is
-/// an array of `input_image` parts.
+/// Emits all image blocks of a message (both top-level `.image` blocks and
+/// `.tool_result.images`) as one `message` item whose content is an array of
+/// `input_image` parts.
 ///
 /// The Responses API rejects a bare top-level `input_image` item with HTTP 400
 /// (invalid_union: "expected string, received array"), because a top-level input
@@ -133,7 +115,11 @@ pub fn appendResponsesImageMessage(
 ) !void {
     var image_count: usize = 0;
     for (content) |block| {
-        if (block == .image) image_count += 1;
+        switch (block) {
+            .image => image_count += 1,
+            .tool_result => |tr| image_count += tr.images.len,
+            else => {},
+        }
     }
     if (image_count == 0) return;
 
@@ -142,13 +128,25 @@ pub fn appendResponsesImageMessage(
     try w.print("{{\"type\":\"message\",\"role\":\"{s}\",\"content\":[", .{role.toJson()});
     var first_part = true;
     for (content) |block| {
-        if (block != .image) continue;
-        const img = block.image;
-        if (!first_part) try w.writeByte(',');
-        first_part = false;
-        try w.print(
-            \\{{"type":"input_image","image_url":"data:{s};base64,{s}"}}
-        , .{ img.media_type, img.data });
+        switch (block) {
+            .image => |img| {
+                if (!first_part) try w.writeByte(',');
+                first_part = false;
+                try w.print(
+                    \\{{"type":"input_image","image_url":"data:{s};base64,{s}"}}
+                , .{ img.media_type, img.data });
+            },
+            .tool_result => |tr| {
+                for (tr.images) |img| {
+                    if (!first_part) try w.writeByte(',');
+                    first_part = false;
+                    try w.print(
+                        \\{{"type":"input_image","image_url":"data:{s};base64,{s}"}}
+                    , .{ img.media_type, img.data });
+                }
+            },
+            else => {},
+        }
     }
     try w.writeAll("]}");
 }

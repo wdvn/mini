@@ -428,9 +428,9 @@ fn executeSinglePrompt(alloc: Allocator, io: std.Io, agent: *agent_mod.AgentLoop
     const end_ms = utils.milliTimestamp();
     const duration = if (end_ms >= start_ms) @as(u64, @intCast(end_ms - start_ms)) else 0;
     renderer.finishTurn(.{
-        .prompt_tokens = agent.token_estimator.estimate(media_res.clean_text),
-        .completion_tokens = agent.last_turn_completion_tokens,
-        .context_tokens = agent.token_estimator.estimateMessages(agent.history.messages()),
+        .prompt_tokens = if (agent.last_turn_prompt_tokens > 0) agent.last_turn_prompt_tokens else agent.token_estimator.estimate(media_res.clean_text),
+        .completion_tokens = if (agent.last_turn_measured_completion_tokens > 0) agent.last_turn_measured_completion_tokens else agent.last_turn_completion_tokens,
+        .context_tokens = if (agent.last_measured_input_tokens > 0) @as(usize, @intCast(agent.last_measured_input_tokens)) else agent.token_estimator.estimateMessages(agent.history.messages()),
         .max_context_tokens = agent.config.context_window,
         .duration_ms = duration,
         .acts_count = if (agent.last_turn_acts > 0) agent.last_turn_acts else 1,
@@ -545,9 +545,11 @@ fn runApp(init: std.process.Init) !u8 {
     if (args.resume_task != null or args.continue_task) {
         if (!try setupTaskResume(alloc, init.io, &agent, &args)) return 0; // nothing to resume → exit
 
-        // Show restored history in the REPL so the user sees the full context.
-        ui_repl.renderRestoredHistory(init.io, &agent);
-        ui_terminal.writeStdout("\n");
+        // Show restored history only in interactive REPL; single-shot/ACP keep the compact resume notice.
+        if (args.prompt == null and args.single == null and !args.acp) {
+            ui_repl.renderRestoredHistory(init.io, &agent);
+            ui_terminal.writeStdout("\n");
+        }
     }
 
     return try dispatchExecution(alloc, init.io, &agent, &cfg, &args);

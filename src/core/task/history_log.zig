@@ -1,7 +1,8 @@
 //! core/task/history_log.zig — Per-task durable history log (RFC-030).
 //!
-//! Append-only `history.jsonl` per task directory. Two line shapes:
-//! - `snapshot`: full serialized history baseline (written on MemAct compaction)
+//! Per-task `history.jsonl` log per task directory. Two line shapes:
+//! - `snapshot`: full serialized history baseline (atomically rewrites `history.jsonl`
+//!   to a single baseline line, reclaiming superseded deltas/images)
 //! - `delta`: messages appended since the previous line (act boundary)
 //!
 //! Restore = last snapshot + all subsequent deltas → history byte-identical to
@@ -13,6 +14,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const types = @import("types.zig");
 const utils = @import("../utils.zig");
+const json = @import("../json.zig");
 const proto = @import("../protocol.zig");
 const history_mod = @import("../history.zig");
 const History = history_mod.History;
@@ -78,7 +80,7 @@ pub const HistoryLog = struct {
         // file only had `seq` lines — permanently burning a sequence number
         // and leaving an unobservable gap in the log.
         try truncateTornTail(io, file_path, alloc);
-        log.seq = countLines(alloc, io, file_path);
+        log.seq = readLastSeq(alloc, io, file_path);
         return log;
     }
 
@@ -112,8 +114,8 @@ pub const HistoryLog = struct {
         self.seq = next_seq;
     }
 
-    /// Writes a snapshot line pinning the full current history.
-    /// Writes a snapshot line pinning the given messages (full baseline).
+    /// Atomically rewrites `history.jsonl` with a single snapshot line pinning
+    /// the given messages as the full baseline (reclaiming superseded lines).
     pub fn writeSnapshot(self: *HistoryLog, io: std.Io, msgs: []const proto.Message) !void {
         // #87: advance `seq` only after the bytes are on disk (see appendDelta).
         const next_seq = self.seq + 1;
@@ -125,7 +127,7 @@ pub const HistoryLog = struct {
 
         const line = try std.fmt.allocPrint(self.alloc, "{{\"type\":\"snapshot\",\"seq\":{d},\"messages\":{s}}}\n", .{ next_seq, msg_buf.items });
         defer self.alloc.free(line);
-        try appendBytes(io, self.file_path, line);
+        try writeFileAtomic(self.alloc, io, self.file_path, line);
         self.seq = next_seq;
     }
 
@@ -247,9 +249,60 @@ fn appendBytes(io: std.Io, file_path: []const u8, bytes: []const u8) !void {
     try f.sync(io);
 }
 
-fn countLines(alloc: Allocator, io: std.Io, file_path: []const u8) u64 {
+fn writeFileAtomic(alloc: Allocator, io: std.Io, file_path: []const u8, bytes: []const u8) !void {
+    // PSEUDOCODE:
+    // 1. Build "<path>.tmp.<pid>" temp file path
+    // 2. Create temp file (truncate), write all bytes, sync, close (delete tmp on error)
+    // 3. Atomically rename temp file over file_path
+    const cwd = std.Io.Dir.cwd();
+    const tmp_path = try std.fmt.allocPrint(alloc, "{s}.tmp.{d}", .{ file_path, std.c.getpid() });
+    defer alloc.free(tmp_path);
+
+    const f = try cwd.createFile(io, tmp_path, .{ .truncate = true });
+    var file_closed = false;
+    errdefer {
+        if (!file_closed) f.close(io);
+        cwd.deleteFile(io, tmp_path) catch {};
+    }
+
+    try f.writeStreamingAll(io, bytes);
+    try f.sync(io);
+    f.close(io);
+    file_closed = true;
+
+    try std.Io.Dir.rename(cwd, tmp_path, cwd, file_path, io);
+}
+
+fn readLastSeq(alloc: Allocator, io: std.Io, file_path: []const u8) u64 {
+    // PSEUDOCODE:
+    // 1. Read file content; return 0 if empty or unreadable
+    // 2. Find last non-empty line (trim trailing newlines, walk back to previous '\n')
+    // 3. Extract "seq" from header prefix before "messages" (O(1) on multi-MB snapshots)
+    // 4. Fallback to full JSON parse of last line for seq
+    // 5. Fallback to counting non-empty lines in content
     const content = readFileAlloc(alloc, io, file_path) catch return 0;
     defer alloc.free(content);
+    if (content.len == 0) return 0;
+
+    var end = content.len;
+    while (end > 0 and (content[end - 1] == '\n' or content[end - 1] == '\r')) end -= 1;
+    if (end == 0) return 0;
+    var start = end;
+    while (start > 0 and content[start - 1] != '\n') start -= 1;
+    const last_line = std.mem.trim(u8, content[start..end], " \t\r");
+
+    if (last_line.len > 0) {
+        const msg_idx = std.mem.indexOf(u8, last_line, "\"messages\"") orelse last_line.len;
+        if (json.findInt(last_line[0..msg_idx], "seq", u64)) |seq| {
+            return seq;
+        }
+        const SeqOnly = struct { seq: u64 = 0 };
+        if (std.json.parseFromSlice(SeqOnly, alloc, last_line, .{ .ignore_unknown_fields = true })) |parsed| {
+            defer parsed.deinit();
+            if (parsed.value.seq > 0) return parsed.value.seq;
+        } else |_| {}
+    }
+
     var n: u64 = 0;
     var it = std.mem.splitScalar(u8, content, '\n');
     while (it.next()) |line| {
@@ -279,7 +332,8 @@ fn truncateTornTail(io: std.Io, file_path: []const u8, alloc: Allocator) !void {
 
     // Parse check: does the last line form complete JSON?
     const ok = blk: {
-        _ = std.json.parseFromSlice(std.json.Value, alloc, last_line, .{}) catch break :blk false;
+        const parsed = std.json.parseFromSlice(std.json.Value, alloc, last_line, .{}) catch break :blk false;
+        defer parsed.deinit();
         break :blk true;
     };
     if (ok) return; // intact — nothing to truncate

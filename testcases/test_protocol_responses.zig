@@ -147,7 +147,7 @@ test "responses buildRequestBody nests image blocks inside a message item" {
     try std.testing.expect(std.mem.indexOf(u8, body, "},{\"type\":\"input_image\"") == null);
 }
 
-test "responses buildRequestBody emits native multimodal array inside function_call_output" {
+test "responses buildRequestBody emits string function_call_output then user message input_image for tool_result images" {
     const alloc = std.testing.allocator;
     const prof = provider.getProfile("openai");
 
@@ -181,15 +181,12 @@ test "responses buildRequestBody emits native multimodal array inside function_c
     try std.testing.expect(std.mem.indexOf(
         u8,
         body,
-        "\"input\":[{\"type\":\"function_call_output\",\"call_id\":\"call-img\",\"output\":[" ++
-            "{\"type\":\"input_text\",\"text\":\"Image file: /tmp/a.png (image/png, 1x1, 33 bytes)\"}," ++
-            "{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64,iVBORw0KGgo=\"}" ++
-            "]}]",
+        "\"input\":[{\"type\":\"function_call_output\",\"call_id\":\"call-img\",\"output\":\"Image file: /tmp/a.png (image/png, 1x1, 33 bytes)\"}," ++
+            "{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64,iVBORw0KGgo=\"}]}]",
     ) != null);
-    // Must not emit a synthetic follow-up user message item.
-    try std.testing.expect(std.mem.indexOf(u8, body, "{\"type\":\"message\",\"role\":\"user\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"output\":[") == null);
 
-    // Image-only tool result omits input_text.
+    // Image-only tool result emits empty string output followed by user message input_image.
     const msgs_no_text = [_]proto.Message{.{
         .role = .user,
         .content = &.{
@@ -217,11 +214,53 @@ test "responses buildRequestBody emits native multimodal array inside function_c
     try std.testing.expect(std.mem.indexOf(
         u8,
         body2,
-        "\"input\":[{\"type\":\"function_call_output\",\"call_id\":\"call-img-only\",\"output\":[" ++
+        "\"input\":[{\"type\":\"function_call_output\",\"call_id\":\"call-img-only\",\"output\":\"\"}," ++
+            "{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64,iVBORw0KGgo=\"}]}]",
+    ) != null);
+    try std.testing.expect(std.mem.indexOf(u8, body2, "\"output\":[") == null);
+
+    // Combined message: 2 tool_result blocks (one with image, one text-only) + 1 top-level image.
+    const imgs_b = [_]proto.ImageBlock{.{ .data = "R0lGODlh", .media_type = "image/gif" }};
+    const msgs_combined = [_]proto.Message{.{
+        .role = .user,
+        .content = &.{
+            .{ .tool_result = .{
+                .tool_use_id = "call-1",
+                .content = "first image",
+                .is_error = false,
+                .images = &imgs_b,
+            } },
+            .{ .tool_result = .{
+                .tool_use_id = "call-2",
+                .content = "text only",
+                .is_error = false,
+            } },
+            .{ .image = .{ .data = "iVBORw0KGgo=", .media_type = "image/png" } },
+        },
+    }};
+    const body3 = try protocols.responses.buildRequestBody(
+        alloc,
+        prof,
+        "deepseek-flash",
+        4096,
+        false,
+        "high",
+        null,
+        "",
+        &msgs_combined,
+        &.{},
+    );
+    defer alloc.free(body3);
+    try std.testing.expect(std.mem.indexOf(
+        u8,
+        body3,
+        "\"input\":[{\"type\":\"function_call_output\",\"call_id\":\"call-1\",\"output\":\"first image\"}," ++
+            "{\"type\":\"function_call_output\",\"call_id\":\"call-2\",\"output\":\"text only\"}," ++
+            "{\"type\":\"message\",\"role\":\"user\",\"content\":[" ++
+            "{\"type\":\"input_image\",\"image_url\":\"data:image/gif;base64,R0lGODlh\"}," ++
             "{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64,iVBORw0KGgo=\"}" ++
             "]}]",
     ) != null);
-    try std.testing.expect(std.mem.indexOf(u8, body2, "input_text") == null);
 }
 
 test "responses processLine parses usage on response.completed (G1)" {

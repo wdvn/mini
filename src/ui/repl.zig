@@ -117,16 +117,40 @@ fn runAgentTurn(
 
     const end_ms = utils.milliTimestamp();
     const duration = if (end_ms >= start_ms) @as(u64, @intCast(end_ms - start_ms)) else 0;
-    const ctx_tokens = agent.token_estimator.estimateMessages(agent.history.messages());
+    const ctx_tokens = if (agent.last_measured_input_tokens > 0)
+        @as(usize, @intCast(agent.last_measured_input_tokens))
+    else
+        agent.token_estimator.estimateMessages(agent.history.messages());
 
     renderer.finishTurn(.{
-        .prompt_tokens = agent.token_estimator.estimate(clean_text),
-        .completion_tokens = agent.last_turn_completion_tokens,
+        .prompt_tokens = if (agent.last_turn_prompt_tokens > 0) agent.last_turn_prompt_tokens else agent.token_estimator.estimate(clean_text),
+        .completion_tokens = if (agent.last_turn_measured_completion_tokens > 0) agent.last_turn_measured_completion_tokens else agent.last_turn_completion_tokens,
         .context_tokens = ctx_tokens,
         .max_context_tokens = agent.config.context_window,
         .duration_ms = duration,
         .acts_count = if (agent.last_turn_acts > 0) agent.last_turn_acts else 1,
     });
+}
+
+/// Format a bounded, UTF-8-safe preview of a restored tool result block.
+pub fn formatRestoredToolResultPreview(buf: *[256]u8, tr: proto.ToolResultBlock) []const u8 {
+    // PSEUDOCODE:
+    // 1. Choose clean prefix ("[tool error] " vs "[tool result] ").
+    // 2. Truncate content to <=180 bytes at a valid UTF-8 codepoint boundary.
+    // 3. Append "..." when truncated and " [N image(s)]" when multimodal images exist.
+    const prefix = if (tr.is_error) "[tool error] " else "[tool result] ";
+    const max_preview: usize = 180;
+    const is_truncated = tr.content.len > max_preview;
+    var preview_len: usize = @min(tr.content.len, max_preview);
+    while (is_truncated and preview_len > 0 and (tr.content[preview_len] & 0xC0) == 0x80) {
+        preview_len -= 1;
+    }
+    const preview = tr.content[0..preview_len];
+    const ellipsis = if (is_truncated) "..." else "";
+    if (tr.images.len > 0) {
+        return std.fmt.bufPrint(buf, "{s}{s}{s} [{d} image(s)]", .{ prefix, preview, ellipsis, tr.images.len }) catch prefix;
+    }
+    return std.fmt.bufPrint(buf, "{s}{s}{s}", .{ prefix, preview, ellipsis }) catch prefix;
 }
 
 /// Render the current agent history to the terminal (used for --resume display).
@@ -171,13 +195,8 @@ pub fn renderRestoredHistory(io: std.Io, agent: *agent_mod.AgentLoop) void {
                     term.writeStdout(label);
                 },
                 .tool_result => |tr| {
-                    var buf: [512]u8 = undefined;
-                    const label = if (tr.is_error)
-                        std.fmt.bufPrint(&buf, "[error] {s}", .{tr.content}) catch "[error]"
-                    else
-                        std.fmt.bufPrint(&buf, "] {s}", .{tr.content}) catch "]";
-                    term.writeStdout("[");
-                    term.writeStdout(label);
+                    var buf: [256]u8 = undefined;
+                    term.writeStdout(formatRestoredToolResultPreview(&buf, tr));
                 },
             }
         }
@@ -990,4 +1009,22 @@ pub fn beginAct(act_id: usize) void {
             renderer.startWaiting();
         }
     }
+}
+
+test "formatRestoredToolResultPreview avoids double brackets and respects UTF-8 bounds" {
+    var buf: [256]u8 = undefined;
+    const long_text = "x" ** 600;
+    const p1 = formatRestoredToolResultPreview(&buf, .{ .tool_use_id = "c1", .content = long_text, .is_error = false });
+    try std.testing.expect(std.mem.startsWith(u8, p1, "[tool result] "));
+    try std.testing.expect(std.mem.endsWith(u8, p1, "..."));
+    try std.testing.expect(std.mem.indexOf(u8, p1, "[][]") == null);
+
+    const imgs = [_]proto.ImageBlock{.{ .data = "AAAA", .media_type = "image/png" }};
+    const p2 = formatRestoredToolResultPreview(&buf, .{ .tool_use_id = "c2", .content = "boom", .is_error = true, .images = &imgs });
+    try std.testing.expectEqualStrings("[tool error] boom [1 image(s)]", p2);
+    try std.testing.expect(std.mem.indexOf(u8, p2, "[[") == null);
+
+    const utf8_text = "a" ** 179 ++ "ế" ++ "zzz";
+    const p3 = formatRestoredToolResultPreview(&buf, .{ .tool_use_id = "c3", .content = utf8_text, .is_error = false });
+    try std.testing.expect(std.unicode.utf8ValidateSlice(p3));
 }

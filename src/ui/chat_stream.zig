@@ -635,9 +635,14 @@ pub const TurnRenderer = struct {
 
     /// Perform smooth in-place countdown on a single line (with Braille spinner and realtime countdown).
     /// Checks signals.isInterrupted() to exit immediately on Ctrl+C.
-    pub fn waitRetryCountdown(self: *TurnRenderer, io: std.Io, backoff_s: u64, attempt: usize, max_attempts: usize) !void {
+    pub fn waitRetryCountdownLabeled(self: *TurnRenderer, io: std.Io, backoff_s: u64, attempt: usize, max_attempts: usize, reason: []const u8) !void {
+        // PSEUDOCODE:
+        // 1. Clamp displayed max to >= attempt so UI never shows impossible ratios like 3/1.
+        // 2. Render labeled countdown (`reason`) for non-TTY and TTY modes.
+        // 3. After sleep, show next request attempt ordinal (`attempt + 1 / display_max + 1`).
+        const display_max = @max(attempt, max_attempts);
         if (!term.isStdoutTty()) {
-            main.stderrPrint("[agent] ⚠ Rate limit / 503 (attempt {d}/{d})! Retrying in {d}s...\n", .{ attempt, max_attempts, backoff_s });
+            main.stderrPrint("[agent] ⚠ {s} (retry {d}/{d})! Retrying in {d}s...\n", .{ reason, attempt, display_max, backoff_s });
             std.Io.sleep(io, std.Io.Duration.fromSeconds(@intCast(backoff_s)), .awake) catch {};
             return;
         }
@@ -660,8 +665,8 @@ pub const TurnRenderer = struct {
 
             const frame = s.nextFrame();
             var buf: [256]u8 = undefined;
-            const line = std.fmt.bufPrint(&buf, " \x1b[33m{s}\x1b[0m \x1b[1;33m[agent]\x1b[0m \x1b[33m⚠ Rate limit / 503 (attempt {d}/{d})! Retrying in {d}s... \x1b[90m(Ctrl+C to cancel)\x1b[0m", .{
-                frame, attempt, max_attempts, remaining_s,
+            const line = std.fmt.bufPrint(&buf, " \x1b[33m{s}\x1b[0m \x1b[1;33m[agent]\x1b[0m \x1b[33m⚠ {s} (retry {d}/{d})! Retrying in {d}s... \x1b[90m(Ctrl+C to cancel)\x1b[0m", .{
+                frame, reason, attempt, display_max, remaining_s,
             }) catch "";
             if (line.len > 0) self.renderInplaceLine(line);
 
@@ -670,9 +675,13 @@ pub const TurnRenderer = struct {
 
         var retry_buf: [256]u8 = undefined;
         const retry_line = std.fmt.bufPrint(&retry_buf, " \x1b[36m{s}\x1b[0m \x1b[90m[agent] Retrying backend connection (attempt {d}/{d})...\x1b[0m", .{
-            s.nextFrame(), attempt + 1, max_attempts,
+            s.nextFrame(), attempt + 1, display_max + 1,
         }) catch "";
         if (retry_line.len > 0) self.renderInplaceLine(retry_line);
+    }
+
+    pub fn waitRetryCountdown(self: *TurnRenderer, io: std.Io, backoff_s: u64, attempt: usize, max_attempts: usize) !void {
+        try self.waitRetryCountdownLabeled(io, backoff_s, attempt, max_attempts, "Rate limit / 503");
     }
 
     /// Write string to terminal and update newline state.

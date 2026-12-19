@@ -220,29 +220,33 @@ pub const Client = struct {
         return false;
     }
 
-    /// Pure helper mapping reasoning effort / thinking budget to stream idle timeout (seconds).
+    /// Pure helper mapping reasoning effort / thinking budget to base stream idle timeout (seconds).
     pub fn idleTimeoutForReasoning(effort: ?[]const u8, budget: ?u32) u32 {
         // PSEUDOCODE:
-        // 1. Prefer explicit reasoning effort tier so Responses API / deep models
-        //    get adequate silent-reasoning headroom.
-        // 2. Otherwise fall back to thinking budget (>= 4096 -> 60s, fixes off-by-one).
-        // 3. Default to 45s when neither is configured.
+        // 1. Keep floor at >=90s so normal proxy/free-tier TTFT (35-60s) is never self-aborted.
+        // 2. Give higher reasoning tiers additional silent-thinking headroom (120-180s).
         if (effort) |eff| {
-            if (std.mem.eql(u8, eff, "max")) return 120;
-            if (std.mem.eql(u8, eff, "xhigh")) return 90;
-            if (std.mem.eql(u8, eff, "high")) return 60;
-            if (std.mem.eql(u8, eff, "medium")) return 45;
-            if (std.mem.eql(u8, eff, "low") or std.mem.eql(u8, eff, "minimal") or std.mem.eql(u8, eff, "none")) return 30;
+            if (std.mem.eql(u8, eff, "max")) return 180;
+            if (std.mem.eql(u8, eff, "xhigh")) return 150;
+            if (std.mem.eql(u8, eff, "high")) return 120;
+            if (std.mem.eql(u8, eff, "medium")) return 90;
+            if (std.mem.eql(u8, eff, "low") or std.mem.eql(u8, eff, "minimal") or std.mem.eql(u8, eff, "none")) return 90;
         }
         if (budget) |b| {
-            if (b >= 8192) return 120;
-            if (b >= 4096) return 60;
-            if (b <= 1024) return 30;
+            if (b >= 8192) return 180;
+            if (b >= 4096) return 120;
+            return 90;
         }
-        return 45;
+        return 90;
     }
 
-    pub fn effectiveIdleTimeout(self: *const Client) u32 {
+    /// Compute effective stream idle timeout (seconds), scaling with request body size
+    /// to accommodate long-context prefill while respecting env overrides.
+    pub fn effectiveIdleTimeoutForBody(self: *const Client, body_len: usize) u32 {
+        // PSEUDOCODE:
+        // 1. Return 0 if watchdog explicitly disabled via MINI_STREAM_WATCHDOG_ENABLED.
+        // 2. Honour explicit MINI_STREAM_IDLE_TIMEOUT override verbatim.
+        // 3. Otherwise add +30s per 200KB of body (capped at +180s) to base tier timeout.
         if (utils.getEnvSlice("MINI_STREAM_WATCHDOG_ENABLED")) |s| {
             const v = std.mem.trim(u8, s, " \t");
             if (std.mem.eql(u8, v, "0") or std.mem.eql(u8, v, "false") or std.mem.eql(u8, v, "off")) return 0;
@@ -250,7 +254,14 @@ pub const Client = struct {
         if (utils.getEnvSlice("MINI_STREAM_IDLE_TIMEOUT")) |s| {
             return std.fmt.parseInt(u32, std.mem.trim(u8, s, " \t"), 10) catch 0;
         }
-        return idleTimeoutForReasoning(self.active_reasoning_effort, self.active_thinking_budget);
+        const base = idleTimeoutForReasoning(self.active_reasoning_effort, self.active_thinking_budget);
+        const extra_u64 = (body_len / (200 * 1024)) * 30;
+        const extra: u32 = @intCast(@min(@as(u64, 180), extra_u64));
+        return base + extra;
+    }
+
+    pub fn effectiveIdleTimeout(self: *const Client) u32 {
+        return self.effectiveIdleTimeoutForBody(0);
     }
 
     fn effectiveStreamTotalTimeout(self: *const Client) u32 {
@@ -428,6 +439,7 @@ pub const Client = struct {
             var deadline_exceeded = false;
             var stream_http_code: u32 = 0;
             const total_timeout_secs = self.effectiveStreamTotalTimeout();
+            const idle_timeout_secs = self.effectiveIdleTimeoutForBody(body.len);
             const req_http_code = blk: {
                 if (active_protocol == .messages) {
                     const headers = [_][]const u8{ auth_hdr, "anthropic-version: " ++ protocols.messages.ANTHROPIC_VERSION, "Content-Type: application/json" };
@@ -436,7 +448,7 @@ pub const Client = struct {
                         .headers = &headers,
                         .body = body,
                         .timeout_secs = total_timeout_secs,
-                        .idle_timeout_secs = self.effectiveIdleTimeout(),
+                        .idle_timeout_secs = idle_timeout_secs,
                         .out_idle_aborted = &idle_aborted,
                         .out_deadline_exceeded = &deadline_exceeded,
                         .out_http_code = &stream_http_code,
@@ -451,7 +463,7 @@ pub const Client = struct {
                         .headers = &headers,
                         .body = body,
                         .timeout_secs = total_timeout_secs,
-                        .idle_timeout_secs = self.effectiveIdleTimeout(),
+                        .idle_timeout_secs = idle_timeout_secs,
                         .out_idle_aborted = &idle_aborted,
                         .out_deadline_exceeded = &deadline_exceeded,
                         .out_http_code = &stream_http_code,
@@ -486,7 +498,27 @@ pub const Client = struct {
             }
 
             if (ctx.takeRawDebugSnippet()) |snippet| {
-                ctx.response.raw_debug_info = snippet;
+                if (idle_aborted or deadline_exceeded) {
+                    const header = if (deadline_exceeded)
+                        try std.fmt.allocPrint(self.alloc, "[stream_aborted: wall-clock deadline {d}s, body {d}B]\n", .{ total_timeout_secs, body.len })
+                    else
+                        try std.fmt.allocPrint(self.alloc, "[stream_aborted: idle timeout {d}s, body {d}B]\n", .{ idle_timeout_secs, body.len });
+                    defer self.alloc.free(header);
+                    const combined = std.mem.concat(self.alloc, u8, &.{ header, snippet }) catch null;
+                    if (combined) |c| {
+                        self.alloc.free(snippet);
+                        ctx.response.raw_debug_info = c;
+                    } else {
+                        ctx.response.raw_debug_info = snippet;
+                    }
+                } else {
+                    ctx.response.raw_debug_info = snippet;
+                }
+            } else if (idle_aborted or deadline_exceeded) {
+                ctx.response.raw_debug_info = if (deadline_exceeded)
+                    std.fmt.allocPrint(self.alloc, "[stream_aborted: wall-clock deadline {d}s, body {d}B]\n", .{ total_timeout_secs, body.len }) catch null
+                else
+                    std.fmt.allocPrint(self.alloc, "[stream_aborted: idle timeout {d}s, body {d}B]\n", .{ idle_timeout_secs, body.len }) catch null;
             }
 
             // Transfer ownership of response to caller
@@ -500,13 +532,21 @@ pub const Client = struct {
 };
 
 test "adaptive idleTimeoutForReasoning handles effort tiers and budget boundary" {
-    try std.testing.expectEqual(@as(u32, 120), Client.idleTimeoutForReasoning("max", 4096));
-    try std.testing.expectEqual(@as(u32, 90), Client.idleTimeoutForReasoning("xhigh", 4096));
-    try std.testing.expectEqual(@as(u32, 60), Client.idleTimeoutForReasoning("high", 4096));
-    try std.testing.expectEqual(@as(u32, 45), Client.idleTimeoutForReasoning("medium", 2048));
-    try std.testing.expectEqual(@as(u32, 30), Client.idleTimeoutForReasoning("low", 1024));
-    try std.testing.expectEqual(@as(u32, 60), Client.idleTimeoutForReasoning(null, 4096));
-    try std.testing.expectEqual(@as(u32, 120), Client.idleTimeoutForReasoning(null, 8192));
-    try std.testing.expectEqual(@as(u32, 30), Client.idleTimeoutForReasoning(null, 1024));
-    try std.testing.expectEqual(@as(u32, 45), Client.idleTimeoutForReasoning(null, null));
+    try std.testing.expectEqual(@as(u32, 180), Client.idleTimeoutForReasoning("max", 4096));
+    try std.testing.expectEqual(@as(u32, 150), Client.idleTimeoutForReasoning("xhigh", 4096));
+    try std.testing.expectEqual(@as(u32, 120), Client.idleTimeoutForReasoning("high", 4096));
+    try std.testing.expectEqual(@as(u32, 90), Client.idleTimeoutForReasoning("medium", 2048));
+    try std.testing.expectEqual(@as(u32, 90), Client.idleTimeoutForReasoning("low", 1024));
+    try std.testing.expectEqual(@as(u32, 120), Client.idleTimeoutForReasoning(null, 4096));
+    try std.testing.expectEqual(@as(u32, 180), Client.idleTimeoutForReasoning(null, 8192));
+    try std.testing.expectEqual(@as(u32, 90), Client.idleTimeoutForReasoning(null, 1024));
+    try std.testing.expectEqual(@as(u32, 90), Client.idleTimeoutForReasoning(null, null));
+}
+
+test "adaptive effectiveIdleTimeoutForBody scales with body size up to +180s cap" {
+    var c = Client.init(std.testing.allocator, "https://example.com/v1", "", "Authorization", "m", 4096, .responses);
+    c.setReasoningEffort("low");
+    try std.testing.expectEqual(@as(u32, 90), c.effectiveIdleTimeoutForBody(0));
+    try std.testing.expectEqual(@as(u32, 150), c.effectiveIdleTimeoutForBody(400 * 1024));
+    try std.testing.expectEqual(@as(u32, 270), c.effectiveIdleTimeoutForBody(2 * 1024 * 1024));
 }

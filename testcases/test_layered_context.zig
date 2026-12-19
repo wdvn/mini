@@ -381,6 +381,47 @@ test "issue #117: breaker OPEN pauses Layer 3 and fallback ladder frees context 
     try testing.expectEqual(@as(usize, 8_000), agent.history.msgs.items[6].content[0].tool_result.content.len);
 }
 
+test "regression: AgentLoop.runMicroCompact offloads oversized result via Writer without segfault" {
+    const alloc = testing.allocator;
+    const io = testing.io;
+    defer std.Io.Dir.cwd().deleteTree(io, "/tmp/test_mini_offload") catch {};
+
+    var cfg: config_mod.Config = undefined;
+    cfg.micro_compact_enabled = true;
+    cfg.micro_compact_tool_result_threshold = 4_000;
+    cfg.micro_compact_min_age_turns = 3;
+    cfg.system_prompt = "sys";
+
+    var agent: agent_mod.AgentLoop = undefined;
+    agent.alloc = alloc;
+    agent.io = io;
+    agent.config = &cfg;
+    agent.history = history_mod.History.init(alloc);
+    defer agent.history.deinit();
+    agent.token_estimator = mini.tokens_mod.TokenEstimator.init(alloc);
+    defer agent.token_estimator.deinit();
+    agent.journal = null;
+    agent.task_mgr = null;
+    agent.micro_compact_shrunk = 0;
+    agent.micro_compact_tokens_freed = 0;
+
+    // Single user turn + 48KB file_read output (no pre-existing offload path -> exercises Writer.write)
+    // followed by 12 assistant acts so act-age & 12k-token batch gate both trigger.
+    try agent.history.addUser("long single-turn task");
+    try appendToolPair(&agent.history, alloc, "call_mc_segfault", "file_read", 48_000);
+    var i: usize = 0;
+    while (i < 12) : (i += 1) {
+        try agent.history.addAssistantText("next act");
+    }
+
+    agent.runMicroCompact(13);
+
+    try testing.expectEqual(@as(usize, 1), agent.micro_compact_shrunk);
+    try testing.expect(agent.micro_compact_tokens_freed >= 12_000);
+    const shrunk_text = agent.history.msgs.items[2].content[0].tool_result.content;
+    try testing.expect(std.mem.indexOf(u8, shrunk_text, "mc_file_read_call_mc_segfault_") != null);
+}
+
 test {
     _ = mini.history_mod.clearing;
     _ = mini.history_mod.compaction;

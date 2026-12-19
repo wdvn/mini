@@ -2415,8 +2415,7 @@ pub const AgentLoop = struct {
         min_batch_tokens: u64,
     ) u64 {
         const mc = history_mod.microcompact;
-        const WriterCtx = struct {
-            agent: *AgentLoop,
+        const Writer = struct {
             fn write(ctx: *anyopaque, tool_name: []const u8, tool_use_id: []const u8, content: []const u8) ?[]u8 {
                 const a: *AgentLoop = @ptrCast(@alignCast(ctx));
                 const name = std.fmt.allocPrint(a.alloc, "mc_{s}_{s}_{d}.txt", .{ tool_name, tool_use_id, utils.milliTimestamp() }) catch return null;
@@ -2424,7 +2423,6 @@ pub const AgentLoop = struct {
                 return offload_mod.writeOffload(a.alloc, a.io, name, content);
             }
         };
-        var wctx = WriterCtx{ .agent = self };
         const report = mc.shrinkOversizedToolResultsWithOffload(&self.history, .{
             .enabled = true,
             .tool_result_threshold = threshold,
@@ -2436,7 +2434,7 @@ pub const AgentLoop = struct {
                 const e: *tokens_mod.TokenEstimator = @ptrCast(@alignCast(ctx));
                 return @intCast(e.estimate(text));
             }
-        }.f }, .{ .ctx = @ptrCast(&wctx), .f = WriterCtx.write });
+        }.f }, .{ .ctx = @ptrCast(self), .f = Writer.write });
 
         if (report.shrunk == 0) return 0;
 

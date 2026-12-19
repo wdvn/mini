@@ -43,6 +43,7 @@ test "responses buildRequestBody formats OpenAI Responses API input and tool sch
     // Verify Responses API JSON format
     try std.testing.expect(std.mem.indexOf(u8, body, "\"model\":\"gpt-5.6-terra\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "\"stream\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"max_output_tokens\":4096") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "\"reasoning\":{\"effort\":\"high\"}") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "\"instructions\":\"Instructions\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "\"tools\":[{\"type\":\"function\",\"name\":\"mini_search\"") != null);
@@ -189,4 +190,58 @@ test "responses terminal event without usage leaves usage zeroed" {
     try std.testing.expectEqual(true, ctx.terminal_event_received);
     try std.testing.expectEqual(@as(u64, 0), ctx.response.usage.prompt_tokens);
     try std.testing.expectEqual(@as(u64, 0), ctx.response.usage.total_tokens);
+}
+
+test "responses processLine parses response.reasoning_summary_text.delta" {
+    const alloc = std.testing.allocator;
+    var ctx = protocols.StreamCtx.init(alloc);
+    defer ctx.deinit();
+
+    try protocols.responses.processLine(&ctx, "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"Thinking step 1.\"}");
+    try protocols.responses.processLine(&ctx, "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}");
+
+    try std.testing.expectEqual(@as(usize, 1), ctx.response.content.items.len);
+    const block = ctx.response.content.items[0];
+    try std.testing.expect(block == .thinking);
+    try std.testing.expectEqualStrings("Thinking step 1.", block.thinking.thinking);
+}
+
+test "responses processLine handles response.failed with error message" {
+    const alloc = std.testing.allocator;
+    var ctx = protocols.StreamCtx.init(alloc);
+    defer ctx.deinit();
+
+    const line = "data: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"message\":\"upstream failure\"}}}";
+    ctx.recordRawChunk(line);
+    try protocols.responses.processLine(&ctx, line);
+
+    try std.testing.expectEqual(true, ctx.terminal_event_received);
+    try std.testing.expectEqual(proto.StopReason.provider_error, ctx.response.stop_reason);
+    try std.testing.expectEqual(proto.GenerationStop.provider_error, ctx.response.getGenerationStop());
+    const snap = ctx.takeRawDebugSnippet() orelse return error.TestUnexpectedResult;
+    defer alloc.free(snap);
+    try std.testing.expect(std.mem.indexOf(u8, snap, "upstream failure") != null);
+}
+
+test "responses processLine handles response.incomplete max_output_tokens and content_filter" {
+    const alloc = std.testing.allocator;
+
+    {
+        var ctx = protocols.StreamCtx.init(alloc);
+        defer ctx.deinit();
+        try protocols.responses.processLine(&ctx, "data: {\"type\":\"response.incomplete\",\"response\":{\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"usage\":{\"input_tokens\":100,\"output_tokens\":200,\"total_tokens\":300}}}");
+        try std.testing.expectEqual(true, ctx.terminal_event_received);
+        try std.testing.expectEqual(proto.StopReason.max_tokens, ctx.response.stop_reason);
+        try std.testing.expectEqual(proto.GenerationStop.max_tokens, ctx.response.getGenerationStop());
+        try std.testing.expectEqual(@as(u64, 300), ctx.response.usage.total_tokens);
+    }
+
+    {
+        var ctx = protocols.StreamCtx.init(alloc);
+        defer ctx.deinit();
+        try protocols.responses.processLine(&ctx, "data: {\"type\":\"response.incomplete\",\"response\":{\"incomplete_details\":{\"reason\":\"content_filter\"}}}");
+        try std.testing.expectEqual(true, ctx.terminal_event_received);
+        try std.testing.expectEqual(proto.StopReason.content_filter, ctx.response.stop_reason);
+        try std.testing.expectEqual(proto.GenerationStop.content_filter, ctx.response.getGenerationStop());
+    }
 }

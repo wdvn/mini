@@ -72,12 +72,18 @@ pub const StreamCtx = struct {
     think_accum_init: bool = false,
     raw_accum: std.ArrayListUnmanaged(u8) = .empty,
     raw_accum_init: bool = false,
+    raw_tail_ring: [RAW_TAIL_CAP]u8 = undefined,
+    raw_tail_pos: usize = 0,
+    raw_total_bytes: usize = 0,
+    sse_error_json: ?[]u8 = null,
     event_type: [64]u8 = undefined,
     event_type_len: usize = 0,
     finish_reason_received: bool = false,
     terminal_event_received: bool = false,
     terminal_event_kind: TerminalEventKind = .none,
     tool_calls_finalized: bool = false,
+
+    pub const RAW_TAIL_CAP: usize = 1024;
 
     pub fn init(alloc: std.mem.Allocator) StreamCtx {
         return .{
@@ -110,6 +116,150 @@ pub const StreamCtx = struct {
             self.raw_accum.deinit(self.alloc);
             self.raw_accum_init = false;
         }
+        if (self.sse_error_json) |e| {
+            self.alloc.free(e);
+            self.sse_error_json = null;
+        }
+    }
+
+    /// Capture an in-stream SSE error message as canonical `{"error":{"message":"..."}}`
+    /// so `journal.extractServerError()` surfaces it even when the stream exceeded 2048B.
+    pub fn setSseError(self: *StreamCtx, message: []const u8) void {
+        // PSEUDOCODE:
+        // 1. Free any prior captured error JSON.
+        // 2. Cap message at 384 bytes on a UTF-8 boundary.
+        // 3. JSON-escape and store as {"error":{"message":"..."}}.
+        if (self.sse_error_json) |old| {
+            self.alloc.free(old);
+            self.sse_error_json = null;
+        }
+        const trimmed = std.mem.trim(u8, message, " \t\r\n");
+        if (trimmed.len == 0) return;
+        var cap_len: usize = @min(trimmed.len, 384);
+        var back: usize = 0;
+        while (cap_len > 0 and cap_len < trimmed.len and (trimmed[cap_len] & 0xC0) == 0x80 and back < 3) : (back += 1) {
+            cap_len -= 1;
+        }
+        const json_mod = @import("../../core/json.zig");
+        const escaped = json_mod.escape(self.alloc, trimmed[0..cap_len]) catch return;
+        defer self.alloc.free(escaped);
+        self.sse_error_json = std.fmt.allocPrint(
+            self.alloc,
+            "{{\"error\":{{\"message\":\"{s}\"}}}}",
+            .{escaped},
+        ) catch null;
+    }
+
+    /// Capture streaming bytes into a bounded head buffer plus a trailing ring
+    /// buffer so oversized SSE streams (e.g. Responses API `response.created`
+    /// echoing `instructions`) still retain their final events on abort/error.
+    pub fn recordRawChunk(self: *StreamCtx, chunk: []const u8) void {
+        // PSEUDOCODE:
+        // 1. Lazily initialize head buffer and copy up to MAX_RESPONSE_SNIPPET_LEN bytes.
+        // 2. Always feed chunk bytes into the circular tail ring buffer.
+        // 3. Track total bytes seen to decide verbatim vs head+tail formatting.
+        if (chunk.len == 0) return;
+        if (!self.raw_accum_init) {
+            self.raw_accum = .empty;
+            self.raw_accum_init = true;
+        }
+        const remaining = proto.MAX_RESPONSE_SNIPPET_LEN - @min(self.raw_accum.items.len, proto.MAX_RESPONSE_SNIPPET_LEN);
+        if (remaining > 0) {
+            self.raw_accum.appendSlice(self.alloc, chunk[0..@min(chunk.len, remaining)]) catch {};
+        }
+        for (chunk) |b| {
+            self.raw_tail_ring[self.raw_tail_pos] = b;
+            self.raw_tail_pos = (self.raw_tail_pos + 1) % RAW_TAIL_CAP;
+        }
+        self.raw_total_bytes += chunk.len;
+    }
+
+    /// Extract captured diagnostic snippet (caller owns returned slice).
+    /// Always guaranteed `<= MAX_RESPONSE_SNIPPET_LEN` so journal.zig never
+    /// clips off the trailing SSE event.
+    pub fn takeRawDebugSnippet(self: *StreamCtx) ?[]u8 {
+        // PSEUDOCODE:
+        // 1. If nothing captured and no sse_error_json, return null.
+        // 2. Linearize tail ring (UTF-8 safe).
+        // 3. If sse_error_json is present:
+        //    - return raw_accum verbatim when small and already contains "error",
+        //    - otherwise lead with sse_error_json + omitted marker + bounded tail.
+        // 4. For normal small payloads, return raw_accum verbatim.
+        // 5. For oversized payloads, compute marker first, keep tail_slice, and
+        //    fit head strictly within MAX_RESPONSE_SNIPPET_LEN - marker.len - tail.len.
+        const has_raw = self.raw_accum_init and self.raw_accum.items.len > 0;
+        if (!has_raw and self.sse_error_json == null) return null;
+        if (!has_raw) {
+            const err_json = self.sse_error_json.?;
+            self.sse_error_json = null;
+            return err_json;
+        }
+        if (self.sse_error_json) |err_json| {
+            if (self.raw_total_bytes <= proto.MAX_RESPONSE_SNIPPET_LEN and
+                std.mem.indexOf(u8, self.raw_accum.items, "\"error\"") != null)
+            {
+                return self.raw_accum.toOwnedSlice(self.alloc) catch null;
+            }
+            if (self.raw_total_bytes <= RAW_TAIL_CAP) {
+                var tail_len = self.raw_accum.items.len;
+                const avail = proto.MAX_RESPONSE_SNIPPET_LEN -| err_json.len;
+                const sep = "\n";
+                if (avail <= sep.len) {
+                    return self.alloc.dupe(u8, err_json[0..@min(err_json.len, proto.MAX_RESPONSE_SNIPPET_LEN)]) catch null;
+                }
+                const max_tail = avail - sep.len;
+                if (tail_len > max_tail) tail_len = max_tail;
+                return std.fmt.allocPrint(self.alloc, "{s}\n{s}", .{ err_json, self.raw_accum.items[self.raw_accum.items.len - tail_len ..] }) catch null;
+            }
+            var tail_buf: [RAW_TAIL_CAP]u8 = undefined;
+            const first_len = RAW_TAIL_CAP - self.raw_tail_pos;
+            @memcpy(tail_buf[0..first_len], self.raw_tail_ring[self.raw_tail_pos..RAW_TAIL_CAP]);
+            if (self.raw_tail_pos > 0) {
+                @memcpy(tail_buf[first_len..RAW_TAIL_CAP], self.raw_tail_ring[0..self.raw_tail_pos]);
+            }
+            var marker_buf: [64]u8 = undefined;
+            const prelim_marker = std.fmt.bufPrint(&marker_buf, "\n[... {d} raw bytes omitted ...]\n", .{self.raw_total_bytes}) catch "\n[...]\n";
+            const max_tail = proto.MAX_RESPONSE_SNIPPET_LEN -| (err_json.len + prelim_marker.len);
+            var tail_start: usize = if (RAW_TAIL_CAP > max_tail) RAW_TAIL_CAP - max_tail else 0;
+            var fwd: usize = 0;
+            while (tail_start < RAW_TAIL_CAP and (tail_buf[tail_start] & 0xC0) == 0x80 and fwd < 3) : (fwd += 1) {
+                tail_start += 1;
+            }
+            const tail_slice = tail_buf[tail_start..RAW_TAIL_CAP];
+            const omitted = self.raw_total_bytes -| tail_slice.len;
+            const marker = std.fmt.bufPrint(&marker_buf, "\n[... {d} raw bytes omitted ...]\n", .{omitted}) catch "\n[...]\n";
+            return std.fmt.allocPrint(self.alloc, "{s}{s}{s}", .{ err_json, marker, tail_slice }) catch null;
+        }
+        if (self.raw_total_bytes <= proto.MAX_RESPONSE_SNIPPET_LEN) {
+            return self.raw_accum.toOwnedSlice(self.alloc) catch null;
+        }
+        var tail_buf: [RAW_TAIL_CAP]u8 = undefined;
+        const first_len = RAW_TAIL_CAP - self.raw_tail_pos;
+        @memcpy(tail_buf[0..first_len], self.raw_tail_ring[self.raw_tail_pos..RAW_TAIL_CAP]);
+        if (self.raw_tail_pos > 0) {
+            @memcpy(tail_buf[first_len..RAW_TAIL_CAP], self.raw_tail_ring[0..self.raw_tail_pos]);
+        }
+        var tail_skip: usize = 0;
+        while (tail_skip < RAW_TAIL_CAP and (tail_buf[tail_skip] & 0xC0) == 0x80 and tail_skip < 3) {
+            tail_skip += 1;
+        }
+        const tail_slice = tail_buf[tail_skip..RAW_TAIL_CAP];
+        var marker_buf: [64]u8 = undefined;
+        const prelim_marker = std.fmt.bufPrint(&marker_buf, "\n[... {d} raw bytes omitted ...]\n", .{self.raw_total_bytes}) catch "\n[...]\n";
+        const max_head = proto.MAX_RESPONSE_SNIPPET_LEN -| (prelim_marker.len + tail_slice.len);
+        var head_end = @min(self.raw_accum.items.len, max_head);
+        var back_steps: usize = 0;
+        while (head_end > 0 and head_end < self.raw_accum.items.len and (self.raw_accum.items[head_end] & 0xC0) == 0x80 and back_steps < 3) : (back_steps += 1) {
+            head_end -= 1;
+        }
+        const kept = head_end + tail_slice.len;
+        const omitted = if (self.raw_total_bytes > kept) self.raw_total_bytes - kept else 0;
+        const marker = std.fmt.bufPrint(&marker_buf, "\n[... {d} raw bytes omitted ...]\n", .{omitted}) catch "\n[...]\n";
+        return std.fmt.allocPrint(
+            self.alloc,
+            "{s}{s}{s}",
+            .{ self.raw_accum.items[0..head_end], marker, tail_slice },
+        ) catch null;
     }
 
     pub fn emitNormalized(self: *StreamCtx, text: []const u8, thinking: bool) !void {
@@ -349,4 +499,60 @@ pub fn sanitizeToolName(raw: []const u8) ?[]const u8 {
         if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-') return null;
     }
     return name;
+}
+
+test "StreamCtx raw debug snippet keeps small payload verbatim and oversized payload head+tail" {
+    const alloc = std.testing.allocator;
+
+    // Small payload stays verbatim.
+    {
+        var ctx = StreamCtx.init(alloc);
+        defer ctx.deinit();
+        const small = "{\"error\":\"bad request\"}";
+        ctx.recordRawChunk(small);
+        const snap = ctx.takeRawDebugSnippet() orelse return error.TestUnexpectedResult;
+        defer alloc.free(snap);
+        try std.testing.expectEqualStrings(small, snap);
+    }
+
+    // Oversized SSE payload with UTF-8 retains head and final tail event.
+    {
+        var ctx = StreamCtx.init(alloc);
+        defer ctx.deinit();
+        ctx.recordRawChunk("event: response.created\ndata: ");
+        var i: usize = 0;
+        while (i < 300) : (i += 1) {
+            ctx.recordRawChunk("tiếng Việt echo ");
+        }
+        const tail_event = "\nevent: response.in_progress\ndata: {\"status\":\"stall_tail_marker\"}";
+        ctx.recordRawChunk(tail_event);
+
+        const snap = ctx.takeRawDebugSnippet() orelse return error.TestUnexpectedResult;
+        defer alloc.free(snap);
+        try std.testing.expect(snap.len <= proto.MAX_RESPONSE_SNIPPET_LEN);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(snap));
+        try std.testing.expect(std.mem.startsWith(u8, snap, "event: response.created\ndata: "));
+        try std.testing.expect(std.mem.indexOf(u8, snap, "raw bytes omitted") != null);
+        try std.testing.expect(std.mem.endsWith(u8, snap, "stall_tail_marker\"}"));
+    }
+
+    // Oversized SSE payload with captured SSE error surfaces error JSON + tail within 2048B.
+    {
+        var ctx = StreamCtx.init(alloc);
+        defer ctx.deinit();
+        ctx.recordRawChunk("event: response.created\ndata: ");
+        var i: usize = 0;
+        while (i < 300) : (i += 1) {
+            ctx.recordRawChunk("padding echo ");
+        }
+        ctx.recordRawChunk("\nevent: response.failed\ndata: {\"type\":\"response.failed\"}");
+        ctx.setSseError("upstream rate limit");
+
+        const snap = ctx.takeRawDebugSnippet() orelse return error.TestUnexpectedResult;
+        defer alloc.free(snap);
+        try std.testing.expect(snap.len <= proto.MAX_RESPONSE_SNIPPET_LEN);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(snap));
+        try std.testing.expect(std.mem.indexOf(u8, snap, "\"message\":\"upstream rate limit\"") != null);
+        try std.testing.expect(std.mem.endsWith(u8, snap, "{\"type\":\"response.failed\"}"));
+    }
 }

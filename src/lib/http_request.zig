@@ -187,6 +187,28 @@ fn parseJsonString(alloc: Allocator, s: []const u8, i: *usize) ![]u8 {
     return error.InvalidHeadersJson; // missing closing quote
 }
 
+fn isRelevantResponseHeader(name: []const u8) bool {
+    // PSEUDOCODE: Keep only headers useful for API debugging/pagination/rate limits;
+    // drop noisy security/CDN/CORS headers that bloat LLM context.
+    const allowlist = [_][]const u8{
+        "content-type",
+        "content-length",
+        "location",
+        "retry-after",
+        "x-ratelimit-remaining",
+        "x-ratelimit-reset",
+        "etag",
+        "last-modified",
+        "link",
+        "www-authenticate",
+        "content-disposition",
+    };
+    for (allowlist) |allowed| {
+        if (std.ascii.eqlIgnoreCase(name, allowed)) return true;
+    }
+    return false;
+}
+
 /// Format Response as text for tool protocol (status, headers, blank, body).
 /// Used by executeTool in http_request and tools needing plain text output.
 pub fn formatResponseText(alloc: Allocator, res: *const Response) ![]u8 {
@@ -205,6 +227,7 @@ pub fn formatResponseText(alloc: Allocator, res: *const Response) ![]u8 {
     try w.append(alloc, '\n');
 
     for (res.headers) |h| {
+        if (!isRelevantResponseHeader(h.name)) continue;
         try w.appendSlice(alloc, h.name);
         try w.appendSlice(alloc, ": ");
         try w.appendSlice(alloc, h.value);
@@ -887,6 +910,9 @@ pub const StreamOptions = struct {
     /// Out flag: set true when the stream hit the total wall-clock deadline
     /// (`timeout_secs`) rather than going idle (#42).
     out_deadline_exceeded: ?*bool = null,
+    /// Out param: populated with the received HTTP status code as soon as the
+    /// response head is parsed, so callers preserve e.g. 200 on stream timeout.
+    out_http_code: ?*u32 = null,
 };
 
 /// Parse list of headers in "Key: Value" format → []std.http.Header (duplicated).
@@ -1086,6 +1112,8 @@ pub fn postStream(
 
     var redirect_buffer: [4096]u8 = undefined;
     var response = try req.receiveHead(&redirect_buffer);
+    const status_code: u32 = @intFromEnum(response.head.status);
+    if (opts.out_http_code) |code_ptr| code_ptr.* = status_code;
 
     var transfer_buf: [4096]u8 = undefined;
     const r = response.reader(&transfer_buf);
@@ -1098,7 +1126,7 @@ pub fn postStream(
     const deadline_ms = calculateStreamDeadline(opts);
     try streamResponseLoop(r, watch_fd, opts, deadline_ms, response.head.content_length, on_chunk, userdata);
 
-    return @intFromEnum(response.head.status);
+    return status_code;
 }
 
 // ---------------------------------------------------------------------------
@@ -1350,6 +1378,43 @@ test "formatResponseText: 200 without truncation" {
     const text = try formatResponseText(alloc, &res);
     defer alloc.free(text);
     try testing.expectEqualStrings("HTTP 200 OK\n\nhello", text);
+}
+
+test "formatResponseText: filters noisy security/CDN headers while keeping semantic headers" {
+    const alloc = testing.allocator;
+    var res = Response{
+        .status = 200,
+        .reason = "OK",
+        .headers = &.{
+            .{ .name = "Content-Type", .value = "application/json" },
+            .{ .name = "Content-Security-Policy", .value = "default-src 'none'" },
+            .{ .name = "Access-Control-Allow-Origin", .value = "*" },
+            .{ .name = "X-GitHub-Request-Id", .value = "abc-123" },
+            .{ .name = "Strict-Transport-Security", .value = "max-age=31536000" },
+            .{ .name = "Vary", .value = "Accept-Encoding" },
+            .{ .name = "Location", .value = "https://example.com/next" },
+            .{ .name = "Retry-After", .value = "5" },
+            .{ .name = "Link", .value = "<https://api.example.com?page=2>; rel=\"next\"" },
+        },
+        .body = @constCast("{}"),
+        .total_body_bytes = 2,
+        .truncated = false,
+    };
+    defer res.deinit(alloc);
+
+    const text = try formatResponseText(alloc, &res);
+    defer alloc.free(text);
+
+    try testing.expect(std.mem.indexOf(u8, text, "Content-Type: application/json\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "Location: https://example.com/next\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "Retry-After: 5\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "Link: <https://api.example.com?page=2>; rel=\"next\"\n") != null);
+
+    try testing.expect(std.mem.indexOf(u8, text, "Content-Security-Policy") == null);
+    try testing.expect(std.mem.indexOf(u8, text, "Access-Control-Allow-Origin") == null);
+    try testing.expect(std.mem.indexOf(u8, text, "X-GitHub-Request-Id") == null);
+    try testing.expect(std.mem.indexOf(u8, text, "Strict-Transport-Security") == null);
+    try testing.expect(std.mem.indexOf(u8, text, "Vary:") == null);
 }
 
 test "Response.getHeader: case-insensitive" {

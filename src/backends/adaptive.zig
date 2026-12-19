@@ -220,7 +220,29 @@ pub const Client = struct {
         return false;
     }
 
-    fn effectiveIdleTimeout(self: *const Client) u32 {
+    /// Pure helper mapping reasoning effort / thinking budget to stream idle timeout (seconds).
+    pub fn idleTimeoutForReasoning(effort: ?[]const u8, budget: ?u32) u32 {
+        // PSEUDOCODE:
+        // 1. Prefer explicit reasoning effort tier so Responses API / deep models
+        //    get adequate silent-reasoning headroom.
+        // 2. Otherwise fall back to thinking budget (>= 4096 -> 60s, fixes off-by-one).
+        // 3. Default to 45s when neither is configured.
+        if (effort) |eff| {
+            if (std.mem.eql(u8, eff, "max")) return 120;
+            if (std.mem.eql(u8, eff, "xhigh")) return 90;
+            if (std.mem.eql(u8, eff, "high")) return 60;
+            if (std.mem.eql(u8, eff, "medium")) return 45;
+            if (std.mem.eql(u8, eff, "low") or std.mem.eql(u8, eff, "minimal") or std.mem.eql(u8, eff, "none")) return 30;
+        }
+        if (budget) |b| {
+            if (b >= 8192) return 120;
+            if (b >= 4096) return 60;
+            if (b <= 1024) return 30;
+        }
+        return 45;
+    }
+
+    pub fn effectiveIdleTimeout(self: *const Client) u32 {
         if (utils.getEnvSlice("MINI_STREAM_WATCHDOG_ENABLED")) |s| {
             const v = std.mem.trim(u8, s, " \t");
             if (std.mem.eql(u8, v, "0") or std.mem.eql(u8, v, "false") or std.mem.eql(u8, v, "off")) return 0;
@@ -228,11 +250,7 @@ pub const Client = struct {
         if (utils.getEnvSlice("MINI_STREAM_IDLE_TIMEOUT")) |s| {
             return std.fmt.parseInt(u32, std.mem.trim(u8, s, " \t"), 10) catch 0;
         }
-        if (self.active_thinking_budget) |b| {
-            if (b <= 1024) return 15;
-            if (b > 4096) return 60;
-        }
-        return 30;
+        return idleTimeoutForReasoning(self.active_reasoning_effort, self.active_thinking_budget);
     }
 
     fn effectiveStreamTotalTimeout(self: *const Client) u32 {
@@ -304,14 +322,7 @@ pub const Client = struct {
         fn onChunk(chunk: []const u8, userdata: *anyopaque) void {
             const self: *StreamDispatcher = @ptrCast(@alignCast(userdata));
             const ctx = self.ctx;
-            if (!ctx.raw_accum_init) {
-                ctx.raw_accum = .empty;
-                ctx.raw_accum_init = true;
-            }
-            const remaining = proto.MAX_RESPONSE_SNIPPET_LEN - @min(ctx.raw_accum.items.len, proto.MAX_RESPONSE_SNIPPET_LEN);
-            if (remaining > 0) {
-                ctx.raw_accum.appendSlice(ctx.alloc, chunk[0..@min(chunk.len, remaining)]) catch {};
-            }
+            ctx.recordRawChunk(chunk);
 
             for (chunk) |c| {
                 if (c == '\n') {
@@ -415,6 +426,7 @@ pub const Client = struct {
 
             var idle_aborted = false;
             var deadline_exceeded = false;
+            var stream_http_code: u32 = 0;
             const total_timeout_secs = self.effectiveStreamTotalTimeout();
             const req_http_code = blk: {
                 if (active_protocol == .messages) {
@@ -427,8 +439,9 @@ pub const Client = struct {
                         .idle_timeout_secs = self.effectiveIdleTimeout(),
                         .out_idle_aborted = &idle_aborted,
                         .out_deadline_exceeded = &deadline_exceeded,
+                        .out_http_code = &stream_http_code,
                     }, StreamDispatcher.onChunk, &dispatcher) catch |e| switch (e) {
-                        error.StreamIdleTimeout, error.StreamDeadlineExceeded => @as(u32, 0),
+                        error.StreamIdleTimeout, error.StreamDeadlineExceeded => stream_http_code,
                         else => return e,
                     };
                 } else {
@@ -441,8 +454,9 @@ pub const Client = struct {
                         .idle_timeout_secs = self.effectiveIdleTimeout(),
                         .out_idle_aborted = &idle_aborted,
                         .out_deadline_exceeded = &deadline_exceeded,
+                        .out_http_code = &stream_http_code,
                     }, StreamDispatcher.onChunk, &dispatcher) catch |e| switch (e) {
-                        error.StreamIdleTimeout, error.StreamDeadlineExceeded => @as(u32, 0),
+                        error.StreamIdleTimeout, error.StreamDeadlineExceeded => stream_http_code,
                         else => return e,
                     };
                 }
@@ -471,8 +485,8 @@ pub const Client = struct {
                 ctx.response.generation_stop = proto.toGenerationStop(ctx.response.stop_reason, req_http_code);
             }
 
-            if (ctx.raw_accum_init and ctx.raw_accum.items.len > 0) {
-                ctx.response.raw_debug_info = ctx.raw_accum.toOwnedSlice(self.alloc) catch null;
+            if (ctx.takeRawDebugSnippet()) |snippet| {
+                ctx.response.raw_debug_info = snippet;
             }
 
             // Transfer ownership of response to caller
@@ -484,3 +498,15 @@ pub const Client = struct {
         return error.MaxRetriesExceeded;
     }
 };
+
+test "adaptive idleTimeoutForReasoning handles effort tiers and budget boundary" {
+    try std.testing.expectEqual(@as(u32, 120), Client.idleTimeoutForReasoning("max", 4096));
+    try std.testing.expectEqual(@as(u32, 90), Client.idleTimeoutForReasoning("xhigh", 4096));
+    try std.testing.expectEqual(@as(u32, 60), Client.idleTimeoutForReasoning("high", 4096));
+    try std.testing.expectEqual(@as(u32, 45), Client.idleTimeoutForReasoning("medium", 2048));
+    try std.testing.expectEqual(@as(u32, 30), Client.idleTimeoutForReasoning("low", 1024));
+    try std.testing.expectEqual(@as(u32, 60), Client.idleTimeoutForReasoning(null, 4096));
+    try std.testing.expectEqual(@as(u32, 120), Client.idleTimeoutForReasoning(null, 8192));
+    try std.testing.expectEqual(@as(u32, 30), Client.idleTimeoutForReasoning(null, 1024));
+    try std.testing.expectEqual(@as(u32, 45), Client.idleTimeoutForReasoning(null, null));
+}

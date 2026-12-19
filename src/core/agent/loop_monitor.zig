@@ -123,6 +123,32 @@ pub fn isMutatingTool(name: []const u8) bool {
         std.mem.eql(u8, name, "write");
 }
 
+fn unescapeJsonCommandForScan(raw: []const u8, buf: []u8) []const u8 {
+    // PSEUDOCODE:
+    // 1. Fast path: if no backslash or raw exceeds buf, return raw as-is.
+    // 2. Decode common JSON escapes (\", \\, \n, \t, \r) so quote-aware segment
+    //    scanning sees real shell quotes instead of JSON-escaped `\"`.
+    if (std.mem.indexOfScalar(u8, raw, '\\') == null or raw.len > buf.len) return raw;
+    var i: usize = 0;
+    var out: usize = 0;
+    while (i < raw.len) : (i += 1) {
+        if (raw[i] == '\\' and i + 1 < raw.len) {
+            const next = raw[i + 1];
+            switch (next) {
+                '"' => { buf[out] = '"'; out += 1; i += 1; continue; },
+                '\\' => { buf[out] = '\\'; out += 1; i += 1; continue; },
+                'n' => { buf[out] = '\n'; out += 1; i += 1; continue; },
+                't' => { buf[out] = '\t'; out += 1; i += 1; continue; },
+                'r' => { buf[out] = '\r'; out += 1; i += 1; continue; },
+                else => {},
+            }
+        }
+        buf[out] = raw[i];
+        out += 1;
+    }
+    return buf[0..out];
+}
+
 /// True when the tool call only inspects the workspace (no mutation).
 /// Includes read-only shell commands (`bash`/`sh`/`shell`/`terminal`), which are
 /// the dominant exploratory action in practice, including `cd <dir> && ...`
@@ -130,9 +156,14 @@ pub fn isMutatingTool(name: []const u8) bool {
 pub fn isExploratoryToolCall(tool_name: []const u8, input_json: []const u8) bool {
     // PSEUDOCODE:
     // 1. Non-shell read-only tools (file_read, grep, glob, ...) are always exploratory.
-    // 2. For shell tools, extract the command string from the tool input JSON.
+    // 2. For shell tools, extract and lightly unescape the command string from JSON.
     // 3. Delegate to isReadOnlyBashCommand() for segment-level read-only analysis.
     if (isReadOnlyTool(tool_name)) return true;
+
+    if (std.mem.eql(u8, tool_name, "http_request")) {
+        const method = json_mod.findString(input_json, "method") orelse "GET";
+        return std.ascii.eqlIgnoreCase(method, "GET") or std.ascii.eqlIgnoreCase(method, "HEAD");
+    }
 
     const is_shell = std.mem.eql(u8, tool_name, "bash") or
         std.mem.eql(u8, tool_name, "sh") or
@@ -140,9 +171,11 @@ pub fn isExploratoryToolCall(tool_name: []const u8, input_json: []const u8) bool
         std.mem.eql(u8, tool_name, "terminal");
     if (!is_shell) return false;
 
-    const cmd = json_mod.findString(input_json, "command") orelse
+    const raw_cmd = json_mod.findString(input_json, "command") orelse
         json_mod.findString(input_json, "cmd") orelse
         json_mod.findString(input_json, "script") orelse return false;
+    var cmd_buf: [4096]u8 = undefined;
+    const cmd = unescapeJsonCommandForScan(raw_cmd, &cmd_buf);
     return isReadOnlyBashCommand(cmd);
 }
 
@@ -269,8 +302,9 @@ fn startsWithToken(seg: []const u8, name: []const u8) bool {
 }
 
 const readonly_commands = [_][]const u8{
-    "cat",  "sed",  "grep",  "rg",   "head", "tail", "nl",  "awk",  "ls",
-    "find", "wc",   "file",  "stat", "tree", "pwd",  "which",
+    "cat",      "sed",      "grep",     "rg",       "head", "tail", "nl",  "awk",  "ls",
+    "find",     "wc",       "file",     "stat",     "tree", "pwd",  "which",
+    "readlink", "realpath", "du",       "df",       "ps",
     "git status", "git diff", "git log", "git show", "git rev-parse",
 };
 
@@ -279,11 +313,107 @@ const readonly_filter_commands = [_][]const u8{
     "sort", "uniq", "cut",  "tr", "cat", "nl",  "less", "more",
 };
 
+/// Unwrap common read-only shell wrappers (`(...)`, env assignments, loop/branch
+/// keywords, and `timeout <duration> <cmd>`) so the inner command is inspected.
+fn stripShellWrappers(seg: []const u8) []const u8 {
+    // PSEUDOCODE:
+    // 1. Trim whitespace and strip matching/unpaired single-level subshell parens.
+    // 2. Repeat: strip env assignments, leading loop/branch keywords (do/then/else/if/elif),
+    //    and `timeout` options + duration token.
+    var s = std.mem.trim(u8, seg, " \t\r\n");
+    while (s.len > 0 and s[0] == '(') {
+        s = std.mem.trimStart(u8, s[1..], " \t");
+    }
+    while (s.len > 0 and s[s.len - 1] == ')') {
+        s = std.mem.trimEnd(u8, s[0 .. s.len - 1], " \t");
+    }
+    var iter: usize = 0;
+    while (iter < 8) : (iter += 1) {
+        const before = s;
+        s = stripEnvAssignments(s);
+        s = std.mem.trimStart(u8, s, " \t");
+        for ([_][]const u8{ "do", "then", "else", "if", "elif" }) |kw| {
+            if (startsWithToken(s, kw)) {
+                s = std.mem.trimStart(u8, s[kw.len..], " \t");
+                break;
+            }
+        }
+        if (startsWithToken(s, "timeout")) {
+            var rest = std.mem.trimStart(u8, s["timeout".len..], " \t");
+            // Skip timeout flags (-k d, -s sig, --signal=..., -v, etc.)
+            while (rest.len > 0 and rest[0] == '-') {
+                const sp = std.mem.indexOfAny(u8, rest, " \t") orelse {
+                    rest = "";
+                    break;
+                };
+                const flag = rest[0..sp];
+                rest = std.mem.trimStart(u8, rest[sp..], " \t");
+                if (std.mem.eql(u8, flag, "-k") or std.mem.eql(u8, flag, "--kill-after") or
+                    std.mem.eql(u8, flag, "-s") or std.mem.eql(u8, flag, "--signal"))
+                {
+                    const sp2 = std.mem.indexOfAny(u8, rest, " \t") orelse {
+                        rest = "";
+                        break;
+                    };
+                    rest = std.mem.trimStart(u8, rest[sp2..], " \t");
+                }
+            }
+            // Skip duration token (e.g. 10, 5s, 2m)
+            if (std.mem.indexOfAny(u8, rest, " \t")) |dur_end| {
+                s = std.mem.trimStart(u8, rest[dur_end..], " \t");
+            }
+        }
+        if (s.len == before.len and s.ptr == before.ptr) break;
+    }
+    return std.mem.trim(u8, s, " \t\r\n");
+}
+
+fn isStructuralOrNoopSegment(seg: []const u8) bool {
+    if (isNavigationSegment(seg)) return true;
+    if (startsWithToken(seg, "for") and std.mem.indexOf(u8, seg, " in ") != null) return true;
+    if (std.mem.eql(u8, seg, "done") or std.mem.eql(u8, seg, "fi")) return true;
+    for ([_][]const u8{ "echo", "printf", "[", "test", "true", "false" }) |kw| {
+        if (startsWithToken(seg, kw)) return true;
+    }
+    return false;
+}
+
+fn isReadOnlyCurlStage(seg: []const u8) bool {
+    if (!startsWithToken(seg, "curl")) return false;
+    const write_flags = [_][]const u8{
+        "-X POST",        "-X PUT",         "-X DELETE",      "-X PATCH",
+        "--request POST", "--request PUT",  "--request DELETE", "--request PATCH",
+        " -d ",           " --data",        " -F ",           " --form",
+        " -T ",           " --upload-file", " -o ",           " -O",
+        " --output",
+    };
+    for (write_flags) |flag| {
+        if (std.mem.indexOf(u8, seg, flag) != null) return false;
+    }
+    return true;
+}
+
+fn isHelpOrVersionStage(seg: []const u8) bool {
+    const flag_idx = std.mem.indexOf(u8, seg, " --help") orelse
+        std.mem.indexOf(u8, seg, " --version") orelse return false;
+    var prefix = std.mem.trim(u8, seg[0..flag_idx], " \t");
+    if (prefix.len == 0) return false;
+    // Allow at most 2 tokens before --help/--version (e.g. `mini --help` or `git diff --help`).
+    var tokens: usize = 0;
+    while (prefix.len > 0) {
+        tokens += 1;
+        if (tokens > 2) return false;
+        const sp = std.mem.indexOfAny(u8, prefix, " \t") orelse break;
+        prefix = std.mem.trimStart(u8, prefix[sp..], " \t");
+    }
+    return true;
+}
+
 fn isReadOnlyCommandStage(seg: []const u8) bool {
     for (readonly_commands) |c| {
         if (startsWithToken(seg, c)) return true;
     }
-    return false;
+    return isReadOnlyCurlStage(seg) or isHelpOrVersionStage(seg);
 }
 
 fn isReadOnlyFilterStage(seg: []const u8) bool {
@@ -300,32 +430,32 @@ fn isNavigationSegment(seg: []const u8) bool {
 /// True when the logical segment contains at least one read-only command,
 /// inspecting the first pipe stage only.
 fn segmentHasReadOnlyCommand(seg: []const u8) bool {
-    var s = std.mem.trim(u8, seg, " \t\r\n");
-    s = stripEnvAssignments(s);
-    s = std.mem.trim(u8, s, " \t\r\n");
+    const s = stripShellWrappers(seg);
     if (s.len == 0) return false;
-    if (isNavigationSegment(s)) return false;
+    if (isStructuralOrNoopSegment(s)) return false;
     const pipe_end = scanSegmentEnd(s, 0, true);
     const first = std.mem.trim(u8, s[0..pipe_end], " \t\r\n");
     return isReadOnlyCommandStage(first);
 }
 
-/// True when a logical segment is navigation (`cd ...`) or a read-only
+/// True when a logical segment is navigation/loop/echo structure or a read-only
 /// command whose downstream pipe stages are all read-only filters.
 fn segmentIsExploratory(seg: []const u8) bool {
-    var s = std.mem.trim(u8, seg, " \t\r\n");
-    s = stripEnvAssignments(s);
-    s = std.mem.trim(u8, s, " \t\r\n");
+    const s = stripShellWrappers(seg);
     if (s.len == 0) return true;
-    if (isNavigationSegment(s)) return true;
+    const has_pipe = scanSegmentEnd(s, 0, true) < s.len;
+    if (!has_pipe and isStructuralOrNoopSegment(s)) return true;
 
     var pos: usize = 0;
     var stage_idx: usize = 0;
     while (pos < s.len) {
         const end = scanSegmentEnd(s, pos, true);
-        const stage = std.mem.trim(u8, s[pos..end], " \t\r\n");
+        const stage = stripShellWrappers(s[pos..end]);
         if (stage.len == 0) return false;
-        const ok = if (stage_idx == 0) isReadOnlyCommandStage(stage) else isReadOnlyFilterStage(stage);
+        const ok = if (stage_idx == 0)
+            (isReadOnlyCommandStage(stage) or isStructuralOrNoopSegment(stage))
+        else
+            isReadOnlyFilterStage(stage);
         if (!ok) return false;
         if (end >= s.len) break;
         pos = end + 1;
@@ -466,4 +596,31 @@ test "loop_monitor: isExploratoryToolCall detects read-only bash commands with p
     try std.testing.expect(!isExploratoryToolCall("bash", "{\"command\":\"cd /repo && zig build test\"}"));
     try std.testing.expect(!isExploratoryToolCall("bash", "{\"command\":\"cd /repo && sed -n '1,10p' a.gd && zig build\"}"));
     try std.testing.expect(!isExploratoryToolCall("file_edit", "{\"path\":\"a.gd\"}"));
+}
+
+test "loop_monitor: isExploratoryToolCall classifies http_request GET/HEAD as exploratory" {
+    try std.testing.expect(isExploratoryToolCall("http_request", "{\"url\":\"https://example.com\"}"));
+    try std.testing.expect(isExploratoryToolCall("http_request", "{\"url\":\"https://example.com\",\"method\":\"GET\"}"));
+    try std.testing.expect(isExploratoryToolCall("http_request", "{\"url\":\"https://example.com\",\"method\":\"head\"}"));
+    try std.testing.expect(!isExploratoryToolCall("http_request", "{\"url\":\"https://example.com\",\"method\":\"POST\"}"));
+    try std.testing.expect(!isExploratoryToolCall("http_request", "{\"url\":\"https://example.com\",\"method\":\"PUT\"}"));
+    try std.testing.expect(!isExploratoryToolCall("http_request", "{\"url\":\"https://example.com\",\"method\":\"DELETE\"}"));
+}
+
+test "loop_monitor: isExploratoryToolCall handles loops, subshells, curl, timeout, and rejects writes" {
+    // Real PID 37470 read-only patterns
+    try std.testing.expect(isExploratoryToolCall("bash", "{\"command\":\"for f in a b; do [ -f \\\"$f\\\" ] && echo \\\"=== $f ===\\\" && head -c 500 \\\"$f\\\"; done\"}"));
+    try std.testing.expect(isExploratoryToolCall("bash", "{\"command\":\"curl -sL --max-time 20 \\\"https://api.github.com/repos/a/b/contents\\\"\"}"));
+    try std.testing.expect(isExploratoryToolCall("bash", "{\"command\":\"cd /repo && (head -60 README.md 2>/dev/null || echo no-readme)\"}"));
+    try std.testing.expect(isExploratoryToolCall("bash", "{\"command\":\"cd /repo && ls | head -30; echo \\\"---\\\"; timeout 10 mini --help 2>&1 | head -60\"}"));
+    try std.testing.expect(isExploratoryToolCall("bash", "{\"command\":\"ps aux | grep mini\"}"));
+
+    // Negative cases: mutating or non-exploratory commands must stay false
+    try std.testing.expect(!isExploratoryToolCall("bash", "{\"command\":\"curl -sL -o out.txt https://example.com\"}"));
+    try std.testing.expect(!isExploratoryToolCall("bash", "{\"command\":\"curl -X POST -d '{}' https://example.com\"}"));
+    try std.testing.expect(!isExploratoryToolCall("bash", "{\"command\":\"timeout 10 zig build test\"}"));
+    try std.testing.expect(!isExploratoryToolCall("bash", "{\"command\":\"for f in a b; do rm \\\"$f\\\"; done\"}"));
+    try std.testing.expect(!isExploratoryToolCall("bash", "{\"command\":\"echo hi | tee out.txt\"}"));
+    try std.testing.expect(!isExploratoryToolCall("bash", "{\"command\":\"echo hi > f.txt\"}"));
+    try std.testing.expect(!isExploratoryToolCall("bash", "{\"command\":\"echo hello\"}"));
 }

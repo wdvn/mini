@@ -158,6 +158,9 @@ pub fn buildRequestBody(
     const w = &buf;
 
     try w.print("{{\"model\":\"{s}\",\"stream\":true", .{model});
+    if (max_tokens > 0) {
+        try w.print(",\"max_output_tokens\":{d}", .{max_tokens});
+    }
     const norm_effort: ?[]const u8 = capabilities.normalizeEffortForModel(model, reasoning_effort) orelse
         (if (capabilities.isDeepSeekV4Model(model)) @as(?[]const u8, "low") else null);
     try appendResponsesReasoning(w, disable_reasoning_effort, norm_effort, reasoning_max_tokens, max_tokens, profile);
@@ -171,6 +174,34 @@ pub fn buildRequestBody(
     try appendResponsesTools(w, alloc, tools);
     try appendResponsesInput(w, alloc, msgs);
     return buf.toOwnedSlice();
+}
+
+fn parseResponsesUsage(ctx: *StreamCtx, data: []const u8) void {
+    // The Responses API reports usage on the terminal event, nested either
+    // directly on the payload or under a "response" object. Unlike
+    // chat_completions there is no separate final chunk, so if this is not
+    // parsed here the whole token count for the act is lost.
+    const usage_scope = json.findObject(data, "response") orelse data;
+    if (json.findObject(usage_scope, "usage")) |u| {
+        const in_tok = json.findInt(u, "input_tokens", u64) orelse 0;
+        const out_tok = json.findInt(u, "output_tokens", u64) orelse 0;
+        const total_tok = json.findInt(u, "total_tokens", u64) orelse 0;
+        const cached_tok = if (json.findObject(u, "input_tokens_details")) |d|
+            (json.findInt(d, "cached_tokens", u64) orelse 0)
+        else
+            0;
+        const reasoning_tok = if (json.findObject(u, "output_tokens_details")) |d|
+            (json.findInt(d, "reasoning_tokens", u64) orelse 0)
+        else
+            0;
+        ctx.response.usage = .{
+            .prompt_tokens = in_tok,
+            .completion_tokens = out_tok,
+            .total_tokens = total_tok,
+            .cached_tokens = cached_tok,
+            .reasoning_tokens = reasoning_tok,
+        };
+    }
 }
 
 pub fn processLine(ctx: *StreamCtx, line: []const u8) !void {
@@ -193,7 +224,7 @@ pub fn processLine(ctx: *StreamCtx, line: []const u8) !void {
 
     var ev: []const u8 = ctx.event_type[0..ctx.event_type_len];
     if (json.findString(data, "type")) |t| {
-        if (std.mem.startsWith(u8, t, "response.")) ev = t;
+        if (std.mem.startsWith(u8, t, "response.") or std.mem.eql(u8, t, "error")) ev = t;
     }
 
     if (std.mem.eql(u8, data, "[DONE]") or std.mem.eql(u8, ev, "response.done") or std.mem.eql(u8, ev, "response.completed")) {
@@ -201,31 +232,55 @@ pub fn processLine(ctx: *StreamCtx, line: []const u8) !void {
         ctx.terminal_event_kind = .response_completion;
         ctx.response.stop_reason = .end_turn;
         ctx.response.generation_stop = .natural_end;
-        // The Responses API reports usage on the terminal event, nested either
-        // directly on the payload or under a "response" object. Unlike
-        // chat_completions there is no separate final chunk, so if this is not
-        // parsed here the whole token count for the act is lost.
-        const usage_scope = json.findObject(data, "response") orelse data;
-        if (json.findObject(usage_scope, "usage")) |u| {
-            const in_tok = json.findInt(u, "input_tokens", u64) orelse 0;
-            const out_tok = json.findInt(u, "output_tokens", u64) orelse 0;
-            const total_tok = json.findInt(u, "total_tokens", u64) orelse 0;
-            const cached_tok = if (json.findObject(u, "input_tokens_details")) |d|
-                (json.findInt(d, "cached_tokens", u64) orelse 0)
-            else
-                0;
-            const reasoning_tok = if (json.findObject(u, "output_tokens_details")) |d|
-                (json.findInt(d, "reasoning_tokens", u64) orelse 0)
-            else
-                0;
-            ctx.response.usage = .{
-                .prompt_tokens = in_tok,
-                .completion_tokens = out_tok,
-                .total_tokens = total_tok,
-                .cached_tokens = cached_tok,
-                .reasoning_tokens = reasoning_tok,
-            };
+        parseResponsesUsage(ctx, data);
+        try ctx.finalizeToolCalls();
+        return;
+    }
+
+    if (std.mem.eql(u8, ev, "response.failed") or std.mem.eql(u8, ev, "error")) {
+        ctx.terminal_event_received = true;
+        ctx.terminal_event_kind = .response_completion;
+        ctx.response.stop_reason = .provider_error;
+        ctx.response.generation_stop = .provider_error;
+        const resp_scope = json.findObject(data, "response") orelse data;
+        const raw_msg = if (json.findObject(resp_scope, "error")) |err_obj|
+            (json.findString(err_obj, "message") orelse json.findString(err_obj, "code"))
+        else
+            json.findString(data, "message");
+        if (raw_msg) |msg| {
+            const unescaped = json.unescape(ctx.alloc, msg) catch msg;
+            defer if (unescaped.ptr != msg.ptr) ctx.alloc.free(unescaped);
+            ctx.setSseError(unescaped);
         }
+        parseResponsesUsage(ctx, data);
+        try ctx.finalizeToolCalls();
+        return;
+    }
+
+    if (std.mem.eql(u8, ev, "response.incomplete")) {
+        ctx.terminal_event_received = true;
+        ctx.terminal_event_kind = .response_completion;
+        const resp_scope = json.findObject(data, "response") orelse data;
+        const reason = if (json.findObject(resp_scope, "incomplete_details")) |inc|
+            json.findString(inc, "reason")
+        else
+            null;
+        if (reason) |r| {
+            if (std.mem.eql(u8, r, "max_output_tokens")) {
+                ctx.response.stop_reason = .max_tokens;
+                ctx.response.generation_stop = .max_tokens;
+            } else if (std.mem.eql(u8, r, "content_filter")) {
+                ctx.response.stop_reason = .content_filter;
+                ctx.response.generation_stop = .content_filter;
+            } else {
+                ctx.response.stop_reason = .missing_terminal_event;
+                ctx.response.generation_stop = .missing_terminal_event;
+            }
+        } else {
+            ctx.response.stop_reason = .max_tokens;
+            ctx.response.generation_stop = .max_tokens;
+        }
+        parseResponsesUsage(ctx, data);
         try ctx.finalizeToolCalls();
         return;
     }
@@ -241,7 +296,10 @@ pub fn processLine(ctx: *StreamCtx, line: []const u8) !void {
         return;
     }
 
-    if (std.mem.eql(u8, ev, "response.reasoning_text.delta") or std.mem.eql(u8, ev, "response.reasoning.delta")) {
+    if (std.mem.eql(u8, ev, "response.reasoning_text.delta") or
+        std.mem.eql(u8, ev, "response.reasoning.delta") or
+        std.mem.eql(u8, ev, "response.reasoning_summary_text.delta"))
+    {
         if (json.findString(data, "delta")) |delta_text| {
             if (delta_text.len > 0) {
                 const unescaped = json.unescape(ctx.alloc, delta_text) catch delta_text;

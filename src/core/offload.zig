@@ -20,6 +20,7 @@
 //! execution — callers fall back to keeping the truncated content in context.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const utils = @import("utils.zig");
 const artifacts = @import("artifacts.zig");
@@ -51,6 +52,9 @@ pub fn resolveOffloadDir(alloc: Allocator, io: std.Io) ![]u8 {
 }
 
 fn defaultOffloadDir(alloc: Allocator, sid: []const u8) ![]u8 {
+    if (builtin.is_test) {
+        return std.fmt.allocPrint(alloc, "/tmp/test_mini_offload/{s}", .{sid});
+    }
     var buf: [256]u8 = undefined;
     const global_dir = utils.globalStateDir(&buf);
     return std.fmt.allocPrint(alloc, "{s}/acts/offload/{s}", .{ global_dir, sid });
@@ -98,6 +102,7 @@ test "offload: write and read back" {
     const content = "line-1\nline-2\nline-3\n";
     const path = writeOffload(alloc, io, name, content) orelse return;
     defer alloc.free(path);
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
 
     // The file must exist and round-trip.
     const cwd = std.Io.Dir.cwd();

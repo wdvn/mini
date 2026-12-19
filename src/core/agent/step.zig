@@ -189,6 +189,31 @@ test "reasoning effort selection priorities" {
     try std.testing.expectEqual(@as(?u32, 2048), d.budget);
 }
 
+/// Step down reasoning effort progressively after stream_aborted timeouts so
+/// retries avoid hitting the exact same silent-reasoning stall.
+pub fn stepDownEffortOnStreamAbort(effort: ?[]const u8, recovery_attempts: usize) ?[]const u8 {
+    // PSEUDOCODE:
+    // 1. Pass through null effort or attempt 0 unchanged.
+    // 2. On attempt >= 2, drop max/xhigh/high/medium directly to low.
+    // 3. On attempt == 1, step down one tier (max->high, xhigh->medium, high->low).
+    const eff = effort orelse return null;
+    if (recovery_attempts == 0) return eff;
+    if (recovery_attempts >= 2) {
+        if (std.mem.eql(u8, eff, "max") or
+            std.mem.eql(u8, eff, "xhigh") or
+            std.mem.eql(u8, eff, "high") or
+            std.mem.eql(u8, eff, "medium"))
+        {
+            return "low";
+        }
+        return eff;
+    }
+    if (std.mem.eql(u8, eff, "max")) return "high";
+    if (std.mem.eql(u8, eff, "xhigh")) return "medium";
+    if (std.mem.eql(u8, eff, "high")) return "low";
+    return eff;
+}
+
 /// Dynamically modulates reasoning effort and thinking budget tokens based on overrides, error state, and stickiness.
 pub fn modulateReasoningEffort(loop: *AgentLoop, act_id: usize) void {
     if (loop.config.reasoning_effort_disabled) return;
@@ -216,6 +241,13 @@ pub fn modulateReasoningEffort(loop: *AgentLoop, act_id: usize) void {
         });
         effective_effort = decision.effort;
         effective_budget = decision.budget;
+    }
+
+    if (loop.last_recovery_class == .stream_aborted and loop.turn_recovery_attempts > 0) {
+        effective_effort = stepDownEffortOnStreamAbort(effective_effort, loop.turn_recovery_attempts);
+        if (effective_budget != null) {
+            effective_budget = defaultBudgetForEffort(effective_effort);
+        }
     }
 
     // Lookup model capability (from cache or /models)
@@ -464,10 +496,10 @@ pub fn executeCodeActBlock(
 
 fn responseRecoveryBackoffSeconds(recovery_class: proto.RecoveryClass, attempt: usize) u64 {
     // PSEUDOCODE:
-    // 1. Retry empty missing-terminal streams with exponential backoff.
+    // 1. Retry empty missing-terminal and stream-aborted streams with exponential backoff.
     // 2. Cap the delay at four seconds across the bounded retry budget.
     // 3. Keep the other response recovery paths immediate.
-    if (recovery_class != .missing_terminal) return 0;
+    if (recovery_class != .missing_terminal and recovery_class != .stream_aborted) return 0;
     return switch (attempt) {
         0 => 0,
         1 => 1,
@@ -544,6 +576,9 @@ test "missing-terminal recovery uses capped exponential retry backoff" {
     try std.testing.expectEqual(@as(u64, 2), responseRecoveryBackoffSeconds(.missing_terminal, 2));
     try std.testing.expectEqual(@as(u64, 4), responseRecoveryBackoffSeconds(.missing_terminal, 3));
     try std.testing.expectEqual(@as(u64, 4), responseRecoveryBackoffSeconds(.missing_terminal, 4));
+    try std.testing.expectEqual(@as(u64, 1), responseRecoveryBackoffSeconds(.stream_aborted, 1));
+    try std.testing.expectEqual(@as(u64, 2), responseRecoveryBackoffSeconds(.stream_aborted, 2));
+    try std.testing.expectEqual(@as(u64, 4), responseRecoveryBackoffSeconds(.stream_aborted, 3));
     try std.testing.expectEqual(@as(u64, 0), responseRecoveryBackoffSeconds(.empty_response, 1));
 }
 
@@ -700,7 +735,7 @@ fn handleResponseRecovery(
     // PSEUDOCODE:
     // 1. Roll back any previous retry attempt's advisory back to act_history_checkpoint.
     // 2. Consume budget for the resolved class (wall-clock deadline has a tight cap of 1).
-    // 3. Inject supervisory advisories as assistant observations (not user turns, #60).
+    // 3. Inject ephemeral supervisory advisories via addSystemEventObservation (rolled back once the act succeeds).
     // 4. If failing or stalling, ensure history remains cleanly truncated at act checkpoint.
     loop.history.truncate(history_checkpoint);
 
@@ -945,6 +980,17 @@ fn extractAssistantText(alloc: std.mem.Allocator, response: *const proto.Respons
     return buf;
 }
 
+fn cleanupRecoveryAdvisoryBeforeCommit(self: *AgentLoop, checkpoint: usize, input_msgs_count: usize) usize {
+    // PSEUDOCODE:
+    // 1. If the previous attempt injected a temporary retry advisory, roll history
+    //    back to the pre-retry act checkpoint before committing the successful response.
+    // 2. Clamp input_msgs_count to the cleaned history length for debug logging.
+    if (self.last_recovery_class != null and self.history.len() > checkpoint) {
+        self.history.truncate(checkpoint);
+    }
+    return @min(input_msgs_count, self.history.len());
+}
+
 fn executeNativeToolCalling(
     self: *AgentLoop,
     act_id: usize,
@@ -976,8 +1022,6 @@ pub fn executeStep(
     self.last_act_usage = null;
     self.last_act_context_tokens = null;
 
-    const history_checkpoint = self.act_history_checkpoint;
-
     // Layer 3 (unified compactor, issue #117): compact intra-turn BEFORE preparing
     // the working set. On failure or breaker OPEN, invoke the emergency fallback
     // ladder (Layer 2 offload/shrink -> Layer 1 clearing) so context stays bounded.
@@ -1006,6 +1050,10 @@ pub fn executeStep(
             },
         }
     }
+    if (self.history.len() < self.act_history_checkpoint) {
+        self.act_history_checkpoint = self.history.len();
+    }
+    const history_checkpoint = self.act_history_checkpoint;
 
     var input_msgs_count: usize = 0;
     var temp_input_msgs = std.ArrayListUnmanaged(proto.Message).empty;
@@ -1095,7 +1143,14 @@ pub fn executeStep(
     const validity = proto.classifyResponse(&response, has_codeact);
     self.last_response_validity = validity;
     if (validity != .final_text and validity != .native_tool_calls and validity != .codeact) {
-        if (self.journal) |*j| j.recordEvent(self.io, act_id, .llm_response_invalid, "Invalid LLM response payload") catch {};
+        if (self.journal) |*j| j.recordError(self.io, act_id, .llm_response_invalid, "Invalid LLM response payload", .{
+            .backend = self.backend.name(),
+            .model = self.backend.model(),
+            .error_name = @tagName(validity),
+            .http_code = response.http_code,
+            .attempt = self.current_act_attempt,
+            .raw_snippet = response.raw_debug_info,
+        }) catch {};
     }
 
     const decision = proto.decideAgentAction(gen_stop, validity, false);
@@ -1125,20 +1180,22 @@ pub fn executeStep(
             return handleResponseRecovery(self, act_id, input_msgs_count, tool_defs, &response, validity, gen_stop, history_checkpoint);
         },
         .execute_native_tools => {
+            const clean_input_count = cleanupRecoveryAdvisoryBeforeCommit(self, history_checkpoint, input_msgs_count);
             const was_added = try self.history.addAssistantResponse(&response);
             _ = scanResponseContent(self, act_id, &response, was_added);
             self.last_recovery_class = null;
             self.last_step_outcome = .actions_executed;
             markValidActionProgress(self);
-            return executeNativeToolCalling(self, act_id, input_msgs_count, tool_defs, &response);
+            return executeNativeToolCalling(self, act_id, clean_input_count, tool_defs, &response);
         },
         .execute_codeact => {
+            const clean_input_count = cleanupRecoveryAdvisoryBeforeCommit(self, history_checkpoint, input_msgs_count);
             const was_added = try self.history.addAssistantResponse(&response);
             _ = scanResponseContent(self, act_id, &response, was_added);
             self.last_recovery_class = null;
             self.last_step_outcome = .actions_executed;
             markValidActionProgress(self);
-            return executeCodeActBlock(self, act_id, input_msgs_count, tool_defs, &response, js_code_opt.?);
+            return executeCodeActBlock(self, act_id, clean_input_count, tool_defs, &response, js_code_opt.?);
         },
         .request_continuation => {
             // PSEUDOCODE:
@@ -1148,6 +1205,7 @@ pub fn executeStep(
                 return handleResponseRecovery(self, act_id, input_msgs_count, tool_defs, &response, validity, gen_stop, history_checkpoint);
             }
 
+            const clean_input_count = cleanupRecoveryAdvisoryBeforeCommit(self, history_checkpoint, input_msgs_count);
             const was_added = try self.history.addAssistantResponse(&response);
             _ = scanResponseContent(self, act_id, &response, was_added);
             // PSEUDOCODE:
@@ -1161,7 +1219,7 @@ pub fn executeStep(
             self.last_recovery_class = null;
             self.last_step_outcome = .continuation_requested;
             if (gen_stop == .max_tokens) {
-                return handleMaxTokensStop(self, act_id, input_msgs_count, tool_defs, &response);
+                return handleMaxTokensStop(self, act_id, clean_input_count, tool_defs, &response);
             }
             if (gen_stop == .stop_sequence) {
                 // PSEUDOCODE:
@@ -1179,6 +1237,7 @@ pub fn executeStep(
             return proto.ActTransition{ .next_act = {} };
         },
         .deliver_final_answer => {
+            const clean_input_count = cleanupRecoveryAdvisoryBeforeCommit(self, history_checkpoint, input_msgs_count);
             const was_added = try self.history.addAssistantResponse(&response);
             _ = scanResponseContent(self, act_id, &response, was_added);
             self.response_recovery_budget = .{};
@@ -1187,7 +1246,7 @@ pub fn executeStep(
                 if (self.last_agent_message) |old| self.alloc.free(old);
                 self.last_agent_message = text;
             }
-            return handleEndTurnStop(self, act_id, input_msgs_count, tool_defs, &response);
+            return handleEndTurnStop(self, act_id, clean_input_count, tool_defs, &response);
         },
     }
 }
@@ -1344,4 +1403,38 @@ test "classifyHttpStatusError maps 404 and non-transient 4xx to LLMClientError" 
     try std.testing.expectEqual(@as(?AgentLoop.Error, error.LLMRateLimitExceeded), classifyHttpStatusError(429));
     try std.testing.expectEqual(@as(?AgentLoop.Error, error.LLMProviderUnavailable), classifyHttpStatusError(500));
     try std.testing.expectEqual(@as(?AgentLoop.Error, error.LLMProviderUnavailable), classifyHttpStatusError(503));
+}
+
+test "stepDownEffortOnStreamAbort steps down max/xhigh/high progressively" {
+    try std.testing.expectEqualStrings("max", stepDownEffortOnStreamAbort("max", 0).?);
+    try std.testing.expectEqualStrings("high", stepDownEffortOnStreamAbort("max", 1).?);
+    try std.testing.expectEqualStrings("low", stepDownEffortOnStreamAbort("max", 2).?);
+    try std.testing.expectEqualStrings("medium", stepDownEffortOnStreamAbort("xhigh", 1).?);
+    try std.testing.expectEqualStrings("low", stepDownEffortOnStreamAbort("xhigh", 3).?);
+    try std.testing.expectEqualStrings("low", stepDownEffortOnStreamAbort("high", 1).?);
+    try std.testing.expectEqualStrings("medium", stepDownEffortOnStreamAbort("medium", 1).?);
+    try std.testing.expectEqualStrings("low", stepDownEffortOnStreamAbort("medium", 2).?);
+    try std.testing.expectEqualStrings("low", stepDownEffortOnStreamAbort("low", 2).?);
+    try std.testing.expect(stepDownEffortOnStreamAbort(null, 2) == null);
+}
+
+test "cleanupRecoveryAdvisoryBeforeCommit strips temporary retry advisory on success" {
+    const alloc = std.testing.allocator;
+    var history = history_mod.History.init(alloc);
+    defer history.deinit();
+
+    try history.addUser("initial prompt");
+    try history.addSystemEventObservation("stream interrupted");
+    try std.testing.expectEqual(@as(usize, 2), history.len());
+
+    var loop: AgentLoop = undefined;
+    loop.history = history;
+    loop.last_recovery_class = .stream_aborted;
+
+    const clean_count = cleanupRecoveryAdvisoryBeforeCommit(&loop, 1, 2);
+    // Transfer back so defer cleans up cleanly.
+    history = loop.history;
+
+    try std.testing.expectEqual(@as(usize, 1), clean_count);
+    try std.testing.expectEqual(@as(usize, 1), history.len());
 }

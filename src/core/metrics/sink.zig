@@ -36,6 +36,10 @@ pub const Sink = struct {
     /// it would fabricate an attempt-1 row for every retry. A failure that
     /// arrives with no delta can still pick up its real start time from this.
     last_act_started_ms: i64 = 0,
+    /// Tracks active act_id and retry attempt ordinal (incremented on each act_started)
+    /// so mid-act events without a delta (e.g. tool_completed) record the real attempt.
+    current_act_id: usize = 0,
+    current_act_attempt: usize = 0,
     /// Own copy of the session identity, captured from the first event that
     /// carries it. It is deliberately NOT borrowed from `journal.session_uid`:
     /// `AgentLoop.deinit` frees the journal *before* tearing the sink down, so
@@ -155,6 +159,8 @@ pub const Sink = struct {
             .turn_started => {
                 const turn_index = event.turn_index orelse return;
                 self.last_turn = turn_index;
+                self.current_act_id = 0;
+                self.current_act_attempt = 0;
                 self.writer.turnStarted(.{
                     .session_uid = session_uid,
                     .turn_index = turn_index,
@@ -171,6 +177,12 @@ pub const Sink = struct {
             },
             .act_started => {
                 self.last_act_started_ms = event.timestamp;
+                if (event.act_id == self.current_act_id) {
+                    self.current_act_attempt += 1;
+                } else {
+                    self.current_act_id = event.act_id;
+                    self.current_act_attempt = 1;
+                }
             },
             .act_completed, .act_failed, .act_cancelled => {
                 const is_error = event.event_type != .act_completed;
@@ -190,7 +202,7 @@ pub const Sink = struct {
                             .session_uid = session_uid,
                             .turn_index = event.turn_index,
                             .act_id = event.act_id,
-                            .attempt = null,
+                            .attempt = if (d.attempt > 0) d.attempt else null,
                             .ts_ms = event.timestamp,
                             .event_type = @tagName(event.event_type),
                             .error_name = d.error_name,
@@ -242,7 +254,7 @@ pub const Sink = struct {
                     .session_uid = session_uid,
                     .turn_index = turn_index,
                     .act_id = event.act_id,
-                    .attempt = deltaAttempt(event),
+                    .attempt = self.deltaAttempt(event),
                     .seq = tool.seq,
                     .tool_name = tool.name,
                     .ok = tool.ok,
@@ -271,7 +283,7 @@ pub const Sink = struct {
                     .session_uid = session_uid,
                     .turn_index = event.turn_index,
                     .act_id = event.act_id,
-                    .attempt = null,
+                    .attempt = if (detail) |d| (if (d.attempt > 0) d.attempt else null) else null,
                     .ts_ms = event.timestamp,
                     .event_type = @tagName(event.event_type),
                     .error_name = if (detail) |d| d.error_name else null,
@@ -283,11 +295,13 @@ pub const Sink = struct {
         }
     }
 
-    fn deltaAttempt(event: journal_mod.ActEvent) usize {
-        // `tool_completed` is emitted during an act, so it carries no delta and
-        // therefore no attempt. Attempt 1 is the common case; retries raise
-        // `StateDelta.attempt` and are keyed separately on the act rows.
+    fn deltaAttempt(self: *const Sink, event: journal_mod.ActEvent) usize {
+        // `tool_completed` is emitted during an act, so it carries no delta.
+        // Fall back to the live retry ordinal observed via `act_started`.
         if (event.delta) |d| return d.attempt;
+        if (self.current_act_id == event.act_id and self.current_act_attempt > 0) {
+            return self.current_act_attempt;
+        }
         return 1;
     }
 };
@@ -347,4 +361,56 @@ test "sink maps turn_started, act_completed and tool_completed" {
     try std.testing.expectEqual(@as(i64, 1), try db.queryInt(alloc, "SELECT count(*) FROM act;"));
     try std.testing.expectEqual(@as(i64, 8), try db.queryInt(alloc, "SELECT cached_tokens FROM usage;"));
     try std.testing.expectEqual(@as(i64, 33), try db.queryInt(alloc, "SELECT dur_ms FROM tool;"));
+}
+
+test "sink tracks retry attempt for tool_completed and preserves err attempt" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const db_mod = @import("db.zig");
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(dir);
+    const path = try std.fs.path.join(alloc, &.{ dir, "metrics.db" });
+    defer alloc.free(path);
+
+    var writer = writer_mod.Writer.init(alloc, path) orelse return error.SkipZigTest;
+    var sink = Sink{ .writer = &writer, .alloc = alloc, .owns_writer = false };
+    defer sink.deinit();
+
+    sink.dispatch(.{ .act_id = 0, .event_type = .session_started, .timestamp = 1000, .description = "start", .session_uid = "8@1000", .session_info = .{ .cwd = "/tmp", .backend = "adaptive", .model = "m", .protocol = "responses", .mode = "repl" } }) catch {};
+    sink.dispatch(.{ .act_id = 0, .event_type = .turn_started, .timestamp = 1001, .description = "hi", .session_uid = "8@1000", .turn_index = 0, .prompt_bytes = 2 }) catch {};
+
+    for (0..3) |i| {
+        const ts: i64 = @intCast(1010 + i * 100);
+        sink.dispatch(.{ .act_id = 1, .event_type = .act_started, .timestamp = ts, .description = "Act started", .session_uid = "8@1000", .turn_index = 0 }) catch {};
+        if (i < 2) {
+            sink.dispatch(.{
+                .act_id = 1,
+                .event_type = .llm_response_invalid,
+                .timestamp = ts + 50,
+                .description = "Invalid LLM response payload",
+                .session_uid = "8@1000",
+                .turn_index = 0,
+                .error_detail = .{ .backend = "adaptive", .model = "m", .error_name = "empty", .http_code = 200, .attempt = i + 1 },
+            }) catch {};
+        }
+    }
+
+    sink.dispatch(.{
+        .act_id = 1,
+        .event_type = .tool_completed,
+        .timestamp = 1300,
+        .description = "http_request",
+        .session_uid = "8@1000",
+        .turn_index = 0,
+        .tool = .{ .seq = 0, .name = "http_request", .ok = true, .dur_ms = 25 },
+    }) catch {};
+
+    var db = try db_mod.Db.open(path, alloc);
+    defer db.close();
+
+    try std.testing.expectEqual(@as(i64, 3), try db.queryInt(alloc, "SELECT attempt FROM tool;"));
+    try std.testing.expectEqual(@as(i64, 2), try db.queryInt(alloc, "SELECT max(attempt) FROM err;"));
 }

@@ -184,6 +184,9 @@ test "truncate: long content is cut and has offload hint" {
     }
     const result = try smartTruncate(alloc, io, long_content.items, "bash", 99);
     defer alloc.free(result);
+    defer if (@import("history/clearing.zig").extractOffloadPath(result)) |p| {
+        std.Io.Dir.cwd().deleteFile(io, p) catch {};
+    };
     // Result must be shorter than input
     try std.testing.expect(result.len < long_content.items.len);
     // Must contain the offload hint
@@ -206,6 +209,9 @@ test "truncate: multiline output snaps to line boundaries and isolates marker" {
 
     const result = try smartTruncate(alloc, io, buf.items, "bash", 101);
     defer alloc.free(result);
+    defer if (clearing.extractOffloadPath(result)) |p| {
+        std.Io.Dir.cwd().deleteFile(io, p) catch {};
+    };
 
     try std.testing.expect(std.mem.indexOf(u8, result, "\n[... ") != null);
     try std.testing.expect(std.mem.indexOf(u8, result, "]\n") != null);
@@ -233,6 +239,9 @@ test "truncate: single-line UTF-8 content preserves char boundaries and wraps ma
 
     const result = try smartTruncate(alloc, io, buf.items, "bash", 102);
     defer alloc.free(result);
+    defer if (@import("history/clearing.zig").extractOffloadPath(result)) |p| {
+        std.Io.Dir.cwd().deleteFile(io, p) catch {};
+    };
 
     try std.testing.expect(result.len < buf.items.len);
     try std.testing.expect(std.unicode.utf8ValidateSlice(result));

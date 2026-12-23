@@ -69,7 +69,6 @@ test "issue #117: default config disables permanent Layer 1 and fixes threshold 
     try testing.expectApproxEqAbs(@as(f32, 0.75), m.ctx_compact_threshold, 0.001);
     try testing.expectEqual(@as(u64, 20_000), l.compaction_keep_recent_tokens);
     try testing.expectEqual(@as(usize, 2), l.compaction_keep_recent_min_turns);
-    try testing.expectEqual(@as(u64, 4_000), l.compaction_summary_max_tokens);
     try testing.expect(l.compaction_cheap_summarizer);
     try testing.expectEqual(@as(usize, 3), l.repeat_command_threshold);
     try testing.expectApproxEqAbs(@as(f32, 0.9), l.read_only_ratio_guard, 0.001);
@@ -99,17 +98,17 @@ test "issue #117: effectiveThreshold and headroomOk reserve output + safety marg
     try testing.expectEqual(@as(u64, 6_144), compaction.effectiveThreshold(small));
 }
 
-test "issue #117: validateSummary enforces non-empty, cap, progress, and required schema" {
-    const cfg = compaction.Config{ .summary_max_tokens = 500 };
-    try testing.expectEqual(compaction.FailureReason.empty_summary, compaction.validateSummary(cfg, "   \n", 0, 1000, true, true).?);
-    try testing.expectEqual(compaction.FailureReason.summary_too_large, compaction.validateSummary(cfg, "## Goal\n## Progress\n## Next Steps", 501, 1000, true, true).?);
-    try testing.expectEqual(compaction.FailureReason.no_progress, compaction.validateSummary(cfg, "## Goal\n## Progress\n## Next Steps", 400, 400, true, true).?);
-    try testing.expectEqual(compaction.FailureReason.missing_schema, compaction.validateSummary(cfg, "short summary without headings", 10, 1000, true, true).?);
+test "issue #117: validateSummary enforces non-empty, progress, and required schema" {
+    try testing.expectEqual(compaction.FailureReason.empty_summary, compaction.validateSummary("   \n", 0, 1000, true, true).?);
+    try testing.expectEqual(compaction.FailureReason.no_progress, compaction.validateSummary("## Goal\n## Progress\n## Next Steps", 400, 400, true, true).?);
+    try testing.expectEqual(compaction.FailureReason.missing_schema, compaction.validateSummary("short summary without headings", 10, 1000, true, true).?);
 
     const good = "## Goal\nFix #117\n## Progress\n### Done\n- [x] wired\n## Next Steps\n1. Test";
-    try testing.expect(compaction.validateSummary(cfg, good, 30, 1000, true, true) == null);
+    try testing.expect(compaction.validateSummary(good, 30, 1000, true, true) == null);
+    // Large summaries are allowed as long as they still shrink the dropped prefix.
+    try testing.expect(compaction.validateSummary(good, 5_000, 10_000, true, true) == null);
     // Custom instruction skips default headings check.
-    try testing.expect(compaction.validateSummary(cfg, "custom ok", 5, 1000, true, false) == null);
+    try testing.expect(compaction.validateSummary("custom ok", 5, 1000, true, false) == null);
 }
 
 test "issue #117: 200-act single-turn read-only simulation compacts <= 5 times and merges summaries" {
@@ -127,7 +126,6 @@ test "issue #117: 200-act single-turn read-only simulation compacts <= 5 times a
         .safety_margin_tokens = 19_200,
         .keep_recent_tokens = 20_000,
         .keep_recent_min_turns = 2,
-        .summary_max_tokens = 4_000,
         .min_dropped_tokens = 2_000,
     };
     var st = compaction.State{};
@@ -155,7 +153,7 @@ test "issue #117: 200-act single-turn read-only simulation compacts <= 5 times a
             defer alloc.free(summary);
 
             const sum_tok: u64 = @intCast(summary.len / 4);
-            try testing.expect(compaction.validateSummary(cfg, summary, sum_tok, plan.dropped_tokens, true, true) == null);
+            try testing.expect(compaction.validateSummary(summary, sum_tok, plan.dropped_tokens, true, true) == null);
 
             try compact.compactAtPlan(&h, plan, summary);
             const after = historyEstTokens(&h);
@@ -317,7 +315,6 @@ test "issue #117: breaker OPEN pauses Layer 3 and fallback ladder frees context 
     cfg.max_tokens = 24_000;
     cfg.compaction_keep_recent_tokens = 20_000;
     cfg.compaction_keep_recent_min_turns = 2;
-    cfg.compaction_summary_max_tokens = 4_000;
     cfg.compaction_max_consecutive_failures = 3;
     cfg.micro_compact_enabled = true;
     cfg.micro_compact_tool_result_threshold = 8_000;

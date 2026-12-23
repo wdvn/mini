@@ -13,7 +13,6 @@
 //!   - Post-boundary tail is kept **verbatim** — never paraphrased, never split
 //!     mid-turn. Minimum `keep_recent_min_turns`, then extend to
 //!     `keep_recent_tokens`.
-//!   - Summary is capped; an oversized summary is a failure, not a success.
 //!   - Circuit breaker: after `max_consecutive_failures` failed compactions, stop
 //!     auto-compacting this session. A compaction loop is worse than no compaction.
 //!
@@ -63,7 +62,6 @@ pub const NoopReason = enum {
 
 pub const FailureReason = enum {
     empty_summary,
-    summary_too_large,
     no_progress,
     missing_schema,
     provider_error,
@@ -125,8 +123,6 @@ pub const Config = struct {
     /// Tighter tail retention used on HTTP 400 overflow compactions.
     overflow_keep_recent_tokens: u64 = 10_000,
     overflow_keep_recent_min_turns: usize = 1,
-    /// Hard cap on the summary itself.
-    summary_max_tokens: u64 = 4_000,
     /// Minimum estimated tokens in the dropped prefix required before an
     /// automatic compaction runs. 0 disables the floor (used by manual `/compact`).
     min_dropped_tokens: u64 = 0,
@@ -356,9 +352,8 @@ pub fn extractPreviousSummary(self: *const History) ?[]const u8 {
     return null;
 }
 
-/// Validate a generated summary against empty/cap/progress/schema rules.
+/// Validate a generated summary against empty/progress/schema rules.
 pub fn validateSummary(
-    cfg: Config,
     summary: []const u8,
     summary_tokens: u64,
     dropped_tokens: u64,
@@ -366,7 +361,6 @@ pub fn validateSummary(
     require_schema: bool,
 ) ?FailureReason {
     if (std.mem.trim(u8, summary, " \t\r\n").len == 0) return .empty_summary;
-    if (!summaryWithinCap(cfg, summary_tokens)) return .summary_too_large;
     if (enforce_progress and dropped_tokens > 0 and summary_tokens >= dropped_tokens) return .no_progress;
     if (require_schema) {
         if (std.mem.indexOf(u8, summary, "## Goal") == null or
@@ -546,13 +540,6 @@ pub fn planCompaction(
     };
 }
 
-/// Summary budget check. A summary that blows the cap is a failed compaction,
-/// not a bigger context: §7.5 says rewrite shorter, so we refuse it here and
-/// let the caller retry.
-pub fn summaryWithinCap(cfg: Config, summary_tokens: u64) bool {
-    return summary_tokens <= cfg.summary_max_tokens;
-}
-
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -693,12 +680,6 @@ test "planCompaction never drops the active turn prompt" {
     const cfg = Config{ .keep_recent_min_turns = 1, .keep_recent_tokens = 0 };
     const plan = planCompaction(&h, cfg, estFn(), undefined);
     try testing.expect(plan.tail_start <= 6);
-}
-
-test "summary cap rejects an oversized summary" {
-    const cfg = Config{ .summary_max_tokens = 100 };
-    try testing.expect(summaryWithinCap(cfg, 100));
-    try testing.expect(!summaryWithinCap(cfg, 101));
 }
 
 test "shouldCompact: zero threshold or zero measured tokens never fire (#78)" {

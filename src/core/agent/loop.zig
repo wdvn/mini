@@ -2182,7 +2182,7 @@ pub const AgentLoop = struct {
         const has_custom = std.mem.trim(u8, self.config.compaction_custom_instruction, " \t\r\n").len > 0;
         const require_schema = (req.reason != .manual and !has_custom);
         const enforce_progress = (req.reason != .manual);
-        if (compaction_mod.validateSummary(cfg, final_summary_buf.items, summary_tokens, plan.dropped_tokens, enforce_progress, require_schema)) |fail| {
+        if (compaction_mod.validateSummary(final_summary_buf.items, summary_tokens, plan.dropped_tokens, enforce_progress, require_schema)) |fail| {
             self.recordLayer3Failure(act_id, req.reason, fail, tokens_before, sum_res.gen_ms, sum_res.usage, offload_path);
             return .{ .failed = fail };
         }
@@ -2540,7 +2540,6 @@ pub const AgentLoop = struct {
             .keep_recent_min_turns = self.config.compaction_keep_recent_min_turns,
             .overflow_keep_recent_tokens = 10_000,
             .overflow_keep_recent_min_turns = 1,
-            .summary_max_tokens = self.config.compaction_summary_max_tokens,
             .min_dropped_tokens = 2_000,
             .max_consecutive_failures = self.config.compaction_max_consecutive_failures,
         };
@@ -2562,13 +2561,7 @@ pub const AgentLoop = struct {
     /// Record a successful compaction and rewrite history around the boundary.
     pub fn applyCompaction(self: *AgentLoop, act_id: usize, plan: history_mod.compaction.Plan, summary: []const u8) !void {
         const summary_tokens: u64 = @intCast(self.token_estimator.estimate(summary));
-        const cfg = self.compactionConfig();
 
-        if (!history_mod.compaction.summaryWithinCap(cfg, summary_tokens)) {
-            // §7.5: an oversized summary is a failure, not a bigger context.
-            _ = self.recordCompactionFailure(act_id, "summary exceeded cap");
-            return error.CompactionSummaryTooLarge;
-        }
         // Reject zero/negative-progress automatic compactions where the summary
         // is at least as large as the dropped prefix (#78).
         if (act_id > 0 and plan.dropped_tokens > 0 and summary_tokens >= plan.dropped_tokens) {

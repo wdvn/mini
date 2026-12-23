@@ -168,7 +168,6 @@ pub const LoopAndExecutionSettings = struct {
     compaction_trigger_tokens: u64,
     compaction_keep_recent_tokens: u64,
     compaction_keep_recent_min_turns: usize,
-    compaction_summary_max_tokens: u64,
     compaction_max_consecutive_failures: usize,
     compaction_custom_instruction: []const u8,
     compaction_cheap_summarizer: bool,
@@ -207,7 +206,6 @@ pub fn resolveLoopAndExecutionSettings(env_map: *const std.process.Environ.Map) 
         .compaction_trigger_tokens = if (env_map.get("MINI_COMPACT_TRIGGER_TOKENS")) |v| std.fmt.parseInt(u64, v, 10) catch 0 else 0,
         .compaction_keep_recent_tokens = if (env_map.get("MINI_COMPACTION_KEEP_RECENT_TOKENS")) |v| std.fmt.parseInt(u64, v, 10) catch 20_000 else 20_000,
         .compaction_keep_recent_min_turns = if (env_map.get("MINI_COMPACTION_KEEP_RECENT_MIN_TURNS")) |v| std.fmt.parseInt(usize, v, 10) catch 2 else 2,
-        .compaction_summary_max_tokens = if (env_map.get("MINI_COMPACTION_SUMMARY_MAX_TOKENS")) |v| std.fmt.parseInt(u64, v, 10) catch 4_000 else 4_000,
         .compaction_max_consecutive_failures = if (env_map.get("MINI_COMPACTION_MAX_CONSECUTIVE_FAILURES")) |v| std.fmt.parseInt(usize, v, 10) catch 3 else 3,
         .compaction_custom_instruction = env_map.get("MINI_COMPACTION_CUSTOM_INSTRUCTION") orelse "",
         .compaction_cheap_summarizer = if (env_map.get("MINI_COMPACTION_CHEAP_SUMMARIZER")) |v| (!std.mem.eql(u8, v, "0") and !std.mem.eql(u8, v, "false")) else true,
@@ -405,7 +403,6 @@ pub fn applyLoopAndSessionToConfig(
     cfg.compaction_trigger_tokens = l.compaction_trigger_tokens;
     cfg.compaction_keep_recent_tokens = l.compaction_keep_recent_tokens;
     cfg.compaction_keep_recent_min_turns = l.compaction_keep_recent_min_turns;
-    cfg.compaction_summary_max_tokens = l.compaction_summary_max_tokens;
     cfg.compaction_max_consecutive_failures = l.compaction_max_consecutive_failures;
     cfg.compaction_custom_instruction = l.compaction_custom_instruction;
     cfg.compaction_cheap_summarizer = l.compaction_cheap_summarizer;

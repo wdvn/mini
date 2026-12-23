@@ -169,8 +169,6 @@ pub const Config = struct {
     compaction_keep_recent_tokens: u64 = 20_000,
     /// Never compact below this many recent turns.
     compaction_keep_recent_min_turns: usize = 2,
-    /// Hard cap on the summary itself.
-    compaction_summary_max_tokens: u64 = 4_000,
     /// Consecutive failed compactions before the breaker disables auto mode.
     compaction_max_consecutive_failures: usize = 3,
     /// Replaces the default summary prompt entirely (empty = use default).
@@ -323,7 +321,6 @@ pub const JsonConfig = struct {
     compaction_trigger_tokens: ?u64 = null,
     compaction_keep_recent_tokens: ?u64 = null,
     compaction_keep_recent_min_turns: ?usize = null,
-    compaction_summary_max_tokens: ?u64 = null,
     compaction_max_consecutive_failures: ?usize = null,
     compaction_custom_instruction: ?[]const u8 = null,
     compaction_cheap_summarizer: ?bool = null,

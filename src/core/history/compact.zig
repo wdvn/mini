@@ -337,7 +337,7 @@ test "§12: the verbatim tail is byte-identical before and after boundary compac
     defer h.deinit();
     try p2BuildTurns(&h, alloc, 8, 200);
 
-    const cfg = compaction_mod.Config{ .keep_recent_min_turns = 3, .keep_recent_tokens = 0, .summary_max_tokens = 8_000 };
+    const cfg = compaction_mod.Config{ .keep_recent_min_turns = 3, .keep_recent_tokens = 0 };
     const plan = compaction_mod.planCompaction(&h, cfg, p2Est, undefined);
     try std.testing.expect(plan.dropped > 0);
 

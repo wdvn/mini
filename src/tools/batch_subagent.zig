@@ -233,14 +233,16 @@ test "batch_subagent: depth check logic" {
     if (env_map == null) return error.SkipZigTest;
 
     const em = env_map.?;
-    const prev_depth = em.get("MINI_SUBAGENT_DEPTH");
-    const prev_max = em.get("MINI_MAX_SUBAGENT_DEPTH");
+    var prev_depth_buf: [24]u8 = undefined;
+    var prev_max_buf: [24]u8 = undefined;
+    const prev_depth = subagent.copyEnvVal(em.get("MINI_SUBAGENT_DEPTH"), &prev_depth_buf);
+    const prev_max = subagent.copyEnvVal(em.get("MINI_MAX_SUBAGENT_DEPTH"), &prev_max_buf);
 
     em.put("MINI_SUBAGENT_DEPTH", "2") catch {};
     em.put("MINI_MAX_SUBAGENT_DEPTH", "2") catch {};
     defer {
-        if (prev_depth) |v| em.put("MINI_SUBAGENT_DEPTH", v) catch {} else em.put("MINI_SUBAGENT_DEPTH", "0") catch {};
-        if (prev_max) |v| em.put("MINI_MAX_SUBAGENT_DEPTH", v) catch {} else em.put("MINI_MAX_SUBAGENT_DEPTH", "0") catch {};
+        em.put("MINI_SUBAGENT_DEPTH", prev_depth orelse "0") catch {};
+        em.put("MINI_MAX_SUBAGENT_DEPTH", prev_max orelse "0") catch {};
     }
 
     const res = try executeTool(testing.allocator, main.getIo(), "{\"tasks\":[\"task1\",\"task2\"]}");
@@ -256,14 +258,16 @@ test "batch_subagent: invalid tasks element skipped without spawning process" {
     if (env_map == null) return error.SkipZigTest;
 
     const em = env_map.?;
-    const prev_depth = em.get("MINI_SUBAGENT_DEPTH");
-    const prev_max = em.get("MINI_MAX_SUBAGENT_DEPTH");
+    var prev_depth_buf: [24]u8 = undefined;
+    var prev_max_buf: [24]u8 = undefined;
+    const prev_depth = subagent.copyEnvVal(em.get("MINI_SUBAGENT_DEPTH"), &prev_depth_buf);
+    const prev_max = subagent.copyEnvVal(em.get("MINI_MAX_SUBAGENT_DEPTH"), &prev_max_buf);
 
     em.put("MINI_SUBAGENT_DEPTH", "0") catch {};
     em.put("MINI_MAX_SUBAGENT_DEPTH", "2") catch {};
     defer {
-        if (prev_depth) |v| em.put("MINI_SUBAGENT_DEPTH", v) catch {} else em.put("MINI_SUBAGENT_DEPTH", "0") catch {};
-        if (prev_max) |v| em.put("MINI_MAX_SUBAGENT_DEPTH", v) catch {} else em.put("MINI_MAX_SUBAGENT_DEPTH", "0") catch {};
+        em.put("MINI_SUBAGENT_DEPTH", prev_depth orelse "0") catch {};
+        em.put("MINI_MAX_SUBAGENT_DEPTH", prev_max orelse "0") catch {};
     }
 
     const res = try executeTool(testing.allocator, main.getIo(), "{\"tasks\":[123, {\"x\":1}]}");

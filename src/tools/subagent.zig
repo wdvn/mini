@@ -23,12 +23,7 @@ const MAX_OUTPUT = 128 * 1024;
 
 /// Retrieve current subagent recursion depth from environment.
 pub fn getCurrentDepth() usize {
-    if (main.getEnvironMap()) |em| {
-        if (em.get("MINI_SUBAGENT_DEPTH")) |v| {
-            return std.fmt.parseInt(usize, v, 10) catch 0;
-        }
-    }
-    return 0;
+    return getCurrentDepthIn(main.getEnvironMap());
 }
 
 /// Retrieve maximum allowed subagent depth from configuration or default.
@@ -56,17 +51,39 @@ pub fn depthGuardMessage(alloc: Allocator, noun: []const u8) !?[]u8 {
 
 /// RAII-ish bump of MINI_SUBAGENT_DEPTH+1; the returned value must be passed to
 /// `restoreDepth` once the child process has been spawned.
+///
+/// The previous value is copied into `prev_buf` instead of borrowing the
+/// slice returned by `Environ.Map.get()`: `Environ.Map.put()` frees the
+/// map-owned value buffer, so a borrowed slice would dangle and make the
+/// later `put()` copy from freed memory (seen as `@memcpy arguments alias`).
 pub const DepthBump = struct {
     env_map: ?*std.process.Environ.Map,
-    prev: ?[]const u8,
+    prev_buf: [24]u8 = undefined,
+    prev_len: usize = 0,
+    had_prev: bool = false,
+
+    fn prev(self: *const DepthBump) ?[]const u8 {
+        if (!self.had_prev) return null;
+        return self.prev_buf[0..self.prev_len];
+    }
 };
 
 pub fn bumpDepth() DepthBump {
-    var bump = DepthBump{ .env_map = main.getEnvironMap(), .prev = null };
+    return bumpDepthIn(main.getEnvironMap());
+}
+
+pub fn bumpDepthIn(env_map: ?*std.process.Environ.Map) DepthBump {
+    var bump = DepthBump{ .env_map = env_map };
     var buf: [16]u8 = undefined;
-    const text = std.fmt.bufPrint(&buf, "{d}", .{getCurrentDepth() + 1}) catch "1";
+    const text = std.fmt.bufPrint(&buf, "{d}", .{getCurrentDepthIn(env_map) + 1}) catch "1";
     if (bump.env_map) |em| {
-        bump.prev = em.get("MINI_SUBAGENT_DEPTH");
+        if (em.get("MINI_SUBAGENT_DEPTH")) |old| {
+            if (old.len <= bump.prev_buf.len) {
+                @memcpy(bump.prev_buf[0..old.len], old);
+                bump.prev_len = old.len;
+                bump.had_prev = true;
+            }
+        }
         em.put("MINI_SUBAGENT_DEPTH", text) catch {};
     }
     return bump;
@@ -74,8 +91,17 @@ pub fn bumpDepth() DepthBump {
 
 pub fn restoreDepth(bump: DepthBump) void {
     if (bump.env_map) |em| {
-        em.put("MINI_SUBAGENT_DEPTH", bump.prev orelse "0") catch {};
+        em.put("MINI_SUBAGENT_DEPTH", bump.prev() orelse "0") catch {};
     }
+}
+
+pub fn getCurrentDepthIn(env_map: ?*std.process.Environ.Map) usize {
+    if (env_map) |em| {
+        if (em.get("MINI_SUBAGENT_DEPTH")) |v| {
+            return std.fmt.parseInt(usize, v, 10) catch 0;
+        }
+    }
+    return 0;
 }
 
 /// Turn a child termination status into a tool-result string. Failures are
@@ -338,6 +364,44 @@ fn emitLine(tag: []const u8, line: []const u8) void {
 // Unit Tests
 // ---------------------------------------------------------------------------
 
+/// Copy an environ-map value into `buf` so it survives later `put()` calls
+/// (which free the map-owned value buffer). Returns null if absent/too long.
+pub fn copyEnvVal(value: ?[]const u8, buf: []u8) ?[]const u8 {
+    const v = value orelse return null;
+    if (v.len > buf.len) return null;
+    @memcpy(buf[0..v.len], v);
+    return buf[0..v.len];
+}
+
+test "subagent: bumpDepth/restoreDepth does not dangle the map value slice" {
+    const testing = std.testing;
+
+    // Use a local map with the testing allocator so the check always runs
+    // (no dependency on the process-global environ map) and so a dangling
+    // read is caught deterministically (freed memory is poisoned).
+    var em = std.process.Environ.Map.init(testing.allocator);
+    defer em.deinit();
+
+    try em.put("MINI_SUBAGENT_DEPTH", "1");
+    try em.put("MINI_MAX_SUBAGENT_DEPTH", "4");
+
+    const bump = bumpDepthIn(&em);
+    // The value is owned by the map and freed by put(); with the old
+    // slice-borrowing code this returned poisoned bytes / aliased @memcpy.
+    try testing.expectEqualStrings("2", em.get("MINI_SUBAGENT_DEPTH").?);
+    restoreDepth(bump);
+    try testing.expectEqualStrings("1", em.get("MINI_SUBAGENT_DEPTH").?);
+
+    // Repeated bump/restore cycles must keep working.
+    var i: usize = 0;
+    while (i < 8) : (i += 1) {
+        const b = bumpDepthIn(&em);
+        try testing.expectEqualStrings("2", em.get("MINI_SUBAGENT_DEPTH").?);
+        restoreDepth(b);
+        try testing.expectEqualStrings("1", em.get("MINI_SUBAGENT_DEPTH").?);
+    }
+}
+
 test "subagent: depth check logic" {
     const testing = std.testing;
 
@@ -345,14 +409,16 @@ test "subagent: depth check logic" {
     if (env_map == null) return error.SkipZigTest;
 
     const em = env_map.?;
-    const prev_depth = em.get("MINI_SUBAGENT_DEPTH");
-    const prev_max = em.get("MINI_MAX_SUBAGENT_DEPTH");
+    var prev_depth_buf: [24]u8 = undefined;
+    var prev_max_buf: [24]u8 = undefined;
+    const prev_depth = copyEnvVal(em.get("MINI_SUBAGENT_DEPTH"), &prev_depth_buf);
+    const prev_max = copyEnvVal(em.get("MINI_MAX_SUBAGENT_DEPTH"), &prev_max_buf);
 
     em.put("MINI_SUBAGENT_DEPTH", "2") catch {};
     em.put("MINI_MAX_SUBAGENT_DEPTH", "2") catch {};
     defer {
-        if (prev_depth) |v| em.put("MINI_SUBAGENT_DEPTH", v) catch {} else em.put("MINI_SUBAGENT_DEPTH", "0") catch {};
-        if (prev_max) |v| em.put("MINI_MAX_SUBAGENT_DEPTH", v) catch {} else em.put("MINI_MAX_SUBAGENT_DEPTH", "0") catch {};
+        em.put("MINI_SUBAGENT_DEPTH", prev_depth orelse "0") catch {};
+        em.put("MINI_MAX_SUBAGENT_DEPTH", prev_max orelse "0") catch {};
     }
 
     try testing.expectEqual(@as(usize, 2), getCurrentDepth());

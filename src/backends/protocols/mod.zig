@@ -460,7 +460,8 @@ pub const StreamCtx = struct {
                 else
                     try std.fmt.allocPrint(self.alloc, "call_{d}", .{ti});
                 errdefer self.alloc.free(id);
-                const name = try self.alloc.dupe(u8, tc.name.items);
+                const clean_name = sanitizeToolName(tc.name.items) orelse "";
+                const name = try self.alloc.dupe(u8, clean_name);
                 errdefer self.alloc.free(name);
                 const args = if (tc.args.items.len > 0)
                     try self.alloc.dupe(u8, tc.args.items)
@@ -555,4 +556,25 @@ test "StreamCtx raw debug snippet keeps small payload verbatim and oversized pay
         try std.testing.expect(std.mem.indexOf(u8, snap, "\"message\":\"upstream rate limit\"") != null);
         try std.testing.expect(std.mem.endsWith(u8, snap, "{\"type\":\"response.failed\"}"));
     }
+}
+
+test "StreamCtx finalizeToolCalls sanitizes tool names and flags invalid names as malformed" {
+    const alloc = std.testing.allocator;
+
+    var ctx = StreamCtx.init(alloc);
+    defer ctx.deinit();
+
+    try ctx.mergeToolCallDelta(0, "c0", "codeact<｜DSML｜function_calls>", "{\"code\":\"1\"}");
+    try ctx.mergeToolCallDelta(1, "c1", "bash\n", "{\"command\":\"ls\"}");
+    try ctx.mergeToolCallDelta(2, "c2", "<bad>", "{}");
+    ctx.terminal_event_received = true;
+    ctx.response.stop_reason = .tool_use;
+    ctx.response.generation_stop = .tool_call;
+
+    try ctx.finalizeToolCalls();
+    try std.testing.expectEqual(@as(usize, 3), ctx.response.content.items.len);
+    try std.testing.expectEqualStrings("codeact", ctx.response.content.items[0].tool_use.name);
+    try std.testing.expectEqualStrings("bash", ctx.response.content.items[1].tool_use.name);
+    try std.testing.expectEqualStrings("", ctx.response.content.items[2].tool_use.name);
+    try std.testing.expectEqual(proto.ResponseValidity.malformed_tool_call, proto.classifyResponse(&ctx.response, false));
 }

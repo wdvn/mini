@@ -28,6 +28,7 @@ const json_mod = @import("../core/json.zig");
 const utils = @import("../core/utils.zig");
 const signals = @import("../core/signals.zig");
 const provider = @import("../backends/provider.zig");
+const agent_parsing = @import("../core/agent/parsing.zig");
 const main = @import("../main.zig");
 
 /// Calculate visual display length (number of visible columns on terminal) of a string,
@@ -250,12 +251,7 @@ pub const StreamEventParser = struct {
     }
 
     fn isCodeActLanguage(lang: []const u8) bool {
-        return std.mem.eql(u8, lang, "js") or
-            std.mem.eql(u8, lang, "javascript") or
-            std.mem.eql(u8, lang, "ts") or
-            std.mem.eql(u8, lang, "typescript") or
-            std.mem.eql(u8, lang, "codeact") or
-            std.mem.eql(u8, lang, "node");
+        return agent_parsing.isCodeActLanguage(lang);
     }
 
     fn feedInThink(

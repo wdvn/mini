@@ -43,14 +43,14 @@ The OpenAI backend supports any API that adheres to OpenAI wire formats, includi
 
 Modern reasoning models (such as o-series, GPT-5.x, or custom reasoning proxies) often require the newer **Responses API** when combining function calling with reasoning output, whereas standard models utilize the **Chat Completions API**.
 
-When `OPENAI_PROTOCOL=auto` (default):
+When `MINI_PROTOCOL=auto` (default; legacy alias `OPENAI_PROTOCOL`):
 1. **Model ID Probing**: Checks model prefixes to select the most probable endpoint.
 2. **Dynamic Fallback**: If an initial request to `/chat/completions` fails with an HTTP 400 error indicating schema or protocol incompatibility, the client automatically falls back to `/responses` (and vice-versa).
 3. **Session Protocol Cache**: Once a successful exchange occurs, the negotiated protocol is stored in process memory, eliminating probing latency for all subsequent turns in that session.
 
 ### 2.2. Provider Profiles (`src/backends/providers/mod.zig`)
 
-Different inference providers implement slight variations of the OpenAI specification. `mini-agent` normalizes these behaviors using **Provider Profiles** (`OPENAI_COMPAT_PROVIDER`).
+Different inference providers implement slight variations of the OpenAI specification. `mini-agent` normalizes these behaviors using **Provider Profiles** (`MINI_PROVIDER`, legacy alias `OPENAI_COMPAT_PROVIDER`).
 
 All built-in profiles live in one table (`providers/mod.zig`): each provider is a
 `Def` row holding its key, its `ProviderProfile`, and the URL substrings used for
@@ -60,16 +60,17 @@ row; there is no per-provider file to copy.
 
 | Profile | Target Provider | Characteristics & Normalization |
 |---|---|---|
-| `deepseek` | DeepSeek official / OpenRouter | Responses/Chat protocols; strips Chinese thinking tags (`<思考>`, `<推理>`); normalizes `"medium"`/`"minimal"` effort to `"low"` for DeepSeek V4 models in `src/backends/capabilities.zig`. |
-| `qwen` | Alibaba Cloud DashScope | Manages function calling schema quirks for Qwen series. |
-| `minimax` | MiniMax Hailuo | Custom tool calling serialization adjustments. |
-| `glm` | Zhipu AI | Strips Chinese thinking tags (`<思考>`, `<推理>`). |
-| `kimi` | Moonshot AI | Formats reasoning parameters; supports large context sliding. |
-| `xai` | xAI Grok | Adapts thinking effort formatting. |
-| `openai` | OpenAI official | Standard Responses API (`/responses`) and Chat Completions API. |
-| `vllm` | Self-hosted vLLM | Optimizes streaming chunks without reasoning payload overhead. |
-| `agnes` | Agnes AI gateway | Chat Completions profile for Agnes LLM endpoints. |
-| `generic` | Generic OpenAI-compat / LM Studio | Standard Chat Completions, Responses API, and vision (`image_url` / `input_image`) support. |
+| `deepseek` | DeepSeek official | `chat_completions` only (never Responses API); `reasoning_field = reasoning_content`; `echo_policy = echo_required` (must echo `reasoning_content` in assistant history); `thinking_tags = none`; `reasoning_param = unsupported`; normalizes `"medium"`/`"minimal"` effort to `"low"` for DeepSeek V4 models in `src/backends/capabilities.zig`. |
+| `qwen` | Qwen / DashScope | `chat_completions`; `reasoning_field = both`; `echo_policy = drop`; English + Chinese thinking tags (`<思考>`, `<推理>`); top-level `reasoning_effort`. |
+| `minimax` | MiniMax | `chat_completions`; `reasoning_field = reasoning_content`; `echo_policy = drop`; English + Chinese thinking tags; `reasoning_param = unsupported`; `supports_stream_options = false`. |
+| `glm` | GLM / ZhipuAI | `chat_completions`; `reasoning_field = reasoning_content`; `echo_policy = drop`; English + Chinese thinking tags; `reasoning_param = unsupported`; `supports_stream_options = false`. |
+| `kimi` | Kimi / Moonshot | `chat_completions`; `reasoning_field = reasoning_content`; `echo_policy = drop`; English thinking tags; top-level `reasoning_effort`. |
+| `xai` | xAI Grok | `responses` API default; `reasoning_field = reasoning`; `echo_policy = drop`; `thinking_tags = none`; nested `reasoning` object; `use_completion_tokens = true`. |
+| `openai` | OpenAI official | `auto` protocol; `reasoning_field = reasoning`; `echo_policy = drop`; `thinking_tags = none`; top-level `reasoning_effort`; `use_completion_tokens = true`. |
+| `vllm` | Self-hosted vLLM | `chat_completions`; `reasoning_field = both`; `echo_policy = drop`; English thinking tags; top-level `reasoning_effort`. |
+| `agnes` | Agnes AI | `chat_completions`; `reasoning_field = reasoning_content`; `echo_policy = drop`; English thinking tags; top-level `reasoning_effort`. |
+| `openrouter` | OpenRouter (`openrouter.ai`) | `auto` protocol; `reasoning_field = both`; `echo_policy = drop`; English thinking tags; nested `reasoning` object. |
+| `generic` | Generic OpenAI-compat / LM Studio | `auto` protocol; `reasoning_field = both`; `echo_policy = drop`; English thinking tags; top-level `reasoning_effort`. |
 
 ### 2.3. JavaScript Provider Adapters
 

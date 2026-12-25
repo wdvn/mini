@@ -2,7 +2,7 @@
 
 ## 1. Multi-Tier Skills Architecture (RFC-031)
 
-`mini-agent` implements the **Multi-Tier Skills Specification** ([RFC-031](rfc_031_multi_tier_skills_proposal.md)), upgrading skills from flat single-file markdown guides into structured capability packages compliant with `agentskills.io` standards.
+`mini-agent` implements the **Multi-Tier Skills Specification (RFC-031)**, upgrading skills from flat single-file markdown guides into structured capability packages compliant with `agentskills.io` standards.
 
 ---
 
@@ -87,6 +87,7 @@ requires_tools:
 Agents can access skill sub-resources through two complementary interfaces:
 
 ### 5.1. Via the `skills` Native Tool
+Supports `operation="list"`, `operation="search"` (with `query` and optional `limit`, default `10`), and `operation="detail"`:
 ```json
 {
   "operation": "detail",
@@ -114,10 +115,7 @@ console.log("Schema length:", schema.length);
 
 ## 6. Custom REPL Slash Commands
 
-In addition to skills, projects and users can define interactive slash commands:
-
-### 6.1. Workspace Slash Commands
-Any markdown file located in `.agent/commands/<name>.md` becomes an interactive `/<name>` command in REPL mode:
+Projects can define interactive workspace slash commands as markdown templates under `${MINI_AGENT_FOLDER:-.agent}/commands/<name>.md` (up to **128 KB** each):
 
 ```markdown
 <!-- .agent/commands/audit.md -->
@@ -129,7 +127,4 @@ Verify:
 Output findings in a table with columns: Severity, File, Description.
 ```
 
-Typing `/audit` in the interactive REPL injects this structured prompt into the conversation turn.
-
-### 6.2. Global Slash Commands
-Global commands can be defined in `~/.mini/commands/<name>.md`, providing universal shortcuts across all workspaces.
+Typing `/audit` in the interactive REPL expands and submits the template as the prompt turn. Argument substitution supports `$ARGUMENTS` (full argument string) and positional placeholders `$1` through `$9`.

@@ -1,6 +1,6 @@
 # RFC 002: SQLite as the Metrics & Observability Store
 
-**Status:** Phase 0 & Phase 1 implemented; Phase 2 (read path) pending
+**Status:** Implemented (Phases 0–3 complete; SQLite is the default metrics backend)
 **Author:** mini-agent
 **Created:** 2026-11-29
 **Revised:** 2026-11-29 (Phase 0 contract + Phase 1 shadow write implemented and measured)

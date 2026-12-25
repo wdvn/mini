@@ -1,6 +1,6 @@
 # Graph engine
 
-`src/lib/graph.zig` exposes a directed, attributed graph API with mutable storage, compact traversal views, graph algorithms, and serialization. MemAct uses it to replay procedural-graph events and derive tool-workflow guidance.
+`src/lib/graph.zig` exposes a directed, attributed graph API with mutable storage, compact traversal views, graph algorithms, and serialization. MemAct uses it to replay procedural-graph events and record learned tool transitions.
 
 ## Module layout
 
@@ -111,10 +111,10 @@ The graph engine applies one event at a time. Reading JSONL files and deciding h
 
 The integration flow is:
 
-1. Tool completion records a transition in `PGraphStore` (`src/core/agent.zig:745-751`).
-2. Frequent eligible transitions can be promoted to graph edges (`src/core/memact/graph_store.zig:637-668`).
-3. `serializeGuidance()` extracts h-hop guidance around the latest action (`src/core/memact/graph_store.zig:575-609`).
-4. The step pipeline may append that guidance as a temporary user message (`src/core/agent_step.zig:54-80`).
+1. Tool completion records a transition in `PGraphStore` (`src/core/agent/loop.zig` → `pg.recordTransition(...)`).
+2. Frequent eligible transitions are promoted to graph edges in `src/core/memact/graph_store.zig` (when `memact_pg_auto_populate` is enabled).
+
+Online prompt guidance injection from the graph is no longer performed during the step pipeline.
 
 ## Tests
 

@@ -1,5 +1,8 @@
 # RFC 002 — handoff note (Phase 3 done: 3.1 flipped, 3.2 as a session count)
 
+> [!NOTE]
+> Historical handoff note — RFC 002 Phases 0–3 have been merged into `main`; retained for the metrics implementation pitfalls checklist below.
+
 Working state as of branch `pr/rfc002-metrics-sqlite`. This is a scratch note for
 resuming work, not part of the RFC. The authoritative design lives in
 `rfc_002_sqlite_metrics_proposal.md`; this file records only what was verified,

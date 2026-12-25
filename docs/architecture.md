@@ -82,12 +82,12 @@ The following diagram illustrates the end-to-end data flow and component relatio
                       ▼
     ┌────────────────────────────────────────────────────────┐
     │ Persistence, Telemetry & Storage Engine                │
-    │  - MemAct Memory Store (~/.mini/memory/memory.jsonl)   │
-    │  - Procedural Graph (~/.mini/memory/pgraph.jsonl)      │
+    │  - MemAct Memory Store (~/.mini/memory/<hash>/memory.jsonl)
+    │  - Procedural Graph (~/.mini/memory/<hash>/pgraph.jsonl)
     │  - SQLite Metrics Store (~/.mini/metrics.db)           │
     │  - Durable Task Store (~/.mini/tasks/)                 │
     │  - CAS File Snapshots (~/.mini/cas/)                   │
-    │  - Write-Ahead Journal (~/.mini/sessions/journal_*.log)│
+    │  - Write-Ahead Journal (~/.mini/sessions/journal_*.jsonl)
     └────────────────────────────────────────────────────────┘
 ```
 
@@ -104,21 +104,23 @@ The agent loop (`loop.zig`, `turn.zig`, `step.zig`, `execution.zig`, `loop_monit
 3. **Execution Routing**:
    - If the model emits standard text with an `end_turn` signal (passing validation), the turn finalizes and control returns to the user.
    - If the model emits a ```js code block (CodeAct mode) or JSON `tool_use`, the payload is routed to the runtime layer, while `loop_monitor.zig` tracks exploratory/read-only calls (including read-only `bash` commands) for circuit breaking.
-4. **Observation & Recovery Feedback**: Tool stdout/stderr, return values, and business errors (`is_error`) are recorded as `tool_result` messages; watchdog/recovery observations are appended as user-role `<system-event>` messages to avoid assistant-prefix continuation bugs.
-5. **Reactive Context Compaction**: If an API call fails with HTTP 400 (Context Length Exceeded), the compaction engine automatically triggers, creating an extractive summary of turns at index 1 while preserving the root user prompt at index 0, and re-dispatches the request.
+4. **Observation & Recovery Feedback**: Tool stdout/stderr, return values, and business errors (`is_error`) are recorded as `tool_result` messages; loop-guard/recovery observations are appended as user-role `<system-event>` messages to avoid assistant-prefix continuation bugs.
+5. **Layered Context Compaction**: Uses a 3-layer pipeline (`src/core/history/`): Layer 3 unified summarizing compactor (`compaction.zig`) handles threshold triggers (`0.75`), `compress_done` phase boundaries, manual `/compact`, and HTTP 400 overflow recovery; Layer 2 micro-compaction (`microcompact.zig`) offloads aged oversized tool results; Layer 1 clearing (`clearing.zig`) is disabled by default as an emergency fallback.
 
 ### 3.2. CodeAct JavaScript Engine (`src/runtime/`)
 
 The CodeAct runtime executes model-generated JavaScript in a controlled environment:
 
-- **Per-Act VM Isolation**: Each execution turn initializes an independent `JSContext`. This eliminates variable shadowing errors (`const`/`let` re-declarations) and prevents leaky state across turns while sharing the underlying `JSRuntime`.
-- **Resource Sandboxing**: Configured with a 128 MB heap ceiling and a 1 MB stack limit. A preemptive interrupt watchdog halts script execution if a synchronous CPU burst exceeds 5.0 seconds.
+- **Per-Act VM Isolation**: Each evaluation runs `resetContext()`, which tears down and initializes a fresh `JSRuntime` and `JSContext`. This eliminates variable shadowing errors (`const`/`let` re-declarations) and prevents leaky state across turns while keeping `ProcessManager` and host C-ABI state persistent.
+- **Resource Sandboxing**: Configured with a 128 MB heap ceiling and a 1 MB stack limit. A preemptive 5.0-second CPU-burst guard (extended on I/O via `renewActivity()`) works alongside the enclosing per-tool-call wall-clock deadline (`src/core/tool_timeout.zig`, default 600s for `codeact`).
 - **C-ABI Bridge (`src/runtime/js_bindings.zig`)**: Maps all native capabilities to `mini.*` methods:
   - File operations (`mini.read`, `mini.write`, `mini.patch`, `mini.exists`, `mini.stat`)
+  - Search (`mini.glob`, `mini.grep`)
   - Command execution (`mini.sh`, `mini.shStream`, `mini.shBackground`)
   - Process lifecycle (`mini.jobStatus`, `mini.jobLogs`, `mini.jobKill`)
   - Network & session telemetry (`mini.http`, `mini.sessions`, `mini.sessionDetail`, `mini.sessionKill`)
   - Skill & artifact helpers (`mini.skill`, `mini.artifact`)
+  - MemAct memory (`mini.memoryWrite`, `mini.memoryRecall`, `mini.memoryRead`, `mini.memoryDelete`)
   - Dynamic thinking regulation (`mini.setThinking`)
 - **Safety Interceptor**: Automatically converts legacy pseudo-XML tags (such as `<file_read>` or `<bash>`) into syntactically valid JavaScript before evaluation.
 
@@ -128,7 +130,7 @@ All tool executions—whether initiated via CodeAct `mini.*` calls or direct JSO
 
 - **Allowlist & Blocklist**: If `MINI_TOOL_ALLOWLIST` is defined, only explicitly enumerated tools may execute. If `MINI_TOOL_BLOCKLIST` is defined, listed tools are denied. The allowlist takes precedence.
 - **Execution Guard**: Checks loop frequency counters and dedup hashes before allowing execution.
-- **MCP Client Bridge (`src/tooling/mcp.zig`)**: Connects to external servers over stdio JSON-RPC 2.0. Discovered tools are dynamically exposed under the `<server>__<tool>` namespace.
+- **MCP Client Bridge (`src/tooling/mcp.zig`)**: Connects to external servers over stdio JSON-RPC 2.0 (lazy on-demand by default) and Streamable HTTP (`POST /mcp`). Discovered tools are dynamically exposed under the `<server>__<tool>` namespace.
 
 ### 3.4. Provider Abstraction & Dual-Protocol Negotiation (`src/backends/`)
 
@@ -140,7 +142,7 @@ All tool executions—whether initiated via CodeAct `mini.*` calls or direct JSO
   - `messages.zig` (`POST /messages`) — Anthropic Messages API streaming, extended thinking budgets, prompt caching, and base64 `image` blocks (including inside `tool_result.content` arrays).
   - `decisions.zig` (`POST /api/alpha/decisions`) — OpenRouter Decision Models text-only protocol.
 - **Dual-Protocol Auto-Negotiation & Cache**: Automatically arbitrates between Chat Completions and Responses APIs and caches the working protocol per session.
-- **Provider Profiles (`backends/providers/mod.zig`)**: Dedicated profiles for `deepseek`, `qwen`, `minimax`, `glm`, `kimi`, `xai`, `openai`, `vllm`, `agnes`, and `generic`, plus custom ES5 JS adapters (`backends/js_provider.zig`) and `<思考>`/`<推理>` thinking tag filtering (`backends/thinking_filter.zig`).
+- **Provider Profiles (`backends/providers/mod.zig`)**: Dedicated profiles for `deepseek`, `qwen`, `minimax`, `glm`, `kimi`, `xai`, `openai`, `vllm`, `agnes`, `openrouter`, and `generic`, plus custom ES5 JS adapters (`backends/js_provider.zig`) and `<思考>`/`<推理>` thinking tag filtering (`backends/thinking_filter.zig`).
 
 ### 3.5. Memory & Procedural Graph Engine (`src/core/memact/`, `src/lib/graph/`)
 
@@ -150,7 +152,6 @@ Context awareness is sustained across long sessions through two complementary me
 2. **Procedural Knowledge Graph (`src/lib/graph.zig`)**:
    - Directed attributed graph serialized to `pgraph.jsonl`.
    - Converted on-demand to **Compressed Sparse Row (CSR)** and **Compressed Sparse Column (CSC)** compact arrays for sub-millisecond graph traversal.
-   - Computes 2-hop neighborhoods to inject localized procedural guidance into the prompt.
    - Detects cycles via three-color DFS and automatically repairs them.
    - Learns frequent tool transitions ($N \ge 3$) automatically across sessions.
 
@@ -158,11 +159,11 @@ Context awareness is sustained across long sessions through two complementary me
 
 Following RFC-030, tasks survive crashes, interruptions, and power loss:
 
-- **Checkpoint Persistence**: Durable task checkpoints (`~/.mini/tasks/<task_id>/`) and atomic per-act session JSON checkpoints (`src/core/history/backup.zig`) preserve completed acts across crashes or `SIGTERM`/`SIGINT` termination.
+- **Checkpoint Persistence**: Durable task checkpoints (`~/.mini/tasks/<project_hash>/tasks.jsonl` and `~/.mini/tasks/<project_hash>/<task_id>/history.jsonl`) and atomic per-act session JSON checkpoints (`src/core/history/backup.zig`) preserve completed acts across crashes or `SIGTERM`/`SIGINT` termination.
 - **Resumption**: Running `mini --resume <task_id>` or `mini --continue` loads the full conversation history up to the last successful act and continues without redundant work.
 - **Atomic Journaling & SQLite Metrics**: `journal_<pid>.jsonl` records structured act events while `~/.mini/metrics.db` (`src/core/metrics/`) aggregates sessions, acts, token usage, tool error telemetry, and latencies.
 
-### 3.8. Two-Tier Configuration & Context Discovery (`src/core/config/`)
+### 3.7. Two-Tier Configuration & Context Discovery (`src/core/config/`)
 
 The configuration subsystem enforces a clean two-tier separation between user-wide defaults and project-specific constraints:
 
@@ -174,7 +175,7 @@ The configuration subsystem enforces a clean two-tier separation between user-wi
   - Prioritizes project skills (`.agent/skills/`), overriding global skills with matching names.
   - Partitions long-term memory and knowledge graphs by workspace root hash (`~/.mini/memory/<project_hash>/`).
 
-### 3.9. UI Terminal & Stream FSM (`src/ui/`)
+### 3.8. UI Terminal & Stream FSM (`src/ui/`)
 
 - **Line Editor (`ui/editor.zig`)**: Custom byte-based editor supporting UTF-8 character widths, history traversal (↑/↓), word navigation, and an incremental parser for ANSI bracketed paste mode.
 - **Streaming FSM (`ui/chat_stream.zig`)**: Finite-state machine that processes tokens in real-time, cleanly switching between thinking blocks, code evaluation progress spinners, live diff blocks, and markdown text.
@@ -183,16 +184,12 @@ The configuration subsystem enforces a clean two-tier separation between user-wi
 
 ## 4. Concurrency & Process Model
 
-`mini-agent` separates interactive UI, supervision, and execution across a 3-thread coordinator (`src/core/act_queue.zig`) plus managed background jobs:
+`mini-agent` separates interactive UI, execution, background extraction, and managed child processes:
 
-1. **Thread 1 — Main REPL / CLI Thread**: Handles user input, rendering (`TurnRenderer`), and turn dispatch.
-2. **Thread 2 — Watchdog Supervisor (`src/core/watchdog.zig`)**:
-   - Polls `ActCoordinator` state and `recordStreamProgress` telemetry (`think`/`text`/`tool` delta bytes and timestamps).
-   - Auto-extends active `.calling_llm` streams (up to the grace cap) so long thinking/tool streams are not falsely killed as hung.
-   - Consults the 1-call LLM supervisor (passing live stream status) on stalled acts and triggers interrupts cleanly.
-3. **Thread 3 — Act Executor**: Runs LLM streaming requests, evaluates QuickJS scripts (with per-act CPU burst watchdog), and executes tools.
-4. **Background Process Manager (`src/runtime/process_manager.zig`)**:
-   - Spawns detached child processes via `mini.shBackground`, logging stdout/stderr to `~/.mini/jobs/` with polling (`mini.jobStatus`), log slicing (`mini.jobLogs`), and termination (`mini.jobKill`).
+1. **Main REPL / CLI Thread (`src/main.zig`, `src/ui/repl.zig`)**: Handles user input, slash commands, and turn dispatch. In TTY mode, a dedicated terminal output writer thread (`src/ui/terminal.zig`) drains queued writes so streaming output and spinners never interleave.
+2. **Turn Worker Thread (`src/core/agent/loop.zig`, `src/core/agent/turn.zig`)**: Executes multi-act LLM streaming, QuickJS scripts, and native/MCP tools. Every tool call runs under a deterministic per-call wall-clock deadline (`src/core/tool_timeout.zig`, replacing the legacy watchdog) with cooperative `CancelToken` polling and managed process-group `TERM -> grace -> KILL` hooks.
+3. **Async MemAct Extraction Thread (`src/core/agent/loop.zig`)**: Runs background memory extraction after interactive turns (skipped by default in single-shot mode unless `--memact-extract` is passed).
+4. **Background Process Manager (`src/runtime/process_manager.zig`)**: Spawns detached child processes via `mini.shBackground` with managed process groups, logging stdout/stderr to `~/.mini/jobs/` with polling (`mini.jobStatus`), log slicing (`mini.jobLogs`), and termination (`mini.jobKill`).
 
 ---
 

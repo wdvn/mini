@@ -4,7 +4,7 @@
 
 The **Agent Client Protocol (ACP)** is an open, JSON-RPC 2.0 standard over standard input and output (stdio) that allows integrated development environments (IDEs)—such as Zed AI and JetBrains—to control and interact with autonomous agents.
 
-When invoked with `--acp`, `mini-agent` runs in ACP Server mode (`src/acp/server.zig`), transforming the binary into an external agent daemon driven by the IDE.
+When invoked with `--acp`, `mini` (built as `zig-out/bin/mini`, commonly installed as `mini` or `mini-agent`) runs in ACP Server mode (`src/acp/server.zig`), transforming the binary into an external agent daemon driven by the IDE.
 
 ```bash
 mini-agent --acp
@@ -14,7 +14,7 @@ mini-agent --acp
 
 ## 2. Protocol Transport & Handshake
 
-ACP uses JSON-RPC 2.0 framed with standard line-delimited JSON or `Content-Length` headers over `stdin` and `stdout`.
+ACP uses newline-delimited JSON-RPC 2.0 messages over `stdin` and `stdout` (`readLineAlloc` reads one JSON object per line).
 
 ### 2.1. Initialization (`initialize`)
 
@@ -27,14 +27,10 @@ The IDE initiates communication by sending the `initialize` method:
   "id": 1,
   "method": "initialize",
   "params": {
-    "protocolVersion": "1.0",
+    "protocolVersion": 1,
     "clientInfo": {
       "name": "Zed",
       "version": "0.155.0"
-    },
-    "capabilities": {
-      "streaming": true,
-      "toolCalling": true
     }
   }
 }
@@ -46,26 +42,27 @@ The IDE initiates communication by sending the `initialize` method:
   "jsonrpc": "2.0",
   "id": 1,
   "result": {
-    "protocolVersion": "1.0",
+    "protocolVersion": 1,
+    "agentCapabilities": {
+      "loadSession": true,
+      "mcp": true
+    },
     "agentInfo": {
       "name": "mini-agent",
       "version": "1.0.0"
-    },
-    "capabilities": {
-      "streaming": true,
-      "modes": ["codeact", "tools", "auto"],
-      "sessionPersistence": true
     }
   }
 }
 ```
+
+The server also accepts `notifications/initialized` (or `initialized`) notifications as the client acknowledgement and `ping` requests (returning `{}`) for connection liveness checks.
 
 ---
 
 ## 3. Session Lifecycle Methods
 
 ### 3.1. `session/new`
-Creates an isolated session bounded to a workspace directory.
+Creates an isolated session (restoring from `~/.mini/sessions/<sessionId>.json` if that file already exists). Accepts optional `cwd` and client-provided `sessionId`.
 
 #### Request
 ```json
@@ -86,22 +83,46 @@ Creates an isolated session bounded to a workspace directory.
   "jsonrpc": "2.0",
   "id": 2,
   "result": {
-    "sessionId": "acp_sess_1729281234"
+    "sessionId": "sess_1729281234_1"
   }
 }
 ```
 
-### 3.2. `session/prompt`
-Submits a user prompt to the agent and initiates the multi-turn agentic loop.
+### 3.2. `session/load`
+Switches to and restores a previously saved session by `sessionId`.
 
 #### Request
 ```json
 {
   "jsonrpc": "2.0",
   "id": 3,
+  "method": "session/load",
+  "params": {
+    "sessionId": "sess_1729281234_1"
+  }
+}
+```
+
+#### Response
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 3,
+  "result": {}
+}
+```
+
+### 3.3. `session/prompt`
+Submits a user prompt to the agent (expanding any `@artifact:<name>` references) and initiates the multi-turn agentic loop.
+
+#### Request
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 4,
   "method": "session/prompt",
   "params": {
-    "sessionId": "acp_sess_1729281234",
+    "sessionId": "sess_1729281234_1",
     "prompt": "Fix the failing unit tests in test/auth_test.zig"
   }
 }
@@ -117,9 +138,11 @@ While processing the prompt, the agent emits real-time asynchronous notification
      "jsonrpc": "2.0",
      "method": "session/update",
      "params": {
-       "sessionId": "acp_sess_1729281234",
-       "type": "agent_thought_chunk",
-       "content": "Analyzing auth_test.zig failures..."
+       "sessionId": "sess_1729281234_1",
+       "update": {
+         "sessionUpdate": "agent_thought_chunk",
+         "content": { "type": "text", "text": "Analyzing auth_test.zig failures..." }
+       }
      }
    }
    ```
@@ -130,58 +153,78 @@ While processing the prompt, the agent emits real-time asynchronous notification
      "jsonrpc": "2.0",
      "method": "session/update",
      "params": {
-       "sessionId": "acp_sess_1729281234",
-       "type": "agent_message_chunk",
-       "content": "I identified the root cause in token validation."
+       "sessionId": "sess_1729281234_1",
+       "update": {
+         "sessionUpdate": "agent_message_chunk",
+         "content": { "type": "text", "text": "I identified the root cause in token validation." }
+       }
      }
    }
    ```
 
-3. **Tool Execution** (`tool_call` & `tool_call_update`):
+3. **Tool Call Started** (`tool_call`):
    ```json
    {
      "jsonrpc": "2.0",
      "method": "session/update",
      "params": {
-       "sessionId": "acp_sess_1729281234",
-       "type": "tool_call",
-       "callId": "call_1",
-       "tool": "bash",
-       "input": { "command": "zig build test" },
-       "status": "executing"
+       "sessionId": "sess_1729281234_1",
+       "update": {
+         "sessionUpdate": "tool_call",
+         "toolCallId": "call_1",
+         "title": "bash",
+         "status": "in_progress",
+         "rawInput": { "command": "zig build test" }
+       }
      }
    }
    ```
 
-Once the turn completes, the final response is returned:
+4. **Tool Call Finished** (`tool_call_update`):
+   ```json
+   {
+     "jsonrpc": "2.0",
+     "method": "session/update",
+     "params": {
+       "sessionId": "sess_1729281234_1",
+       "update": {
+         "sessionUpdate": "tool_call_update",
+         "toolCallId": "call_1",
+         "status": "completed",
+         "output": "All tests passed."
+       }
+     }
+   }
+   ```
+
+Once the turn completes, the final response returns `stopReason` (`end_turn`, `cancelled`, `rate_limited`, `provider_unavailable`, or `error`):
 ```json
 {
   "jsonrpc": "2.0",
-  "id": 3,
+  "id": 4,
   "result": {
-    "status": "completed",
-    "finishReason": "end_turn"
+    "stopReason": "end_turn"
   }
 }
 ```
 
-### 3.3. `session/cancel`
-Aborts an in-progress generation or tool execution immediately.
+### 3.4. `session/cancel`
+Sets the cancellation flag for the active prompt turn.
 
 #### Request
 ```json
 {
   "jsonrpc": "2.0",
-  "id": 4,
+  "id": 5,
   "method": "session/cancel",
   "params": {
-    "sessionId": "acp_sess_1729281234"
+    "sessionId": "sess_1729281234_1"
   }
 }
 ```
 
-### 3.4. `session/close`
-Finalizes the session and saves context to disk.
+### 3.5. `session/close`
+Finalizes the session, saves context to disk, and clears in-memory history.
 
 ---
 
@@ -189,7 +232,7 @@ Finalizes the session and saves context to disk.
 
 ### 4.1. Zed AI Integration
 
-Add `mini-agent` as an external agent in your Zed configuration (`~/.config/zed/settings.json`):
+Add `mini` as an external agent in your Zed configuration (`~/.config/zed/settings.json`):
 
 ```json
 {
@@ -199,15 +242,16 @@ Add `mini-agent` as an external agent in your Zed configuration (`~/.config/zed/
         "command": "mini-agent",
         "args": ["--acp"],
         "env": {
-          "OPENAI_COMPAT_URL": "https://api.openai.com/v1",
-          "OPENAI_COMPAT_API_KEY": "sk-proj-...",
-          "OPENAI_COMPAT_MODEL": "gpt-4o"
+          "MINI_LLM_URL": "https://api.openai.com/v1",
+          "MINI_LLM_API_KEY": "$MINI_LLM_API_KEY",
+          "MINI_MODEL": "gpt-4o"
         }
       }
     }
   }
 }
 ```
+(Legacy `OPENAI_COMPAT_URL` / `OPENAI_COMPAT_API_KEY` / `OPENAI_COMPAT_MODEL` aliases are also accepted.)
 
 In Zed, open the Agent Panel and select `mini` from the agent dropdown.
 

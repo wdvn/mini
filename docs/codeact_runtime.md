@@ -13,17 +13,17 @@ These programs execute within an embedded QuickJS-ng engine linked directly into
 ### 2.1. Per-Act VM Isolation
 
 To guarantee deterministic execution and eliminate side-effects across conversation turns:
-- **Shared `JSRuntime`**: The global engine allocates a single `JSRuntime` instance, sharing base memory management and garbage collection structures.
-- **Independent `JSContext` per Act**: For each execution turn (Act), an isolated `JSContext` is created from the runtime.
+- **Fresh `JSRuntime` & `JSContext` per Eval**: Before each evaluation, `resetContext()` tears down any previous `JSContext` and `JSRuntime` and initializes fresh instances.
 - **Scope Contamination Prevention**: Top-level variables (`const`, `let`, `var`) and function declarations cannot collide across turns, preventing `SyntaxError: identifier already declared` failures when the model repeats variable names.
-- **Context Teardown**: Upon completion of the Act, all context-specific allocations are freed, while the process manager and C-ABI state remain persistent.
+- **Context Teardown**: Upon completion of the Act, all runtime/context-specific allocations are freed, while `ProcessManager` and host C-ABI state remain persistent.
 
-### 2.2. Resource Limits & CPU Watchdog
+### 2.2. Resource Limits & Timeout Guards
 
 QuickJS is configured with strict operational boundaries:
 - **Memory Ceiling**: Maximum 128 MB heap allocation per runtime. Exceeding this limit throws an out-of-memory exception back to the agent loop.
 - **Stack Limit**: Maximum 1 MB stack depth to prevent recursion overflow crashes.
-- **CPU Burst Watchdog**: An interrupt handler checks elapsed execution time. If a script executes continuously without returning control for more than **5.0 seconds**, the VM interrupts evaluation and raises a timeout error.
+- **CPU Burst Guard**: An interrupt handler checks elapsed CPU execution time. If a script executes continuously without returning control or performing I/O (`renewActivity()`) for more than **5.0 seconds**, the VM interrupts evaluation.
+- **Per-Tool-Call Wall-Clock Deadline**: The same interrupt handler checks `tool_timeout.isCancelled()`, stopping even I/O-active scripts once the enclosing `codeact` call budget expires (default 600s, overridable via `timeout_ms` or `MINI_TOOL_TIMEOUT_CODEACT_MS`).
 
 ### 2.3. Output Capture & Truncation
 
@@ -39,12 +39,12 @@ The runtime exposes the `mini` global object to the JavaScript context via C-ABI
 ### 3.1. Filesystem APIs
 
 #### `mini.read(path, offset?, limit?)`
-Reads lines from a file.
+Reads lines from a local text file, or attaches a local raster image (PNG, JPEG, GIF, WebP) as native multimodal content on the CodeAct result (up to `image_input_max_per_turn`).
 - **Arguments**:
   - `path` (`string`): Absolute or relative file path.
   - `offset` (`number`, optional): 1-indexed line offset to start reading from. Default: `1`.
-  - `limit` (`number`, optional): Maximum number of lines to read. Default: `2000`.
-- **Returns**: `string` — The formatted file content with line numbers.
+  - `limit` (`number`, optional): Maximum lines to read. Default: `2000`.
+- **Returns**: `string` — Line-numbered file content for text files, or a short summary string when an image is attached.
 - **Throws**: Error if file does not exist or exceeds the 10 MB size ceiling.
 - **Example**:
   ```javascript
@@ -57,25 +57,25 @@ Creates a new file or overwrites an existing file. Automatically creates interme
 - **Arguments**:
   - `path` (`string`): Target file path.
   - `content` (`string`): File content to write.
-- **Returns**: `string` — Status message indicating bytes written.
+- **Returns**: `object` — `{ ok: boolean, message: string }`.
 - **Security**: Denies writes to `/etc`, `/proc`, `/sys`, and `/dev`. Takes a SHA-256 CAS snapshot of the existing file prior to modification.
 - **Example**:
   ```javascript
-  mini.write("build/output.txt", "Build completed successfully.\n");
+  const res = mini.write("build/output.txt", "Build completed successfully.\n");
+  console.log(res.ok, res.message);
   ```
 
-#### `mini.patch(path, oldStr, newStr, opts?)`
-Performs a surgical string replacement in a file.
+#### `mini.patch(path, oldStr, newStr)`
+Performs a surgical string replacement in a file. `oldStr` must match uniquely in the target file.
 - **Arguments**:
   - `path` (`string`): Target file path.
-  - `oldStr` (`string`): Exact substring to find. Must be unique in the file unless options permit duplicates.
+  - `oldStr` (`string`): Exact unique substring to find.
   - `newStr` (`string`): Replacement string.
-  - `opts` (`object`, optional): `{ allow_multiple: boolean }`.
-- **Returns**: `string` — Confirmation message indicating successful patch.
-- **Throws**: Error if `oldStr` is not found or occurs multiple times when `allow_multiple` is false.
+- **Returns**: `object` — `{ ok: boolean, message: string }`.
 - **Example**:
   ```javascript
-  mini.patch("src/main.zig", 'pub const VERSION = "1.0.0";', 'pub const VERSION = "1.1.0";');
+  const res = mini.patch("src/main.zig", 'pub const VERSION = "1.0.0";', 'pub const VERSION = "1.1.0";');
+  console.log(res.ok, res.message);
   ```
 
 #### `mini.exists(path)`
@@ -84,9 +84,9 @@ Checks if a file or directory exists.
 - **Returns**: `boolean`.
 
 #### `mini.stat(path)`
-Retrieves metadata for a path.
+Retrieves metadata for a path. Throws an internal error if the path cannot be stat'd.
 - **Arguments**: `path` (`string`).
-- **Returns**: `object` — `{ exists: boolean, is_dir: boolean, is_file: boolean, size: number, mtime: number }`.
+- **Returns**: `object` — `{ size: number, isFile: boolean, isDir: boolean, modified: number }`.
 
 ---
 
@@ -104,17 +104,16 @@ Finds files matching wildcard patterns (`*`, `**`, `?`).
   console.log(`Found ${testFiles.length} test files`);
   ```
 
-#### `mini.grep(pattern, path?, opts?)`
-Searches file contents using regular expressions or literal strings.
+#### `mini.grep(pattern, path?)`
+Searches file contents using literal strings or regular expressions.
 - **Arguments**:
   - `pattern` (`string`): Search pattern.
   - `path` (`string`, optional): Search root directory or file path. Default: `"."`.
-  - `opts` (`object`, optional): `{ case_insensitive?: boolean, is_regex?: boolean, max_results?: number }`.
-- **Returns**: `string` — Formatted list of matches (`path:line: content`). Capped at 200 matches.
+- **Returns**: `Array<{ path: string, line: number, text: string }>` — Array of parsed matches.
 - **Example**:
   ```javascript
   const results = mini.grep("fn executeTool", "src/");
-  console.log(results);
+  for (const r of results) console.log(`${r.path}:${r.line}: ${r.text}`);
   ```
 
 ---
@@ -122,39 +121,37 @@ Searches file contents using regular expressions or literal strings.
 ### 3.3. Command & Process Management APIs
 
 #### `mini.sh(command, opts?)`
-Executes a shell command synchronously and returns the output.
+Executes a shell command synchronously and returns the structured result.
 - **Arguments**:
   - `command` (`string`): Shell command to execute (prefers `/bin/bash -c`, falling back to `/usr/bin/bash`, then `/bin/sh`).
-  - `opts` (`object`, optional): `{ timeout_ms?: number, cwd?: string }`.
-- **Returns**: `string` — Combined `stdout` and `stderr` output.
+  - `opts` (`object`, optional): `{ timeout_ms?: number }` — optional nested deadline clamped to the outer `codeact` budget.
+- **Returns**: `object` — `{ ok: boolean, exitCode: number, stdout: string, stderr: string }`.
 - **Security**: Commands matching dangerous patterns (e.g., `rm -rf /`, `> /dev/sd*`) are blocked by the safety filter.
 - **Example**:
   ```javascript
-  const gitBranch = mini.sh("git rev-parse --abbrev-ref HEAD").trim();
-  console.log(`Current branch: ${gitBranch}`);
+  const res = mini.sh("git rev-parse --abbrev-ref HEAD");
+  console.log(`Current branch: ${res.stdout.trim()}`);
   ```
 
-#### `mini.shStream(command, opts?)`
-Executes a command and streams its output directly to the UI line editor while capturing the final output.
-- **Arguments**: Same as `mini.sh`.
-- **Returns**: `string` — Full combined output after command completes.
+#### `mini.shStream(command)`
+Executes a command with inherited stdio in a managed process group while polling the active tool deadline (`TERM` then `KILL` on expiry).
+- **Arguments**: `command` (`string`).
+- **Returns**: `number` — Exit code (or signal number).
 
-#### `mini.shBackground(command, opts?)`
+#### `mini.shBackground(command)`
 Spawns a detached background job managed by the internal `ProcessManager`.
-- **Arguments**:
-  - `command` (`string`): Shell command to launch.
-  - `opts` (`object`, optional): `{ cwd?: string }`.
-- **Returns**: `string` — Unique `jobId` identifier (e.g. `job_1729281234_1`).
+- **Arguments**: `command` (`string`).
+- **Returns**: `object` — `{ jobId: string, pid: number, logPath: string }`.
 - **Example**:
   ```javascript
-  const jobId = mini.shBackground("npm run dev");
-  console.log(`Started dev server with Job ID: ${jobId}`);
+  const job = mini.shBackground("npm run dev");
+  console.log(`Started dev server with Job ID: ${job.jobId} (PID ${job.pid})`);
   ```
 
 #### `mini.jobStatus(jobId)`
 Queries the execution status of a background job.
 - **Arguments**: `jobId` (`string`).
-- **Returns**: `object` — `{ id: string, running: boolean, exit_code: number | null, pid: number }`.
+- **Returns**: `{ running: boolean, pid: number, exitCode?: number } | null`.
 
 #### `mini.jobLogs(jobId, lines?)`
 Reads the recent log output of a running or terminated background job.
@@ -167,7 +164,7 @@ Reads the recent log output of a running or terminated background job.
 Sends a termination signal to a background process group.
 - **Arguments**:
   - `jobId` (`string`).
-  - `signal` (`number`, optional): POSIX signal number. Default: `15` (`SIGTERM`).
+  - `signal` (`string`, optional): Signal name (e.g., `"SIGTERM"`, `"SIGKILL"`).
 - **Returns**: `boolean` — `true` if signal was successfully sent.
 
 ---
@@ -177,12 +174,14 @@ Sends a termination signal to a background process group.
 #### `mini.http(method, url, opts?)`
 Performs an HTTP request using Zig's native standard library HTTP client (`src/lib/http_request.zig`).
 - **Arguments**:
-  - `method` (`string`): `"GET" | "POST" | "PUT" | "DELETE" | "HEAD"`.
+  - `method` (`string`): `"GET" | "POST" | "PUT" | "DELETE" | "PATCH" | "HEAD"`.
   - `url` (`string`): Fully qualified URL.
   - `opts` (`object`, optional):
     - `headers` (`object`): Key-value pairs of request headers.
     - `body` (`string`): Request payload string.
-    - `timeout_secs` (`number`): Timeout in seconds. Default: `30`.
+    - `max_body_size` (`number`): Optional response body byte cap.
+    - `timeout_s` (`number`): Timeout in seconds (clamped to the enclosing tool deadline). Default: `30`.
+    - `timeout_ms` (`number`): Timeout in milliseconds (overrides `timeout_s`, rounded up to whole seconds, clamped to the enclosing tool deadline).
 - **Returns**: `object` — `{ status: number, body: string, truncated: boolean, headers: object }`.
 - **Example**:
   ```javascript
@@ -212,28 +211,55 @@ Loads documentation, instructions, or sub-resources from a registered skill adhe
   const spec = mini.skill("kubernetes-ops", "references/api_spec.md");
   ```
 
-#### `mini.artifact(name, content, metadata?)`
+#### `mini.artifact(name, content)`
 Persists a deliverable (such as an implementation plan, architectural diagram, or report) to the session artifact store (`~/.mini/artifacts/<session_id>/`).
 - **Arguments**:
   - `name` (`string`): Artifact filename (e.g. `plan.md`, `preview.html`).
   - `content` (`string`): Content of the artifact.
-  - `metadata` (`object`, optional): Key-value metadata annotations.
-- **Returns**: `string` — Absolute file path where the artifact is saved. Triggers the `artifact_saved` lifecycle hook for external live-preview consumers.
+- **Returns**: `string` — Status/path string returned by the artifact tool. Triggers the `artifact_saved` lifecycle hook for external live-preview consumers.
 
 #### `mini.sessions()` / `mini.sessionDetail(pid)` / `mini.sessionKill(pid, signal?)`
 Inspects active or recent session journals and manages child/peer session processes:
 - `mini.sessions()`: Lists tracked sessions from `~/.mini/sessions/`.
 - `mini.sessionDetail(pid)`: Returns parsed journal details for a process ID.
-- `mini.sessionKill(pid, signal?)`: Sends a signal (`15` `SIGTERM` by default, or `9` `SIGKILL`) to a tracked PID.
+- `mini.sessionKill(pid, signal?)`: Sends a signal name (`"SIGTERM"` default, or `"SIGKILL"`) to a tracked PID.
 
 ---
 
-### 3.6. Cognitive Control & Environment Properties
+### 3.6. MemAct Memory APIs
+
+Direct bindings to the Layer 4 project memory store (`~/.mini/memory/<project_hash>/memory.jsonl`):
+
+#### `mini.memoryWrite(content, opts?)`
+- **Arguments**:
+  - `content` (`string`): Self-contained fact worth surviving the session.
+  - `opts` (`string | object`, optional): Kind string, or `{ kind?: string, keywords?: string[], supersedes?: string }`.
+- **Returns**: `object` — `{ ok: boolean, message: string }`.
+
+#### `mini.memoryRecall(query, opts?)`
+- **Arguments**:
+  - `query` (`string`): Search query or keywords.
+  - `opts` (`number | object`, optional): Limit integer, or `{ limit?: number, type?: "semantic" | "episodic" | "project_state" }`.
+- **Returns**: `string` — Formatted ranked matches.
+
+#### `mini.memoryRead(opts?)`
+- **Arguments**:
+  - `opts` (`string | object`, optional): Memory `id` string, or `{ id?: string, type?: string, limit?: number, offset?: number }`.
+- **Returns**: `string` — Full entry detail or newest-first list.
+
+#### `mini.memoryDelete(id)`
+- **Arguments**: `id` (`string`) — Active memory ID to tombstone.
+- **Returns**: `object` — `{ ok: boolean, message: string }`.
+
+---
+
+### 3.7. Cognitive Control & Environment Properties
 
 #### `mini.setThinking(levelOrTokens)`
-Dynamically adjusts reasoning and thinking latency for subsequent turns.
+Dynamically adjusts reasoning and thinking budget for subsequent turns.
 - **Arguments**:
-  - `levelOrTokens` (`string | number`): `"low"`, `"medium"`, `"high"`, or an explicit token budget number.
+  - `levelOrTokens` (`string | number`): `"minimal"`, `"low"`, `"medium"`, `"high"`, `"none"`, `"off"`, or an explicit integer token budget (`<= 0` disables).
+- **Returns**: `boolean`.
 - **Effect**: Updates the model configuration for the next request. Use `"low"` for exploratory or repetitive tasks, and `"high"` for architecture and root-cause analysis.
 
 #### `mini.env(varName)`
@@ -257,16 +283,13 @@ Reads an environment variable from the active process environment.
 
 ## 4. Security Guards & Policy Filtering
 
-Every `mini.*` binding is routed through the central security gate in `src/runtime/js_bindings.zig`:
+Policy-guarded `mini.*` bindings are routed through the central guards in `src/runtime/js_bindings.zig`:
 
-1. **Policy Enforcement**:
-   - `mini.sh`, `mini.shStream`, `mini.shBackground` map to the `bash` tool policy.
-   - `mini.read` maps to `file_read`.
-   - `mini.write` maps to `file_write`.
-   - `mini.patch` maps to `file_edit`.
+1. **Policy + Same-Script Dedup + Pre-Hook (`guardAndDispatchPre`)**:
+   - Applied to `mini.sh` (`bash`), `mini.read` (`file_read`), `mini.write` (`file_write`), `mini.patch` (`file_edit`), `mini.glob` (`glob`), `mini.grep` (`grep`), `mini.http` (`http_request`), and `mini.skill` (`skills`).
    - If a tool is disabled by `MINI_TOOL_ALLOWLIST` or `MINI_TOOL_BLOCKLIST`, calling the corresponding `mini.*` method immediately throws a JavaScript `TypeError` stating that the tool is blocked by policy.
-2. **Duplicate Invocation Guard**:
-   - Computes a fuzzy argument hash for each tool call within an Act.
-   - If an identical tool call with identical arguments has already executed within the same script turn, the duplicate execution is skipped to prevent accidental runaway loops.
+   - Computes a fuzzy argument hash within the current Act; duplicate calls with identical arguments in the same script are rejected to prevent runaway loops.
+2. **Policy + Pre/Post Hooks Without Dedup (`guardPolicyAndPreHook`)**:
+   - Applied to `mini.memoryWrite` (`memory_write`), `mini.memoryRecall` (`memory_recall`), `mini.memoryRead` (`memory_read`), and `mini.memoryDelete` (`memory_delete`) so a single script can perform stateful `read -> write -> read` sequences.
 3. **Lifecycle Hooks**:
-   - Automatically dispatches `pre-tool-use` and `post-tool-use` events to any configured monitoring hooks.
+   - Dispatches `pre-tool-use` and `post-tool-use` events to configured monitoring hooks.

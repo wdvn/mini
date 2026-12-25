@@ -7,7 +7,7 @@ Sources: `src/**` at `e1b50b0`, bench run of the mini agent
 
 Status legend: ✅ fixed · ⬜ open
 
-Landed so far: A4/A5 in #109 (`b4da052`), A1/A2/A3 + B1 in #111 (`0fb546e`).
+Landed so far: A4/A5 in #109 (`b4da052`), A1/A2/A3 + B1 in #111 (`0fb546e`). Subsequent updates: structured plans removed, general repeat + read-only ratio loop guard implemented in `src/core/agent/loop_monitor.zig` (A7), and Debug & Bench Discipline added to `AGENTS.md` (B3/B4).
 
 ---
 
@@ -21,7 +21,7 @@ Landed so far: A4/A5 in #109 (`b4da052`), A1/A2/A3 + B1 in #111 (`0fb546e`).
 | A4 | **Leak class not eliminated, only patched with a `defer`.** `initSchemaInjection` duped 16 schemas into the process GPA; any exit path that skips the defer leaks all 16 again. | `5d5650a` added `defer deinitSchemaInjection`; root allocation site `src/tooling/registry.zig:328` → `withModelTimeoutSchema` (`:317`, `:304`) — reproduced as exactly 16 leaked blocks on `5d5650a^`. | Inject `timeout_ms` at **comptime** (`injectTimeoutSchemaAtComptime` in the `definitions` `blk:`) → zero allocation → impossible to leak regardless of exit path. Regression test uses `FailingAllocator(fail_index = 0)` and asserts 0 allocations. | P1 | ✅ #109 `b4da052` |
 | A5 | **Guardian exit bypasses pending defers** (`std.process.exit` with live allocations). | pre-fix `src/main.zig:499`; leaked `args_raw` and skipped `gpa.deinit()`. | `return try process_manager.runGuardian(...)` so the registered defers run; guardian status still propagates. | P1 | ✅ #109 `b4da052` |
 | A6 | **No act or wall-clock budget for `-e` single-shot** → 35 minutes unattended, 40 acts, nothing produced. | no `max_acts` / `max_turns` / `act_budget` anywhere in `src/`; bench log elapsed 34:49. | `MINI_MAX_ACTS` (default ~25 for `-e`) + `MINI_MAX_WALL_MS`; on exhaustion print a summary ("what is done / what is missing") and exit non-zero. | P1 | ⬜ |
-| A7 | **Loop breaker only exists inside structured plans.** Unstructured runs (no plan) have no repeat detection at all. | plan monitor (`src/core/plan/monitor.zig`) only runs with a plan; bench log: 6× identical `zig build test-unit`, no warning ever fired. | Detector outside plans: hash `(tool, canonical args)`, count in a 5-act window; ≥3 → inject "change strategy" warning, ≥5 → abort that act. | P1 | ⬜ |
+| A7 | **Loop breaker only exists inside structured plans.** Unstructured runs (no plan) have no repeat detection at all. | plan monitor (`src/core/plan/monitor.zig`) only runs with a plan; bench log: 6× identical `zig build test-unit`, no warning ever fired. | Structured plans removed; general repeat-command and read-only ratio loop guard implemented in `src/core/agent/loop_monitor.zig`. | P1 | ✅ |
 | A8 | **Test fixtures use fixed `/tmp/...` paths and the mock server defaults to port 8399** → two concurrent suites overwrite each other and produce false failures. | 118 hardcoded `"/tmp/...";` fixtures across `src/`+`testcases/` (e.g. `/tmp/test_mini_task_store`, `/tmp/test_mini_plan_integ_cas`); `scripts/mock_llm_server.js:8`. Observed: parallel runs produced spurious `Exit code: 1`. | Per-process fixtures (`/tmp/test_mini_<pid>_<name>` or `std.testing.tmpDir`); mock server binds an ephemeral port and reports it back. | P1 | ⬜ |
 | A9 | **No self-verification path without a TTY** — the REPL refuses pipes. | bench log: `error: NotATerminal` (cost 42 s + 30 s + 15 s); the agent had to invent `script -qec` on its own. | `mini --selftest` (init → one mock act → exit with a status line) and put the `script -qec "…"` hint in the bash tool description. | P2 | ⬜ |
 | A10 | **No process-exit leak regression test.** In-process unit tests cannot catch `std.process.exit` skipping defers. | only `testcases/test_clean_exit_leak.zig` (constructs objects, never exits a process). | Testcase that runs the real binary via `script -qec` and asserts `grep -c leaked == 0` for three paths: `/quit`, double Ctrl-C, guardian invocation. | P2 | ⬜ |
@@ -32,13 +32,13 @@ Landed so far: A4/A5 in #109 (`b4da052`), A1/A2/A3 + B1 in #111 (`0fb546e`).
 
 Log: `/tmp/minibench/mini_agent.log` — 34m49s, 40 tool calls (10 `file_read`, 30 `bash`), 8 errors, **0 edits**.
 
-| # | Problem | Evidence | Fix | Priority |
-|---|---|---|---|---|
-| B1 | **Verify first, edit never.** The whole run was baseline confirmation; no source line was ever written. | 0 `file_edit` / `file_write` / `codeact` calls out of 40. | Execution rule: after ≤3 failed repro attempts, record the negative result and move to hardening; forbid running the full gate before the first edit. | P0 |
-| B2 | **Action loop** — the same command re-issued with only the pipe suffix changed. | 6× `zig build test-unit`, 8× `zig build test -Dskip-e2e=true`; violates the repo's own "Avoid Action Loops & Plan Ahead". | Enforce via A7, not via prompt text. | P1 |
-| B3 | **Guess-and-check on CLI flags.** | 2× `zig build test -Dtest.filter=…` → `invalid option` (334 ms, 138 ms) *before* reading `build.zig`; the real option is `-Dunit-filter`. | Enforce "verify API/option against source", and list the cheap steps (`-Dunit-filter=…`, `test-tool-timeout`) in `AGENTS.md`. | P1 |
-| B4 | **Ran the 4-minute aggregate suite instead of the second-scale step** while iterating. | 6× `test-unit` (≈4 min each) vs. an available `-Dunit-filter=registry`. | `AGENTS.md`: iterate with filtered steps, run `zig build test` once at the end. | P2 |
-| B5 | **No strategy change after failure.** | Tried to reproduce a PTY bug through a pipe → `NotATerminal`; never switched to building the pre-fix commit (the technique that actually reproduced the 16 leaks). | Covered by B1 + A7 + A9. | P1 |
+| # | Problem | Evidence | Fix | Priority | Status |
+|---|---|---|---|---|---|
+| B1 | **Verify first, edit never.** The whole run was baseline confirmation; no source line was ever written. | 0 `file_edit` / `file_write` / `codeact` calls out of 40. | Execution rule: after ≤3 failed repro attempts, record the negative result and move to hardening; forbid running the full gate before the first edit. | P0 | ✅ #111 |
+| B2 | **Action loop** — the same command re-issued with only the pipe suffix changed. | 6× `zig build test-unit`, 8× `zig build test -Dskip-e2e=true`; violates the repo's own "Avoid Action Loops & Plan Ahead". | Enforce via A7, not via prompt text. | P1 | — |
+| B3 | **Guess-and-check on CLI flags.** | 2× `zig build test -Dtest.filter=…` → `invalid option` (334 ms, 138 ms) *before* reading `build.zig`; the real option is `-Dunit-filter`. | Enforce "verify API/option against source", and list the cheap steps (`-Dunit-filter=…`, `test-tool-timeout`) in `AGENTS.md`. | P1 | ✅ |
+| B4 | **Ran the 4-minute aggregate suite instead of the second-scale step** while iterating. | 6× `test-unit` (≈4 min each) vs. an available `-Dunit-filter=registry`. | `AGENTS.md`: iterate with filtered steps, run `zig build test` once at the end. | P2 | ✅ |
+| B5 | **No strategy change after failure.** | Tried to reproduce a PTY bug through a pipe → `NotATerminal`; never switched to building the pre-fix commit (the technique that actually reproduced the 16 leaks). | Covered by B1 + A7 + A9. | P1 | — |
 
 ---
 

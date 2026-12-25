@@ -20,14 +20,14 @@ For in-depth architectural and developer documentation, consult the dedicated ma
 | 📐 [**System Architecture**](docs/architecture.md) | Architectural topology, component decomposition, state machines, and threading model. |
 | ⚡ [**CodeAct Runtime & JS VM**](docs/codeact_runtime.md) | QuickJS sandboxing, Per-Act VM isolation, and complete `mini.*` JavaScript API reference. |
 | ⚙️ [**Configuration & Environment**](docs/configuration.md) | Precedence hierarchy, `.env` file loading, and complete environment variables dictionary. |
-| 🛠️ [**Built-in Tools Reference**](docs/tools.md) | 16 exposed built-in tools, JSON schemas, operational limits, and safety filters. |
+| 🛠️ [**Built-in Tools Reference**](docs/tools.md) | 19 exposed built-in tools (13 essential + 6 deferred), JSON schemas, operational limits, and safety filters. |
 | 🎯 [**Agent Skills & Commands**](docs/skills.md) | RFC-031 multi-tier skills standard, directory layout, YAML frontmatter, and custom slash commands. |
-| 🔌 [**Model Context Protocol (MCP)**](docs/mcp.md) | External tool integration over stdio JSON-RPC 2.0, `mcp.json` schema, and policy guards. |
-| 🧠 [**Memory, Graph & Planning**](docs/memory_and_planning.md) | MemAct long-term store, Reactive Compaction, Procedural Graph (CSR/CSC), and DAG plans. |
+| 🔌 [**Model Context Protocol (MCP)**](docs/mcp.md) | External tool integration over stdio and Streamable HTTP JSON-RPC 2.0, `mcp.json` schema, and policy guards. |
+| 🧠 [**Memory, Compaction & Procedural Graph**](docs/memory_and_planning.md) | MemAct long-term store, Layered Context Compaction, and Procedural Graph (CSR/CSC). |
 | 🔌 [**AI Backends & Wire Protocols**](docs/backends_and_providers.md) | OpenAI Dual-Protocol Auto-Negotiation, Claude Messages API, Ollama, and provider profiles. |
 | 💾 [**Durable Tasks & Sessions**](docs/durable_tasks_and_sessions.md) | RFC-030 durable checkpoints, cross-session resume (`--resume`), WAL journaling, and CAS. |
 | 🖥️ [**Agent Client Protocol (ACP)**](docs/acp_server.md) | JSON-RPC 2.0 stdio specification and integration guides for Zed AI and JetBrains IDEs. |
-| 🧪 [**Testing & Benchmarks**](docs/testing_and_benchmarks.md) | 3-tier test suite, mock LLM server, SWE-bench, BFCL, and ARC benchmark harnesses. |
+| 🧪 [**Testing & Benchmarks**](docs/testing_and_benchmarks.md) | 3-tier test suite, mock LLM server, and SWE-bench benchmark harness. |
 | 📊 [**Graph Engine Internals**](docs/core/graph.md) | Low-level data structures, CSR/CSC traversal views, and graph cycle repair algorithms. |
 
 ---
@@ -86,12 +86,12 @@ For in-depth architectural and developer documentation, consult the dedicated ma
                       ▼
     ┌────────────────────────────────────────────────────────┐
     │ Persistence, Telemetry & Storage Engine                │
-    │  - MemAct Memory Store (~/.mini/memory/memory.jsonl)   │
-    │  - Procedural Graph (~/.mini/memory/pgraph.jsonl)      │
+    │  - MemAct Memory Store (~/.mini/memory/<hash>/memory.jsonl)
+    │  - Procedural Graph (~/.mini/memory/<hash>/pgraph.jsonl)
     │  - SQLite Metrics Store (~/.mini/metrics.db)           │
     │  - Durable Task Store (~/.mini/tasks/)                 │
     │  - CAS File Snapshots (~/.mini/cas/)                   │
-    │  - Write-Ahead Journal (~/.mini/sessions/journal_*.log)│
+    │  - Write-Ahead Journal (~/.mini/sessions/journal_*.jsonl)
     └────────────────────────────────────────────────────────┘
 ```
 
@@ -99,12 +99,12 @@ For in-depth architectural and developer documentation, consult the dedicated ma
 
 ## Core Capabilities
 
-- **CodeAct JavaScript Engine**: Evaluates programs inside QuickJS with **Per-Act VM Isolation** (independent `JSContext` per act to eliminate global scope pollution) and a CPU burst watchdog.
+- **CodeAct JavaScript Engine**: Evaluates programs inside QuickJS with **Per-Act VM Isolation** (independent `JSRuntime` and `JSContext` per act to eliminate global scope pollution), a 5.0s CPU burst guard, and per-tool-call wall-clock timeouts (`src/core/tool_timeout.zig`).
 - **Dual-Protocol Auto-Negotiation**: Automatically arbitrates between the Chat Completions API (`/v1/chat/completions`), Responses API (`/v1/responses`), and Anthropic Messages API (`/v1/messages`) for reasoning models, caching the negotiated protocol per session.
-- **Reactive Context Compaction**: Triggers automatically on HTTP 400 (context limit overflow) to compress intermediate turns at index 1 while strictly preserving the initial user prompt at index 0.
+- **Layered Context Compaction**: Combines a unified Layer 3 summarizing compactor (triggered by context ratio threshold `0.75`, `compress_done` phase boundaries, manual `/compact`, or HTTP 400 overflow) with Layer 2 micro-compaction for aged oversized tool results and Layer 1 clearing (disabled by default as an emergency fallback).
 - **Durable Task Checkpoints (RFC-030)**: Crash-safe task resumption (`--resume [id]`, `--continue`) via append-only history logs at act boundaries.
 - **Multi-Tier Skills Standard (RFC-031)**: Structured skill packages with `SKILL.md`, `references/`, `templates/`, `scripts/`, rich YAML frontmatter, and path-traversal sandboxing.
-- **Procedural Knowledge Graph**: Event-sourced graph serialized to `pgraph.jsonl`, compiling to CSR/CSC views for sub-millisecond 2-hop neighborhood guidance and automated tool transition learning ($N \ge 3$).
+- **Procedural Knowledge Graph**: Event-sourced graph serialized to `pgraph.jsonl`, compiling to CSR/CSC views for cycle repair and automatic tool-transition learning ($N \ge 3$).
 - **Content-Addressed Storage (CAS)**: SHA-256 pre-mutation snapshots enabling instantaneous rollback and audit logging.
 - **Agent Client Protocol (ACP)**: Native JSON-RPC 2.0 stdio server for integration into Zed AI, JetBrains, and external IDE clients.
 
@@ -117,9 +117,9 @@ For in-depth architectural and developer documentation, consult the dedicated ma
 - Linux (x86_64, aarch64), macOS (Apple Silicon, Intel), or Windows (WSL2/native).
 - **Zig 0.16.0**:
   ```bash
-  curl -LO https://ziglang.org/download/0.16.0/zig-linux-x86_64-0.16.0.tar.xz
-  tar -xf zig-linux-x86_64-0.16.0.tar.xz
-  export PATH="$PWD/zig-linux-x86_64-0.16.0:$PATH"
+  curl -LO https://ziglang.org/download/0.16.0/zig-x86_64-linux-0.16.0.tar.xz
+  tar -xf zig-x86_64-linux-0.16.0.tar.xz
+  export PATH="$PWD/zig-x86_64-linux-0.16.0:$PATH"
   ```
 
 ### 2. Build & Install
@@ -140,14 +140,15 @@ sudo cp zig-out/bin/mini /usr/local/bin/mini-agent
 Configure your preferred backend in `~/.mini/config.json` or your shell:
 
 ```bash
-# Option A: OpenAI-compatible (OpenAI, OpenRouter, LM Studio, vLLM, DeepSeek)
-export OPENAI_COMPAT_URL="https://api.openai.com/v1"
-export OPENAI_COMPAT_API_KEY="sk-..."
-export OPENAI_COMPAT_MODEL="gpt-4o"
+# Option A: Unified / OpenAI-compatible (OpenAI, OpenRouter, LM Studio, vLLM, DeepSeek)
+# (Legacy aliases OPENAI_COMPAT_URL / OPENAI_COMPAT_API_KEY / OPENAI_COMPAT_MODEL also work.)
+export MINI_LLM_URL="https://api.openai.com/v1"
+export MINI_LLM_API_KEY="sk-..."
+export MINI_MODEL="gpt-4o"
 
 # Option B: Anthropic Claude
 export ANTHROPIC_API_KEY="sk-ant-..."
-export CLAUDE_MODEL="claude-3-7-sonnet-20250219"
+export CLAUDE_MODEL="claude-opus-4-5"
 
 # Option C: Local Ollama (zero configuration fallback)
 export OLLAMA_HOST="http://localhost:11434"
@@ -195,11 +196,11 @@ mini.patch("src/main.zig", 'const VERSION = "1.0.0";', 'const VERSION = "1.1.0";
 
 // Execute shell command synchronously
 const gitStatus = mini.sh("git status --short");
-console.log("Git Status:\n", gitStatus);
+console.log("Git Status:\n", gitStatus.stdout);
 
 // Launch background service and inspect logs
-const jobId = mini.shBackground("npm run dev");
-const status = mini.jobStatus(jobId);
+const job = mini.shBackground("npm run dev");
+const status = mini.jobStatus(job.jobId);
 console.log(`Dev server running on PID ${status.pid}`);
 
 // Fetch external API
@@ -221,12 +222,13 @@ The registry exposes 19 native tool schemas (6 deferred behind `tool_search` by 
 | Tool | Category | Summary Description |
 |---|---|---|
 | `bash` | Execution | Runs shell commands via `/bin/bash` (fallback `/bin/sh`) with safety filters preventing destructive operations. |
+| `file_read` | Filesystem / Vision | Reads local text files (line-numbered with offset/limit) and raster images (PNG, JPEG, GIF, WebP) as native multimodal content. |
 | `file_write` | Filesystem | Writes or overwrites files with automatic CAS pre-mutation snapshotting. |
 | `file_edit` | Filesystem | Performs exact, unique string replacement. |
 | `http_request` | Network | Outbound HTTP requests via pure Zig `std.http.Client` with timeout and size bounds. |
 | `invoke_subagent` | Multi-Agent | Spawns an isolated child agent to complete a dedicated sub-task. |
 | `batch_invoke_subagents` | Multi-Agent | Executes multiple subagents in parallel for independent tasks. |
-| `compress_done` | Context | Collapses a finished phase into a summary and offloads raw history to disk. |
+| `compress_done` | Context | Triggers Layer 3 compaction after a finished phase, offloading older messages to disk and inserting a summary. |
 | `memory_write` | Memory | Persists durable semantic/project-state facts (with dedup, secret filter, keywords, and `supersedes`) to the MemAct project store. |
 | `memory_recall` | Memory | Searches active MemAct memories using BM25 ranking, substring fallback, and recency decay. |
 | `memory_read` | Memory | Reads a specific MemAct memory by ID or lists active entries newest-first. |
@@ -234,13 +236,12 @@ The registry exposes 19 native tool schemas (6 deferred behind `tool_search` by 
 | `artifact_write` | Deliverables | Persists plans, diffs, or reports to session storage with live-preview hooks. |
 | `artifact_read` | Deliverables | Reads saved session artifacts. |
 | `artifact_list` | Deliverables | Lists all deliverables in the active session. |
-| `image_attach` | Vision | Stages a local image file on the turn attachment queue for multimodal inspection. |
 | `session_diagnostics` | Telemetry | Inspects session logs, error taxonomy, SQLite `metrics.db` stats, and thinking profiles. |
 | `skills` | Knowledge | Discovers and inspects RFC-031 multi-tier skills and sub-resources. |
 | `tool_search` | Meta | Performs deferred keyword discovery for hidden built-in and MCP tool schemas. |
-| `codeact` | Runtime | Direct JavaScript evaluation inside QuickJS (`mini.*` including `mini.read`, `mini.glob`, `mini.grep`, `mini.media("attach", path)`). |
+| `codeact` | Runtime | Direct JavaScript evaluation inside QuickJS (`mini.*` including `mini.read`, `mini.glob`, `mini.grep`, `mini.memoryWrite`, `mini.memoryRecall`, `mini.memoryRead`, `mini.memoryDelete`). |
 
-> `file_read`, `glob`, and `grep` are intentionally hidden from exposed tool schemas to prefer `bash` or CodeAct batching, while remaining supported internally and via `mini.read`/`mini.glob`/`mini.grep`. Extensible media generation (image/video) is delegated to MCP servers.
+> `glob` and `grep` are intentionally hidden from exposed tool schemas to prefer `bash` or CodeAct batching, while remaining supported internally and via `mini.glob`/`mini.grep`. Extensible media generation (image/video) is delegated to MCP servers.
 
 Detailed JSON schemas and operational constraints: [Built-in Tools Reference](docs/tools.md).
 
@@ -282,15 +283,15 @@ Within interactive REPL mode, commands start with `/`:
 - `/help` — Display list of available commands, runtime options, and environment variables.
 - `/clear` — Clear terminal screen and reset turn history.
 - `/model <backend> [model]` — Switch backend (`openai`, `claude`, `ollama`) or model on the fly.
-- `/provider <key>` — Switch OpenAI provider profile (`openai`, `deepseek`, `qwen`, `minimax`, `glm`, `kimi`, `xai`, `vllm`, `agnes`, `generic`).
-- `/config [show|set <k> <v>]` — Inspect resolved configuration and runtime settings.
-- `/stats [--since <win>]` — Show aggregate telemetry from `~/.mini/metrics.db`.
+- `/provider <key>` — Switch OpenAI provider profile (`openai`, `deepseek`, `qwen`, `minimax`, `glm`, `kimi`, `xai`, `vllm`, `agnes`, `openrouter`, `generic`).
+- `/config [show | help | protocol <auto|chat|responses> | thinking <on|off> | reasoning <auto|minimal|low|medium|high|xhigh|max|none>]` — Inspect or adjust runtime configuration.
+- `/stats [--project <hash>] [--model <name>] [--tool <name>] [--since <win>]` — Show aggregate telemetry from `~/.mini/metrics.db`.
 - `/context` — Inspect current context window token breakdown.
-- `/compact` — Manually trigger conversation compaction.
+- `/compact [instruction]` — Manually trigger Layer 3 conversation compaction with an optional custom instruction.
 - `/artifact` — List or inspect saved session artifacts.
 - `/terminal-setup` — Inspect or configure terminal keybindings/setup.
 - `/quit`, `/exit`, `/q` — Orderly process exit.
-- `/<custom>` — Any markdown prompt defined in `.agent/commands/<name>.md` or `~/.mini/commands/<name>.md`.
+- `/<custom>` — Any markdown prompt defined in `.agent/commands/<name>.md` (supports `$ARGUMENTS` and `$1`..`$9`).
 
 ---
 
@@ -300,7 +301,7 @@ Within interactive REPL mode, commands start with `/`:
 
 | Scope | Location | Role & Contents | Precedence & Overrides |
 |---|---|---|---|
-| **Global Level** | `~/.mini/`<br>(or `$MINI_HOME`) | Machine-wide user credentials & settings (`config.json`), universal rules (`AGENTS.md`), global skills (`skills/`), custom slash commands (`commands/`), and persistent stores (`memory/`, `tasks/`, `cas/`, `sessions/`). | Serves as user defaults across all projects. |
+| **Global Level** | `~/.mini/`<br>(or `$MINI_HOME`) | Machine-wide user credentials & settings (`config.json`), universal rules (`AGENTS.md`), global skills (`skills/`), and persistent stores (`memory/`, `tasks/`, `cas/`, `sessions/`). | Serves as user defaults across all projects. |
 | **Project Workspace** | `<workspace_root>/`<br>`.agent/` | Repository settings (`.agent/config.json`), project instructions (`AGENTS.md`, `.agent/AGENTS.md`), project skills (`.agent/skills/`), and custom commands (`.agent/commands/`). | **Overrides Global**: Project settings & skills override global counterparts. Rules (`AGENTS.md`) are **concatenated / inherited**. |
 
 ### Key Inheritance & Resolution Rules
@@ -309,7 +310,7 @@ Within interactive REPL mode, commands start with `/`:
 - **Environment Overrides**: Active shell environment variables take absolute priority over all `config.json` files and dotenv files. Workspace dotenv files (`./.env`, `.agent/.env`) are **not** read; use `.agent/config.json` for project settings.
 - **Rule Inheritance (`AGENTS.md`)**: Rules are **additive**. The agent aggregates `<workspace_root>/AGENTS.md` + `.agent/AGENTS.md` + `~/.mini/AGENTS.md` directly into the system prompt.
 - **Skills Precedence**: A project skill in `.agent/skills/<name>/` completely overrides a global skill of the same name in `~/.mini/skills/<name>/`.
-- **Storage Isolation**: Long-term memory and procedural graphs (`~/.mini/memory/<project_hash>/`) are partitioned by the SHA-256 hash of the workspace directory.
+- **Storage Isolation**: Long-term memory and procedural graphs (`~/.mini/memory/<project_hash>/`) are partitioned by the FNV-1a 64-bit hash of the workspace directory.
 
 ---
 
@@ -350,9 +351,9 @@ Key groups accepted by the loader (`src/core/config/types.zig` → `JsonConfig`)
 | **Anthropic / Ollama** | `anthropic_api_key`, `claude_model`, `ollama_host`, `ollama_model` |
 | **Agent & tools** | `execution_mode`, `max_tokens`, `tool_allowlist`, `tool_blocklist`, `deferred_tool_loading` |
 | **Reasoning** | `reasoning_effort`, `reasoning_effort_disabled`, `reasoning_max_tokens`, `thinking_budget_tokens`, `thinking_temperature`, `dynamic_thinking_enabled`, `drop_thinking_in_history`, `slow_turn_threshold_secs`, `max_tokens_continue_cap` |
-| **MemAct, Clearing & PGraph** | `memact_enabled`, `context_window`, `ctx_safety_margin`, `ctx_compact_threshold`, `memact_top_k`, `memact_memory_budget`, `memact_extract`, `memact_expansion`, `memory_dir`, `micro_compact_enabled`, `micro_compact_tool_result_threshold`, `micro_compact_min_age_turns`, `clearing_enabled`, `clearing_trigger_tokens`, `clearing_keep_tool_uses`, `clearing_clear_at_least`, `clearing_exclude_tools`, `memact_pg_enabled`, `memact_pg_advisory`, `memact_pg_h`, `memact_pg_w`, `memact_pg_auto_populate` |
+| **MemAct, Compaction & PGraph** | `memact_enabled`, `context_window`, `ctx_safety_margin`, `ctx_compact_threshold`, `memact_top_k`, `memact_memory_budget`, `memact_extract`, `memact_expansion`, `memory_dir`, `micro_compact_enabled`, `micro_compact_tool_result_threshold`, `micro_compact_min_age_turns`, `clearing_enabled`, `clearing_fallback_on_breaker`, `clearing_trigger_tokens`, `clearing_keep_tool_uses`, `clearing_clear_at_least`, `clearing_exclude_tools`, `compaction_enabled`, `compaction_trigger_ratio`, `compaction_trigger_tokens`, `compaction_keep_recent_tokens`, `compaction_keep_recent_min_turns`, `compaction_max_consecutive_failures`, `compaction_custom_instruction`, `compaction_cheap_summarizer`, `memact_pg_enabled`, `memact_pg_advisory`, `memact_pg_h`, `memact_pg_w`, `memact_pg_auto_populate` |
 | **Budget** | `budget_max_tokens` |
-| **Planning & watchdog** | `enable_structured_planning`, `plan_drift_detection`, `plan_max_steps`, `plans_dir`, `prompt_enforcement_enabled`, `plan_verification_gate`, `plan_approval_gate`, `post_compact_reinject`, `plan_subagent_dispatch`, `plan_review_gate`, `act_timeout_secs`, `watchdog_tracking_interval_s`, `watchdog_recap_interval`, `watchdog_interval_ms` |
+| **Loop Guard & Timeouts** | `repeat_command_threshold`, `read_only_ratio_guard`, `tool_timeout_default_ms` |
 | **MCP / hooks / history / session** | `mcp_config`, `hook_command`, `hooks_config_path`, `history_enabled`, `session_id`, `session_file` |
 | **Vision Input** | `image_input_enabled`, `image_input_max_per_turn`, `image_input_max_bytes` |
 
@@ -381,7 +382,7 @@ Exhaustive configuration reference & JSON schema: [Configuration Guide](docs/con
 
 ## Testing & Verification
 
-`mini-agent` features a 3-tier pre-commit test suite covering unit tests, security/VM integration testcases, and 13 E2E mock LLM flows (0 leaks under `DebugAllocator`):
+`mini-agent` features a 3-tier pre-commit test suite covering unit tests, security/VM integration testcases, and 10 E2E mock LLM flows (0 leaks under `DebugAllocator`):
 
 ```bash
 # Run entire All-In-One test suite (Unit + Security Integration + E2E Mock LLM)

@@ -13,7 +13,7 @@ src/
   main.zig            — entry point, REPL wiring
   core/               — agent loop, config, history, hooks, protocol, JSON utils
   runtime/            — CodeAct engine, JS bindings (mini.*), process manager (background jobs)
-  tools/              — tool implementations (bash, file, glob, grep, http, artifact, compress, image_attach, memory, session_diagnostics, subagent, ...)
+  tools/              — tool implementations (bash, file [text & images], glob, grep, http, artifact, compress, memory, session_diagnostics, subagent, ...)
   tooling/            — MCP client, tool registry
   ui/                 — terminal UI: editor.zig (line editor), repl.zig
   backends/           — adaptive.zig, protocols/ (chat_completions, responses, messages, decisions), providers/mod.zig, capabilities.zig, js_provider.zig
@@ -98,8 +98,8 @@ Hard rules for investigation work (crash/leak/perf benches, bug reproductions):
 
 - Tool calls preferentially pass through the JS VM (`runtime/js_bindings.zig`) rather than introducing new JSON tool-calling paths.
 - **Per-Act VM Isolation**: Each Act initializes an independent `JSContext` to eliminate global variable scope pollution (`const`/`let`) across turns.
-- **MemAct Reactive Compaction**: Reactive-only context compression (triggers only when backend returns context limit error, drops-all and inserts summary at index 1, preserving original prompt at index 0).
-- **Procedural Graph**: Procedural knowledge stored as event-sourced directed graph in `~/.mini/memory/<project_hash>/pgraph.jsonl`. Dynamically localizes active tool nodes, extracts 2-hop neighborhood, injects ephemeral guidance blocks, and automatically learns frequent tool transitions (N >= 3).
+- **Layered Context Compaction**: Unified Layer 3 summarizing compactor (`core/history/compaction.zig`) handling context ratio threshold (`0.75`), `compress_done` phase boundaries, manual `/compact`, and overflow recovery, paired with Layer 2 micro-compaction (`microcompact.zig`) for aged oversized tool results and Layer 1 clearing (`clearing.zig`, disabled by default as an emergency fallback).
+- **Procedural Graph**: Procedural knowledge stored as an event-sourced directed graph in `~/.mini/memory/<project_hash>/pgraph.jsonl`, with CSR/CSC cycle repair and automatic learning of frequent tool transitions (N >= 3).
 - **Dual-Protocol Auto-Negotiation**: Automatically switch and remember protocol between Chat Completions API and Responses API for OpenAI-compatible endpoints.
 - **Provider Abstraction Layer**: Normalizes wire protocol differences across OpenAI-compatible endpoints (`OPENAI_COMPAT_PROVIDER` or auto-detect from URL). Manages protocol selection (Chat Completions vs Responses API), reasoning parameter format, reasoning echo policy (DeepSeek assistant history), and Chinese thinking tag filtering (`<思考>`, `<推理>`, etc.).
 - **Execution Rules**: The agent strictly follows core execution rules (Stop on Completion, Confirm Before Mutation, Avoid Action Loops & Plan Ahead, Cognitive Efficiency).
@@ -113,7 +113,7 @@ Hard rules for investigation work (crash/leak/perf benches, bug reproductions):
 - **All-In-One Architecture**:
   1. *Tier 1 (Unit tests)*: Test all modules in `src/main.zig`.
   2. *Tier 2 (Integration testcases)*: Standalone `testcases/test_*.zig` suites (CodeAct VM isolation, security blocklist/allowlist, hooks, CAS file snapshots, SQLite metrics, protocol serializers).
-  3. *Tier 3 (E2E Mock LLM)*: Builds `mini` binary, spawns `node scripts/mock_llm_server.js` independently on port 8399 and runs 13 E2E flows (streaming, bash tools, recovery, capability clipping, vision ingestion).
+  3. *Tier 3 (E2E Mock LLM)*: Builds `mini` binary, spawns `node scripts/mock_llm_server.js` independently on port 8399 and runs 10 E2E flows (streaming, bash tools, recovery, usage telemetry, slow-turn alerts, capability clipping, vision ingestion).
 - **Flexible Options**:
   - When Node.js is unavailable or for faster iterations: `zig build test-unit` or `zig build test -Dskip-e2e=true`.
   - When running E2E tests only: `zig build test-e2e`.

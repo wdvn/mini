@@ -1,6 +1,6 @@
 # RFC 001: Adaptive Backend Protocols Architecture
 
-- **Status**: Proposed
+- **Status**: Implemented (see `docs/backends_and_providers.md` for current reference)
 - **Author**: Antigravity & Pair Developer
 - **Date**: 2026-10-22
 - **Topic**: Unification of AI Backends into a Modular Protocol-Driven Adaptive Architecture

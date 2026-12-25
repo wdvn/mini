@@ -1214,10 +1214,6 @@ pub fn executeStep(
         if (classifyHttpStatusError(response.http_code)) |err| return err;
     }
 
-    if (gen_stop == .natural_end or gen_stop == .tool_call) {
-        _ = agent_parsing.extractXmlToolCallsIntoResponse(&response) catch 0;
-    }
-
     const js_code_opt = if (self.config.execution_mode != .tools)
         agent_parsing.findJsCodeInResponse(self.alloc, &response)
     else

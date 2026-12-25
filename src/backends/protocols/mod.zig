@@ -9,6 +9,7 @@
 const std = @import("std");
 const proto = @import("../../core/protocol.zig");
 const json = @import("../../core/json.zig");
+const utils = @import("../../core/utils.zig");
 const ThinkingFilter = @import("../thinking_filter.zig").Filter;
 const hooks = @import("../../core/hooks.zig");
 const JsProviderAdapter = @import("../js_provider.zig").JsProviderAdapter;
@@ -475,6 +476,19 @@ pub const StreamCtx = struct {
                 } });
             }
         }
+        var extracted_xml_calls: usize = 0;
+        const stop_allows_xml = self.terminal_event_received and
+            (self.response.stop_reason == .end_turn or self.response.stop_reason == .tool_use) and
+            (self.response.generation_stop == null or
+                self.response.generation_stop.? == .natural_end or
+                self.response.generation_stop.? == .tool_call);
+        if (stop_allows_xml and self.tool_calls.items.len == 0) {
+            extracted_xml_calls = try extractXmlToolCallsIntoResponse(&self.response);
+        }
+        if (extracted_xml_calls > 0) {
+            self.response.stop_reason = .tool_use;
+            self.response.generation_stop = .tool_call;
+        }
         if (self.tool_calls.items.len > 0 and self.terminal_event_received and self.response.stop_reason != .tool_use) {
             self.response.stop_reason = .tool_use;
         }
@@ -500,6 +514,298 @@ pub fn sanitizeToolName(raw: []const u8) ?[]const u8 {
         if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-') return null;
     }
     return name;
+}
+
+const ParsedXmlToolCall = struct {
+    name: []u8,
+    input_json: []u8,
+};
+
+fn stripOptionalQuotes(raw: []const u8) []const u8 {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len >= 2) {
+        const first = trimmed[0];
+        const last = trimmed[trimmed.len - 1];
+        if ((first == '"' and last == '"') or (first == '\'' and last == '\'')) {
+            return trimmed[1 .. trimmed.len - 1];
+        }
+    }
+    return trimmed;
+}
+
+fn sanitizeXmlToolName(raw: []const u8) ?[]const u8 {
+    // PSEUDOCODE: Trim whitespace, strip optional matching quotes, and accept only [A-Za-z0-9_-]+.
+    // Do not call sanitizeToolName directly because it truncates at `<` instead of rejecting `<bad>`.
+    const name = stripOptionalQuotes(raw);
+    if (name.len == 0) return null;
+    for (name) |c| {
+        if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-') return null;
+    }
+    return name;
+}
+
+fn parseQwenFunctionCall(alloc: std.mem.Allocator, inner: []const u8) !?ParsedXmlToolCall {
+    // PSEUDOCODE:
+    // 1. Locate `<function=NAME>` and validate NAME with sanitizeXmlToolName.
+    // 2. Limit parameter scan to the region before `</function>` if present.
+    // 3. Parse each `<parameter=KEY>VALUE` up to `</parameter>`, next `<parameter=`, or region end.
+    // 4. Trim at most one boundary newline for closed tags (all trailing newlines for unclosed tags).
+    // 5. Serialize collected string parameters into a JSON object.
+    const fn_prefix = "<function=";
+    const fn_start = std.mem.indexOf(u8, inner, fn_prefix) orelse return null;
+    const fn_name_start = fn_start + fn_prefix.len;
+    const fn_gt = std.mem.indexOfScalarPos(u8, inner, fn_name_start, '>') orelse return null;
+    const tool_name = sanitizeXmlToolName(inner[fn_name_start..fn_gt]) orelse return null;
+
+    const param_start = fn_gt + 1;
+    const param_end = std.mem.indexOfPos(u8, inner, param_start, "</function>") orelse inner.len;
+    const param_region = inner[param_start..param_end];
+
+    var buf = utils.BufWriter.init(alloc);
+    errdefer buf.deinit();
+    try buf.writeByte('{');
+
+    const p_prefix = "<parameter=";
+    const p_close = "</parameter>";
+    var cursor: usize = 0;
+    var first = true;
+    while (std.mem.indexOfPos(u8, param_region, cursor, p_prefix)) |p_start| {
+        const key_start = p_start + p_prefix.len;
+        const p_gt = std.mem.indexOfScalarPos(u8, param_region, key_start, '>') orelse break;
+        const param_key = stripOptionalQuotes(param_region[key_start..p_gt]);
+        if (param_key.len == 0) {
+            cursor = p_gt + 1;
+            continue;
+        }
+
+        const v_start = p_gt + 1;
+        const close_pos = std.mem.indexOfPos(u8, param_region, v_start, p_close);
+        const next_pos = std.mem.indexOfPos(u8, param_region, v_start, p_prefix);
+
+        var v_end: usize = undefined;
+        var closed = false;
+        var next_cursor: usize = undefined;
+        if (close_pos != null and (next_pos == null or close_pos.? < next_pos.?)) {
+            v_end = close_pos.?;
+            closed = true;
+            next_cursor = close_pos.? + p_close.len;
+        } else if (next_pos != null) {
+            v_end = next_pos.?;
+            closed = false;
+            next_cursor = next_pos.?;
+        } else {
+            v_end = param_region.len;
+            closed = false;
+            next_cursor = param_region.len;
+        }
+
+        var val = param_region[v_start..v_end];
+        if (std.mem.startsWith(u8, val, "\r\n")) {
+            val = val[2..];
+        } else if (std.mem.startsWith(u8, val, "\n")) {
+            val = val[1..];
+        }
+        if (closed) {
+            if (std.mem.endsWith(u8, val, "\r\n")) {
+                val = val[0 .. val.len - 2];
+            } else if (std.mem.endsWith(u8, val, "\n")) {
+                val = val[0 .. val.len - 1];
+            }
+        } else {
+            val = std.mem.trimEnd(u8, val, "\r\n");
+        }
+
+        const esc_key = try json.escape(alloc, param_key);
+        defer alloc.free(esc_key);
+        const esc_val = try json.escape(alloc, val);
+        defer alloc.free(esc_val);
+
+        if (!first) try buf.writeByte(',');
+        first = false;
+        try buf.print("\"{s}\":\"{s}\"", .{ esc_key, esc_val });
+        cursor = next_cursor;
+    }
+
+    try buf.writeByte('}');
+
+    const name_owned = try alloc.dupe(u8, tool_name);
+    errdefer alloc.free(name_owned);
+    const input_json = try buf.toOwnedSlice();
+    return .{
+        .name = name_owned,
+        .input_json = input_json,
+    };
+}
+
+fn parseHermesJsonToolCall(alloc: std.mem.Allocator, inner_trimmed: []const u8) !?ParsedXmlToolCall {
+    // PSEUDOCODE:
+    // 1. Parse JSON object and validate its `name` field.
+    // 2. Extract `arguments` (or `parameters`) as a JSON-object string (default `{}` when omitted/null).
+    // 3. Return owned name and input_json, or null on invalid structure.
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, inner_trimmed, .{}) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+
+    const name_val = parsed.value.object.get("name") orelse return null;
+    if (name_val != .string) return null;
+    const tool_name = sanitizeXmlToolName(name_val.string) orelse return null;
+
+    const args_val_opt = parsed.value.object.get("arguments") orelse parsed.value.object.get("parameters");
+    const input_json = if (args_val_opt) |args_val| switch (args_val) {
+        .object => try std.json.Stringify.valueAlloc(alloc, args_val, .{}),
+        .string => |s| blk: {
+            if (!proto.isValidJsonObject(s)) return null;
+            break :blk try alloc.dupe(u8, s);
+        },
+        .null => try alloc.dupe(u8, "{}"),
+        else => return null,
+    } else try alloc.dupe(u8, "{}");
+    errdefer alloc.free(input_json);
+
+    const name_owned = try alloc.dupe(u8, tool_name);
+    return .{
+        .name = name_owned,
+        .input_json = input_json,
+    };
+}
+
+fn parseXmlToolCallBlock(alloc: std.mem.Allocator, inner: []const u8) !?ParsedXmlToolCall {
+    // PSEUDOCODE: Dispatch to Qwen `<function=...>` parser or Hermes JSON parser based on inner payload.
+    if (std.mem.indexOf(u8, inner, "<function=") != null) {
+        return parseQwenFunctionCall(alloc, inner);
+    }
+    const trimmed = std.mem.trim(u8, inner, " \t\r\n");
+    if (std.mem.startsWith(u8, trimmed, "{")) {
+        return parseHermesJsonToolCall(alloc, trimmed);
+    }
+    return null;
+}
+
+/// Extract Qwen3 XML (`<tool_call><function=...>`) and Hermes JSON-in-XML (`<tool_call>{...}</tool_call>`)
+/// blocks from response `.text` content into `.tool_use` blocks when no native tool calls exist.
+pub fn extractXmlToolCallsIntoResponse(response: *proto.Response) !usize {
+    // PSEUDOCODE:
+    // 1. Fast-path return 0 when response already contains native tool_use blocks.
+    // 2. Scan each .text block while tracking markdown code-fence state so quoted examples are ignored.
+    // 3. Parse closed `<tool_call>...</tool_call>` blocks into owned name + input_json entries.
+    // 4. Strip extracted blocks from .text (removing empty blocks) and append .tool_use entries.
+    // 5. Transfer ownership safely so errdefer frees only un-transferred items.
+    for (response.content.items) |block| {
+        if (block == .tool_use) return 0;
+    }
+
+    const alloc = response.allocator;
+    const open_tag = "<tool_call>";
+    const close_tag = "</tool_call>";
+
+    var calls = std.ArrayListUnmanaged(ParsedXmlToolCall).empty;
+    var transferred: usize = 0;
+    errdefer {
+        for (calls.items[transferred..]) |c| {
+            alloc.free(c.name);
+            alloc.free(c.input_json);
+        }
+        calls.deinit(alloc);
+    }
+
+    var idx: usize = 0;
+    while (idx < response.content.items.len) {
+        if (response.content.items[idx] != .text) {
+            idx += 1;
+            continue;
+        }
+        const text = response.content.items[idx].text;
+        var stripped = utils.BufWriter.init(alloc);
+        defer stripped.deinit();
+
+        var extracted_in_block = false;
+        var last_emit: usize = 0;
+        var pos: usize = 0;
+        var at_line_start = true;
+        var in_fence = false;
+        var open_fence_len: usize = 0;
+
+        while (pos < text.len) {
+            if (at_line_start) {
+                var p = pos;
+                while (p < text.len and (text[p] == ' ' or text[p] == '\t')) : (p += 1) {}
+                var ticks: usize = 0;
+                while (p + ticks < text.len and text[p + ticks] == '`') : (ticks += 1) {}
+                if (ticks >= 3) {
+                    if (!in_fence) {
+                        in_fence = true;
+                        open_fence_len = ticks;
+                        pos = p + ticks;
+                        at_line_start = false;
+                        continue;
+                    } else if (ticks >= open_fence_len) {
+                        in_fence = false;
+                        open_fence_len = 0;
+                        pos = p + ticks;
+                        at_line_start = false;
+                        continue;
+                    }
+                }
+            }
+
+            if (!in_fence and std.mem.startsWith(u8, text[pos..], open_tag)) {
+                const inner_start = pos + open_tag.len;
+                const close_pos = std.mem.indexOfPos(u8, text, inner_start, close_tag) orelse {
+                    pos = inner_start;
+                    at_line_start = false;
+                    continue;
+                };
+                const inner = text[inner_start..close_pos];
+                const after_close = close_pos + close_tag.len;
+
+                if (try parseXmlToolCallBlock(alloc, inner)) |parsed_call| {
+                    errdefer {
+                        alloc.free(parsed_call.name);
+                        alloc.free(parsed_call.input_json);
+                    }
+                    try stripped.writeAll(text[last_emit..pos]);
+                    try calls.append(alloc, parsed_call);
+                    extracted_in_block = true;
+                    last_emit = after_close;
+                }
+                pos = after_close;
+                at_line_start = false;
+                continue;
+            }
+
+            at_line_start = (text[pos] == '\n');
+            pos += 1;
+        }
+
+        if (extracted_in_block) {
+            try stripped.writeAll(text[last_emit..]);
+            const trimmed = std.mem.trim(u8, stripped.list.items, " \t\r\n");
+            if (trimmed.len == 0) {
+                alloc.free(text);
+                _ = response.content.orderedRemove(idx);
+                continue;
+            }
+            const replacement = try alloc.dupe(u8, trimmed);
+            alloc.free(text);
+            response.content.items[idx] = .{ .text = replacement };
+        }
+        idx += 1;
+    }
+
+    for (calls.items, 0..) |c, i| {
+        const id = try std.fmt.allocPrint(alloc, "xml_call_{d}", .{i});
+        errdefer alloc.free(id);
+        try response.content.append(alloc, .{ .tool_use = .{
+            .id = id,
+            .name = c.name,
+            .input_json = c.input_json,
+        } });
+        transferred += 1;
+    }
+
+    const count = calls.items.len;
+    calls.deinit(alloc);
+    return count;
 }
 
 test "StreamCtx raw debug snippet keeps small payload verbatim and oversized payload head+tail" {
@@ -577,4 +883,222 @@ test "StreamCtx finalizeToolCalls sanitizes tool names and flags invalid names a
     try std.testing.expectEqualStrings("bash", ctx.response.content.items[1].tool_use.name);
     try std.testing.expectEqualStrings("", ctx.response.content.items[2].tool_use.name);
     try std.testing.expectEqual(proto.ResponseValidity.malformed_tool_call, proto.classifyResponse(&ctx.response, false));
+}
+
+test "extractXmlToolCallsIntoResponse parses closed Qwen3 XML calls with prose" {
+    const alloc = std.testing.allocator;
+    var response = proto.Response.init(alloc);
+    defer response.deinit();
+    response.stop_reason = .end_turn;
+
+    const sample =
+        \\Tôi sẽ tìm kiếm các nguồn LLM token miễn phí nhé.
+        \\
+        \\<tool_call>
+        \\<function=web_search>
+        \\<parameter=query>
+        \\free LLM API tokens China no credit card required 2025
+        \\</parameter>
+        \\<parameter=language>
+        \\en
+        \\</parameter>
+        \\</function>
+        \\</tool_call>
+        \\<tool_call>
+        \\<function=web_search>
+        \\<parameter=query>
+        \\通义千问 DeepSeek 免费API
+        \\</parameter>
+        \\<parameter=language>
+        \\zh
+        \\</parameter>
+        \\</function>
+        \\</tool_call>
+    ;
+    try response.content.append(alloc, .{ .text = try alloc.dupe(u8, sample) });
+
+    const count = try extractXmlToolCallsIntoResponse(&response);
+    try std.testing.expectEqual(@as(usize, 2), count);
+    try std.testing.expectEqual(proto.ResponseValidity.native_tool_calls, proto.classifyResponse(&response, false));
+    try std.testing.expectEqualStrings("Tôi sẽ tìm kiếm các nguồn LLM token miễn phí nhé.", response.content.items[0].text);
+
+    const tu0 = response.content.items[1].tool_use;
+    try std.testing.expectEqualStrings("xml_call_0", tu0.id);
+    try std.testing.expectEqualStrings("web_search", tu0.name);
+    const q0 = (try json.findStringOwned(alloc, tu0.input_json, "query")).?;
+    defer alloc.free(q0);
+    const l0 = (try json.findStringOwned(alloc, tu0.input_json, "language")).?;
+    defer alloc.free(l0);
+    try std.testing.expectEqualStrings("free LLM API tokens China no credit card required 2025", q0);
+    try std.testing.expectEqualStrings("en", l0);
+
+    const tu1 = response.content.items[2].tool_use;
+    try std.testing.expectEqualStrings("xml_call_1", tu1.id);
+    try std.testing.expectEqualStrings("web_search", tu1.name);
+    const q1 = (try json.findStringOwned(alloc, tu1.input_json, "query")).?;
+    defer alloc.free(q1);
+    const l1 = (try json.findStringOwned(alloc, tu1.input_json, "language")).?;
+    defer alloc.free(l1);
+    try std.testing.expectEqualStrings("通义千问 DeepSeek 免费API", q1);
+    try std.testing.expectEqualStrings("zh", l1);
+}
+
+test "extractXmlToolCallsIntoResponse parses Qwen3 XML missing closing parameter and function tags" {
+    const alloc = std.testing.allocator;
+    var response = proto.Response.init(alloc);
+    defer response.deinit();
+    response.stop_reason = .end_turn;
+
+    const sample =
+        \\<tool_call>
+        \\<function=web_search>
+        \\<parameter=query>
+        \\free LLM API tokens China
+        \\
+        \\<parameter=language>
+        \\en
+        \\
+        \\</tool_call>
+    ;
+    try response.content.append(alloc, .{ .text = try alloc.dupe(u8, sample) });
+
+    const count = try extractXmlToolCallsIntoResponse(&response);
+    try std.testing.expectEqual(@as(usize, 1), count);
+    try std.testing.expectEqual(@as(usize, 1), response.content.items.len);
+    const tu = response.content.items[0].tool_use;
+    try std.testing.expectEqualStrings("web_search", tu.name);
+    const q = (try json.findStringOwned(alloc, tu.input_json, "query")).?;
+    defer alloc.free(q);
+    const l = (try json.findStringOwned(alloc, tu.input_json, "language")).?;
+    defer alloc.free(l);
+    try std.testing.expectEqualStrings("free LLM API tokens China", q);
+    try std.testing.expectEqualStrings("en", l);
+}
+
+test "extractXmlToolCallsIntoResponse preserves codeact multiline indentation and quotes" {
+    const alloc = std.testing.allocator;
+    var response = proto.Response.init(alloc);
+    defer response.deinit();
+    response.stop_reason = .end_turn;
+
+    const sample =
+        \\<tool_call>
+        \\<function=codeact>
+        \\<parameter=code>
+        \\if (true) {
+        \\  console.log("hello \"world\"");
+        \\}
+        \\</parameter>
+        \\</function>
+        \\</tool_call>
+    ;
+    try response.content.append(alloc, .{ .text = try alloc.dupe(u8, sample) });
+
+    const count = try extractXmlToolCallsIntoResponse(&response);
+    try std.testing.expectEqual(@as(usize, 1), count);
+    const tu = response.content.items[0].tool_use;
+    try std.testing.expectEqualStrings("codeact", tu.name);
+    try std.testing.expect(proto.isValidJsonObject(tu.input_json));
+    const code = (try json.findStringOwned(alloc, tu.input_json, "code")).?;
+    defer alloc.free(code);
+    try std.testing.expectEqualStrings("if (true) {\n  console.log(\"hello \\\"world\\\"\");\n}", code);
+}
+
+test "extractXmlToolCallsIntoResponse parses Hermes JSON calls and argument variants" {
+    const alloc = std.testing.allocator;
+    var response = proto.Response.init(alloc);
+    defer response.deinit();
+    response.stop_reason = .end_turn;
+
+    const sample =
+        \\<tool_call>{"name":"codeact","arguments":{"code":"console.log(1)"}}</tool_call>
+        \\<tool_call>{"name":"bash","arguments":"{\"command\":\"ls\"}"}</tool_call>
+        \\<tool_call>{"name":"tool_search"}</tool_call>
+    ;
+    try response.content.append(alloc, .{ .text = try alloc.dupe(u8, sample) });
+
+    const count = try extractXmlToolCallsIntoResponse(&response);
+    try std.testing.expectEqual(@as(usize, 3), count);
+    try std.testing.expectEqual(@as(usize, 3), response.content.items.len);
+    try std.testing.expectEqualStrings("codeact", response.content.items[0].tool_use.name);
+    try std.testing.expectEqualStrings("{\"code\":\"console.log(1)\"}", response.content.items[0].tool_use.input_json);
+    try std.testing.expectEqualStrings("bash", response.content.items[1].tool_use.name);
+    try std.testing.expectEqualStrings("{\"command\":\"ls\"}", response.content.items[1].tool_use.input_json);
+    try std.testing.expectEqualStrings("tool_search", response.content.items[2].tool_use.name);
+    try std.testing.expectEqualStrings("{}", response.content.items[2].tool_use.input_json);
+}
+
+test "extractXmlToolCallsIntoResponse ignores fenced, unclosed, and responses with native tool_use" {
+    const alloc = std.testing.allocator;
+
+    // Fenced example ignored.
+    {
+        var response = proto.Response.init(alloc);
+        defer response.deinit();
+        const text = "```xml\n<tool_call>{\"name\":\"bash\",\"arguments\":{}}</tool_call>\n```";
+        try response.content.append(alloc, .{ .text = try alloc.dupe(u8, text) });
+        try std.testing.expectEqual(@as(usize, 0), try extractXmlToolCallsIntoResponse(&response));
+        try std.testing.expectEqualStrings(text, response.content.items[0].text);
+    }
+
+    // Unclosed <tool_call> ignored.
+    {
+        var response = proto.Response.init(alloc);
+        defer response.deinit();
+        const text = "<tool_call><function=bash><parameter=command>ls";
+        try response.content.append(alloc, .{ .text = try alloc.dupe(u8, text) });
+        try std.testing.expectEqual(@as(usize, 0), try extractXmlToolCallsIntoResponse(&response));
+        try std.testing.expectEqualStrings(text, response.content.items[0].text);
+    }
+
+    // Existing native tool_use keeps response untouched.
+    {
+        var response = proto.Response.init(alloc);
+        defer response.deinit();
+        try response.content.append(alloc, .{ .tool_use = .{
+            .id = try alloc.dupe(u8, "call_1"),
+            .name = try alloc.dupe(u8, "bash"),
+            .input_json = try alloc.dupe(u8, "{}"),
+        } });
+        try response.content.append(alloc, .{ .text = try alloc.dupe(u8, "<tool_call>{\"name\":\"codeact\",\"arguments\":{}}</tool_call>") });
+        try std.testing.expectEqual(@as(usize, 0), try extractXmlToolCallsIntoResponse(&response));
+        try std.testing.expectEqual(@as(usize, 2), response.content.items.len);
+    }
+}
+
+test "StreamCtx finalizeToolCalls normalizes streamed chat_completions Qwen3 XML into tool_use" {
+    const alloc = std.testing.allocator;
+    var ctx = StreamCtx.init(alloc);
+    defer ctx.deinit();
+
+    try chat_completions.processLine(&ctx, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Tôi sẽ tìm kiếm giúp bạn.\\n\\n\"}}]}");
+    try chat_completions.processLine(&ctx, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"<tool_call>\\n<function=web_search>\\n<parameter=query>\\nfree LLM China\\n</parameter>\\n</function>\\n</tool_call>\"}}]}");
+    try chat_completions.processLine(&ctx, "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}");
+    try chat_completions.processLine(&ctx, "data: [DONE]");
+
+    try std.testing.expectEqual(proto.StopReason.tool_use, ctx.response.stop_reason);
+    try std.testing.expectEqual(proto.GenerationStop.tool_call, ctx.response.getGenerationStop());
+    try std.testing.expectEqual(proto.ResponseValidity.native_tool_calls, proto.classifyResponse(&ctx.response, false));
+    try std.testing.expectEqual(@as(usize, 2), ctx.response.content.items.len);
+    try std.testing.expectEqualStrings("Tôi sẽ tìm kiếm giúp bạn.", ctx.response.content.items[0].text);
+    const tu = ctx.response.content.items[1].tool_use;
+    try std.testing.expectEqualStrings("web_search", tu.name);
+    const q = (try json.findStringOwned(alloc, tu.input_json, "query")).?;
+    defer alloc.free(q);
+    try std.testing.expectEqualStrings("free LLM China", q);
+}
+
+test "StreamCtx finalizeToolCalls does not extract XML tool_call on max_tokens stop" {
+    const alloc = std.testing.allocator;
+    var ctx = StreamCtx.init(alloc);
+    defer ctx.deinit();
+
+    try chat_completions.processLine(&ctx, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"<tool_call>{\\\"name\\\":\\\"bash\\\",\\\"arguments\\\":{\\\"command\\\":\\\"ls\\\"}}</tool_call>\"}}]}");
+    try chat_completions.processLine(&ctx, "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}]}");
+    try chat_completions.processLine(&ctx, "data: [DONE]");
+
+    try std.testing.expectEqual(proto.StopReason.max_tokens, ctx.response.stop_reason);
+    try std.testing.expectEqual(proto.GenerationStop.max_tokens, ctx.response.getGenerationStop());
+    try std.testing.expectEqual(@as(usize, 1), ctx.response.content.items.len);
+    try std.testing.expect(ctx.response.content.items[0] == .text);
 }

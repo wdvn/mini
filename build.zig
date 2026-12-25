@@ -336,6 +336,7 @@ pub fn build(b: *std.Build) void {
         .{ .file = "test_ui_chat_stream.zig", .link_qjs = true, .build_info = true },
         .{ .file = "test_provider_profiles.zig", .link_qjs = true, .build_info = true, .step_name = "test-provider-profiles", .desc = "Run provider profile registry tests" },
         .{ .file = "test_layered_context.zig", .link_qjs = true, .build_info = true, .step_name = "test-layered", .desc = "Run layered context (clearing/micro-compact/compaction/policy) tests" },
+        .{ .file = "test_memact_tools.zig", .link_qjs = true, .build_info = true, .step_name = "test-memact", .desc = "Run MemAct tools, registry, and CodeAct binding tests" },
         .{ .file = "test_metrics_shadow.zig", .metrics_step = true },
         .{ .file = "test_metrics_read.zig", .metrics_step = true },
         .{ .file = "test_metrics_stats.zig", .metrics_step = true },

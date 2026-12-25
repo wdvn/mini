@@ -19,6 +19,10 @@
 //!   - mini.env(varName)
 //!   - mini.setThinking(levelOrTokens)
 //!   - mini.skill(name, file_path?)
+//!   - mini.memoryWrite(content, opts?)
+//!   - mini.memoryRecall(query, opts?)
+//!   - mini.memoryRead(opts?)
+//!   - mini.memoryDelete(id)
 //!   - mini.workspaceRoot, mini.sessionId, mini.home
 
 const std = @import("std");
@@ -38,6 +42,7 @@ const glob_tool = @import("../tools/glob.zig");
 const grep_tool = @import("../tools/grep.zig");
 const http_lib = @import("../lib/http_request.zig");
 const artifact_tool = @import("../tools/artifact.zig");
+const memory_tool = @import("../tools/memory.zig");
 const session_diag = @import("../tools/session_diagnostics.zig");
 const artifacts_mod = @import("../core/artifacts.zig");
 const utils = @import("../core/utils.zig");
@@ -59,6 +64,33 @@ const agent_loop_monitor = @import("../core/agent/loop_monitor.zig");
 fn guardPolicy(engine: *Engine, tool_name: []const u8) bool {
     _ = engine;
     return !registry.isPermitted(tool_name);
+}
+
+/// Policy check + pre-tool-use hook WITHOUT same-script dedup.
+/// Used by stateful memory bindings so one script can read -> write -> read.
+fn guardPolicyAndPreHook(
+    engine: *Engine,
+    ctx: ?*c.JSContext,
+    tool_name: []const u8,
+    input: []const u8,
+    err_msg: [*c]const u8,
+) ?c.JSValue {
+    if (guardPolicy(engine, tool_name)) {
+        hooks.dispatch(engine.alloc, engine.io, .{
+            .event = "post-tool-use",
+            .tool_name = tool_name,
+            .input_json = input,
+            .tool_result = "blocked by policy",
+            .is_error = true,
+        });
+        return c.JS_ThrowTypeError(ctx, err_msg);
+    }
+    hooks.dispatch(engine.alloc, engine.io, .{
+        .event = "pre-tool-use",
+        .tool_name = tool_name,
+        .input_json = input,
+    });
+    return null;
 }
 
 /// Pre-flight for every policy-guarded mini.* binding:
@@ -1128,6 +1160,274 @@ fn jsMiniSkill(ctx: ?*c.JSContext, this_val: c.JSValue, argc: c_int, argv: [*c]c
     return c.JS_NewStringLen(ctx, output.ptr, output.len);
 }
 
+// ---------------------------------------------------------------------------
+// mini.memoryWrite(content, opts?)
+//   opts: string (kind) | { kind?, keywords?: string[], supersedes?: string }
+// ---------------------------------------------------------------------------
+fn jsMiniMemoryWrite(ctx: ?*c.JSContext, this_val: c.JSValue, argc: c_int, argv: [*c]c.JSValue) callconv(.c) c.JSValue {
+    // PSEUDOCODE:
+    // 1. Validate required string `content`.
+    // 2. Build JSON payload including optional `kind`, `keywords`, `supersedes`.
+    // 3. Enforce policy and pre-tool-use hook (without same-script dedup).
+    // 4. Call memory_tool.memoryWriteWithStatus and dispatch post-tool-use hook.
+    // 5. Return { ok, message }.
+    _ = this_val;
+    const engine = getEngine(ctx) orelse return JS_UNDEFINED;
+    engine.renewActivity();
+    if (argc < 1) return c.JS_ThrowTypeError(ctx, "mini.memoryWrite requires content argument");
+
+    const content = jsStringSlice(ctx, argv[0], engine.alloc) orelse
+        return c.JS_ThrowTypeError(ctx, "content must be a string");
+    defer engine.alloc.free(content);
+
+    var w = utils.BufWriter.init(engine.alloc);
+    defer w.deinit();
+    w.writeAll("{\"content\":") catch return JS_EXCEPTION;
+    w.printJsonString(content) catch return JS_EXCEPTION;
+
+    if (argc >= 2 and c.JS_IsUndefined(argv[1]) == 0 and c.JS_IsNull(argv[1]) == 0) {
+        if (c.JS_IsString(argv[1]) != 0) {
+            const kind = jsStringSlice(ctx, argv[1], engine.alloc) orelse return JS_EXCEPTION;
+            defer engine.alloc.free(kind);
+            w.writeAll(",\"kind\":") catch return JS_EXCEPTION;
+            w.printJsonString(kind) catch return JS_EXCEPTION;
+        } else if (c.JS_IsObject(argv[1]) != 0) {
+            if (jsOptString(ctx, argv[1], "kind", engine.alloc)) |kind| {
+                defer engine.alloc.free(kind);
+                w.writeAll(",\"kind\":") catch return JS_EXCEPTION;
+                w.printJsonString(kind) catch return JS_EXCEPTION;
+            }
+            if (jsOptString(ctx, argv[1], "supersedes", engine.alloc)) |sup| {
+                defer engine.alloc.free(sup);
+                w.writeAll(",\"supersedes\":") catch return JS_EXCEPTION;
+                w.printJsonString(sup) catch return JS_EXCEPTION;
+            }
+            const kv = c.JS_GetPropertyStr(ctx, argv[1], "keywords");
+            defer c.JS_FreeValue(ctx, kv);
+            if (c.JS_IsObject(kv) != 0) {
+                if (jsObjectToJsonString(ctx, kv, engine.alloc)) |kw_json| {
+                    defer engine.alloc.free(kw_json);
+                    w.writeAll(",\"keywords\":") catch return JS_EXCEPTION;
+                    w.writeAll(kw_json) catch return JS_EXCEPTION;
+                }
+            }
+        }
+    }
+    w.writeByte('}') catch return JS_EXCEPTION;
+
+    const payload = w.toOwnedSlice() catch return JS_EXCEPTION;
+    defer engine.alloc.free(payload);
+
+    if (guardPolicyAndPreHook(engine, ctx, "memory_write", payload, "Security Policy Error: mini.memoryWrite (memory_write) is blocked")) |err_val| {
+        return err_val;
+    }
+
+    const res = memory_tool.memoryWriteWithStatus(engine.alloc, engine.io, payload) catch |e| {
+        return c.JS_ThrowInternalError(ctx, "memoryWrite error: %s", @errorName(e).ptr);
+    };
+    defer engine.alloc.free(res.output);
+
+    hooks.dispatch(engine.alloc, engine.io, .{
+        .event = "post-tool-use",
+        .tool_name = "memory_write",
+        .input_json = payload,
+        .tool_result = res.output,
+        .is_error = res.is_error,
+    });
+
+    return makeOkResult(ctx, !res.is_error, res.output);
+}
+
+// ---------------------------------------------------------------------------
+// mini.memoryRecall(query, opts?)
+//   opts: number (limit) | { limit?, type? }
+// ---------------------------------------------------------------------------
+fn jsMiniMemoryRecall(ctx: ?*c.JSContext, this_val: c.JSValue, argc: c_int, argv: [*c]c.JSValue) callconv(.c) c.JSValue {
+    // PSEUDOCODE:
+    // 1. Validate required string `query`.
+    // 2. Build JSON payload with optional `limit` and `type`.
+    // 3. Enforce policy and pre-tool-use hook (without same-script dedup).
+    // 4. Call memory_tool.memoryRecallWithStatus and dispatch post-tool-use hook.
+    // 5. Return formatted string output.
+    _ = this_val;
+    const engine = getEngine(ctx) orelse return JS_UNDEFINED;
+    engine.renewActivity();
+    if (argc < 1) return c.JS_ThrowTypeError(ctx, "mini.memoryRecall requires query argument");
+
+    const query = jsStringSlice(ctx, argv[0], engine.alloc) orelse
+        return c.JS_ThrowTypeError(ctx, "query must be a string");
+    defer engine.alloc.free(query);
+
+    var w = utils.BufWriter.init(engine.alloc);
+    defer w.deinit();
+    w.writeAll("{\"query\":") catch return JS_EXCEPTION;
+    w.printJsonString(query) catch return JS_EXCEPTION;
+
+    if (argc >= 2 and c.JS_IsUndefined(argv[1]) == 0 and c.JS_IsNull(argv[1]) == 0) {
+        if (c.JS_IsNumber(argv[1]) != 0) {
+            var lim: i64 = 0;
+            if (c.JS_ToInt64(ctx, &lim, argv[1]) == 0) {
+                w.print(",\"limit\":{d}", .{lim}) catch return JS_EXCEPTION;
+            }
+        } else if (c.JS_IsObject(argv[1]) != 0) {
+            if (jsOptInt(ctx, argv[1], "limit")) |lim| {
+                w.print(",\"limit\":{d}", .{lim}) catch return JS_EXCEPTION;
+            }
+            if (jsOptString(ctx, argv[1], "type", engine.alloc)) |t| {
+                defer engine.alloc.free(t);
+                w.writeAll(",\"type\":") catch return JS_EXCEPTION;
+                w.printJsonString(t) catch return JS_EXCEPTION;
+            }
+        }
+    }
+    w.writeByte('}') catch return JS_EXCEPTION;
+
+    const payload = w.toOwnedSlice() catch return JS_EXCEPTION;
+    defer engine.alloc.free(payload);
+
+    if (guardPolicyAndPreHook(engine, ctx, "memory_recall", payload, "Security Policy Error: mini.memoryRecall (memory_recall) is blocked")) |err_val| {
+        return err_val;
+    }
+
+    const res = memory_tool.memoryRecallWithStatus(engine.alloc, engine.io, payload) catch |e| {
+        return c.JS_ThrowInternalError(ctx, "memoryRecall error: %s", @errorName(e).ptr);
+    };
+    defer engine.alloc.free(res.output);
+
+    hooks.dispatch(engine.alloc, engine.io, .{
+        .event = "post-tool-use",
+        .tool_name = "memory_recall",
+        .input_json = payload,
+        .tool_result = res.output,
+        .is_error = res.is_error,
+    });
+
+    return c.JS_NewStringLen(ctx, res.output.ptr, res.output.len);
+}
+
+// ---------------------------------------------------------------------------
+// mini.memoryRead(opts?)
+//   opts: string (id) | { id?, type?, limit?, offset? }
+// ---------------------------------------------------------------------------
+fn jsMiniMemoryRead(ctx: ?*c.JSContext, this_val: c.JSValue, argc: c_int, argv: [*c]c.JSValue) callconv(.c) c.JSValue {
+    // PSEUDOCODE:
+    // 1. Build JSON payload from omitted, string `id`, or options object.
+    // 2. Enforce policy and pre-tool-use hook (without same-script dedup).
+    // 3. Call memory_tool.memoryReadWithStatus and dispatch post-tool-use hook.
+    // 4. Return formatted string output.
+    _ = this_val;
+    const engine = getEngine(ctx) orelse return JS_UNDEFINED;
+    engine.renewActivity();
+
+    var w = utils.BufWriter.init(engine.alloc);
+    defer w.deinit();
+    w.writeByte('{') catch return JS_EXCEPTION;
+    var need_comma = false;
+
+    if (argc >= 1 and c.JS_IsUndefined(argv[0]) == 0 and c.JS_IsNull(argv[0]) == 0) {
+        if (c.JS_IsString(argv[0]) != 0) {
+            const id = jsStringSlice(ctx, argv[0], engine.alloc) orelse return JS_EXCEPTION;
+            defer engine.alloc.free(id);
+            w.writeAll("\"id\":") catch return JS_EXCEPTION;
+            w.printJsonString(id) catch return JS_EXCEPTION;
+        } else if (c.JS_IsObject(argv[0]) != 0) {
+            if (jsOptString(ctx, argv[0], "id", engine.alloc)) |id| {
+                defer engine.alloc.free(id);
+                w.writeAll("\"id\":") catch return JS_EXCEPTION;
+                w.printJsonString(id) catch return JS_EXCEPTION;
+                need_comma = true;
+            }
+            if (jsOptString(ctx, argv[0], "type", engine.alloc)) |t| {
+                defer engine.alloc.free(t);
+                if (need_comma) w.writeByte(',') catch return JS_EXCEPTION;
+                w.writeAll("\"type\":") catch return JS_EXCEPTION;
+                w.printJsonString(t) catch return JS_EXCEPTION;
+                need_comma = true;
+            }
+            if (jsOptInt(ctx, argv[0], "limit")) |lim| {
+                if (need_comma) w.writeByte(',') catch return JS_EXCEPTION;
+                w.print("\"limit\":{d}", .{lim}) catch return JS_EXCEPTION;
+                need_comma = true;
+            }
+            if (jsOptInt(ctx, argv[0], "offset")) |off| {
+                if (need_comma) w.writeByte(',') catch return JS_EXCEPTION;
+                w.print("\"offset\":{d}", .{off}) catch return JS_EXCEPTION;
+            }
+        }
+    }
+    w.writeByte('}') catch return JS_EXCEPTION;
+
+    const payload = w.toOwnedSlice() catch return JS_EXCEPTION;
+    defer engine.alloc.free(payload);
+
+    if (guardPolicyAndPreHook(engine, ctx, "memory_read", payload, "Security Policy Error: mini.memoryRead (memory_read) is blocked")) |err_val| {
+        return err_val;
+    }
+
+    const res = memory_tool.memoryReadWithStatus(engine.alloc, engine.io, payload) catch |e| {
+        return c.JS_ThrowInternalError(ctx, "memoryRead error: %s", @errorName(e).ptr);
+    };
+    defer engine.alloc.free(res.output);
+
+    hooks.dispatch(engine.alloc, engine.io, .{
+        .event = "post-tool-use",
+        .tool_name = "memory_read",
+        .input_json = payload,
+        .tool_result = res.output,
+        .is_error = res.is_error,
+    });
+
+    return c.JS_NewStringLen(ctx, res.output.ptr, res.output.len);
+}
+
+// ---------------------------------------------------------------------------
+// mini.memoryDelete(id)
+// ---------------------------------------------------------------------------
+fn jsMiniMemoryDelete(ctx: ?*c.JSContext, this_val: c.JSValue, argc: c_int, argv: [*c]c.JSValue) callconv(.c) c.JSValue {
+    // PSEUDOCODE:
+    // 1. Validate required string `id`.
+    // 2. Build JSON payload {"id":"..."}.
+    // 3. Enforce policy and pre-tool-use hook (without same-script dedup).
+    // 4. Call memory_tool.memoryDeleteWithStatus and dispatch post-tool-use hook.
+    // 5. Return { ok, message }.
+    _ = this_val;
+    const engine = getEngine(ctx) orelse return JS_UNDEFINED;
+    engine.renewActivity();
+    if (argc < 1) return c.JS_ThrowTypeError(ctx, "mini.memoryDelete requires id argument");
+
+    const id = jsStringSlice(ctx, argv[0], engine.alloc) orelse
+        return c.JS_ThrowTypeError(ctx, "id must be a string");
+    defer engine.alloc.free(id);
+
+    var w = utils.BufWriter.init(engine.alloc);
+    defer w.deinit();
+    w.writeAll("{\"id\":") catch return JS_EXCEPTION;
+    w.printJsonString(id) catch return JS_EXCEPTION;
+    w.writeByte('}') catch return JS_EXCEPTION;
+
+    const payload = w.toOwnedSlice() catch return JS_EXCEPTION;
+    defer engine.alloc.free(payload);
+
+    if (guardPolicyAndPreHook(engine, ctx, "memory_delete", payload, "Security Policy Error: mini.memoryDelete (memory_delete) is blocked")) |err_val| {
+        return err_val;
+    }
+
+    const res = memory_tool.memoryDeleteWithStatus(engine.alloc, engine.io, payload) catch |e| {
+        return c.JS_ThrowInternalError(ctx, "memoryDelete error: %s", @errorName(e).ptr);
+    };
+    defer engine.alloc.free(res.output);
+
+    hooks.dispatch(engine.alloc, engine.io, .{
+        .event = "post-tool-use",
+        .tool_name = "memory_delete",
+        .input_json = payload,
+        .tool_result = res.output,
+        .is_error = res.is_error,
+    });
+
+    return makeOkResult(ctx, !res.is_error, res.output);
+}
+
 /// Register global `mini` object into JSContext
 pub fn registerBindings(engine: *Engine) !void {
     const ctx = engine.ctx.?;
@@ -1154,7 +1454,7 @@ pub fn registerBindings(engine: *Engine) !void {
     _ = c.JS_SetPropertyStr(ctx, mini_obj, "jobLogs", c.JS_NewCFunction(ctx, jsMiniJobLogs, "jobLogs", 2));
     _ = c.JS_SetPropertyStr(ctx, mini_obj, "jobKill", c.JS_NewCFunction(ctx, jsMiniJobKill, "jobKill", 2));
 
-    // 3. network & session telemetry & agent cognitive modulation
+    // 3. network & session telemetry & agent cognitive modulation & memory
     _ = c.JS_SetPropertyStr(ctx, mini_obj, "http", c.JS_NewCFunction(ctx, jsMiniHttp, "http", 3));
     _ = c.JS_SetPropertyStr(ctx, mini_obj, "artifact", c.JS_NewCFunction(ctx, jsMiniArtifact, "artifact", 3));
     _ = c.JS_SetPropertyStr(ctx, mini_obj, "env", c.JS_NewCFunction(ctx, jsMiniEnv, "env", 1));
@@ -1162,6 +1462,10 @@ pub fn registerBindings(engine: *Engine) !void {
     _ = c.JS_SetPropertyStr(ctx, mini_obj, "sessionDetail", c.JS_NewCFunction(ctx, jsMiniSessionDetail, "sessionDetail", 1));
     _ = c.JS_SetPropertyStr(ctx, mini_obj, "sessionKill", c.JS_NewCFunction(ctx, jsMiniSessionKill, "sessionKill", 2));
     _ = c.JS_SetPropertyStr(ctx, mini_obj, "setThinking", c.JS_NewCFunction(ctx, jsMiniSetThinking, "setThinking", 1));
+    _ = c.JS_SetPropertyStr(ctx, mini_obj, "memoryWrite", c.JS_NewCFunction(ctx, jsMiniMemoryWrite, "memoryWrite", 2));
+    _ = c.JS_SetPropertyStr(ctx, mini_obj, "memoryRecall", c.JS_NewCFunction(ctx, jsMiniMemoryRecall, "memoryRecall", 2));
+    _ = c.JS_SetPropertyStr(ctx, mini_obj, "memoryRead", c.JS_NewCFunction(ctx, jsMiniMemoryRead, "memoryRead", 1));
+    _ = c.JS_SetPropertyStr(ctx, mini_obj, "memoryDelete", c.JS_NewCFunction(ctx, jsMiniMemoryDelete, "memoryDelete", 1));
 
     // 4. metadata props
     const pwd_val = utils.getEnvSlice("PWD");

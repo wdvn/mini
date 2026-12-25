@@ -14,9 +14,10 @@ const tools_mod = mini.tools_mod;
 /// Names of the tools that must always be sent in deferred mode.
 /// Must match `registry.essential_tools` exactly and in order.
 const expected_essential = [_][]const u8{
-    "bash",         "file_read", "file_write", "file_edit",
-    "http_request", "skills",     "tool_search",
+    "bash",          "file_read",     "file_write",    "file_edit",
+    "http_request",  "skills",        "tool_search",
     "compress_done", "invoke_subagent", "memory_write",
+    "memory_recall", "memory_read",   "memory_delete",
 };
 
 fn resetState() void {

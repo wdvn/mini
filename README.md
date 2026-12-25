@@ -216,7 +216,7 @@ Full API specifications and error handling rules: [CodeAct Runtime Manual](docs/
 
 ## Built-in Tools Summary
 
-The registry exposes 16 native tool schemas (7 deferred behind `tool_search` by default when `MINI_DEFERRED_TOOLS=1`) plus internal/CodeAct file & search dispatch (`file_read`, `glob`, `grep`):
+The registry exposes 19 native tool schemas (6 deferred behind `tool_search` by default when `MINI_DEFERRED_TOOLS=1`) plus internal/CodeAct search dispatch (`glob`, `grep`):
 
 | Tool | Category | Summary Description |
 |---|---|---|
@@ -227,7 +227,10 @@ The registry exposes 16 native tool schemas (7 deferred behind `tool_search` by 
 | `invoke_subagent` | Multi-Agent | Spawns an isolated child agent to complete a dedicated sub-task. |
 | `batch_invoke_subagents` | Multi-Agent | Executes multiple subagents in parallel for independent tasks. |
 | `compress_done` | Context | Collapses a finished phase into a summary and offloads raw history to disk. |
-| `memory_write` | Memory | Persists durable semantic facts to the MemAct project store. |
+| `memory_write` | Memory | Persists durable semantic/project-state facts (with dedup, secret filter, keywords, and `supersedes`) to the MemAct project store. |
+| `memory_recall` | Memory | Searches active MemAct memories using BM25 ranking, substring fallback, and recency decay. |
+| `memory_read` | Memory | Reads a specific MemAct memory by ID or lists active entries newest-first. |
+| `memory_delete` | Memory | Deletes a MemAct memory entry by appending an event-sourced tombstone. |
 | `artifact_write` | Deliverables | Persists plans, diffs, or reports to session storage with live-preview hooks. |
 | `artifact_read` | Deliverables | Reads saved session artifacts. |
 | `artifact_list` | Deliverables | Lists all deliverables in the active session. |

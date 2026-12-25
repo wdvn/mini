@@ -77,6 +77,8 @@ pub const MemoryStore = struct {
     file_path: []const u8,
     /// Counter generating unique IDs within process.
     id_counter: u32 = 0,
+    /// Mutex serializing concurrent store access (main thread vs async extraction thread).
+    mutex: std.atomic.Mutex = .unlocked,
 
     /// Initialize store at `dir_path` (e.g. `~/.mini/memory/<project_hash>/`).
     /// Creates directory if missing. JSONL file is created lazily on first append.
@@ -114,6 +116,12 @@ pub const MemoryStore = struct {
     /// Append 1 entry into `memory.jsonl` (1 JSON line, pure append).
     /// If `entry.id` is empty -> generate unique ID and assign to entry.
     pub fn append(self: *MemoryStore, io: std.Io, entry: *MemoryEntry) !void {
+        while (!self.mutex.tryLock()) {}
+        defer self.mutex.unlock();
+        try self.appendUnlocked(io, entry);
+    }
+
+    fn appendUnlocked(self: *MemoryStore, io: std.Io, entry: *MemoryEntry) !void {
         if (entry.id.len == 0) {
             self.id_counter += 1;
             entry.id = try self.nextId();
@@ -146,11 +154,21 @@ pub const MemoryStore = struct {
 
     /// Read entire JSONL, rebuild active entries list.
     /// An entry with `supersedes != null` replaces (removes from index) the target
-    /// entry; new entry is placed at the end (newest order).
+    /// entry; new entry is placed at the end (newest order). Tombstones remove
+    /// their target entry without remaining in the active index.
     /// Caller owns the result — free via `freeEntries`.
     pub fn loadIndex(self: *MemoryStore, io: std.Io) ![]MemoryEntry {
+        while (!self.mutex.tryLock()) {}
+        defer self.mutex.unlock();
+        return self.loadIndexUnlocked(io);
+    }
+
+    fn loadIndexUnlocked(self: *MemoryStore, io: std.Io) ![]MemoryEntry {
         var entries = std.ArrayList(MemoryEntry).empty;
-        errdefer freeEntries(self.alloc, entries.items);
+        errdefer {
+            for (entries.items) |*e| e.deinit(self.alloc);
+            entries.deinit(self.alloc);
+        }
 
         const cwd = std.Io.Dir.cwd();
         const file = cwd.openFile(io, self.file_path, .{}) catch |err| {
@@ -176,6 +194,7 @@ pub const MemoryStore = struct {
     }
 
     /// New entry supersedes existing entry -> remove old entry from index, append new entry.
+    /// Tombstone entries remove the target and are discarded from the active index.
     fn applySupersedes(self: *MemoryStore, entries: *std.ArrayList(MemoryEntry), entry: MemoryEntry) !void {
         if (entry.supersedes) |target_id| {
             for (entries.items, 0..) |e, i| {
@@ -187,13 +206,61 @@ pub const MemoryStore = struct {
                 }
             }
         }
+        if (std.mem.eql(u8, entry.type, "tombstone")) {
+            var tomb = entry;
+            tomb.deinit(self.alloc);
+            return;
+        }
         try entries.append(self.alloc, entry);
+    }
+
+    /// Append a tombstone record superseding `id` (event-sourced delete).
+    /// Returns false if `id` is not present in the active index.
+    // PSEUDOCODE:
+    // 1. Lock mutex for the read-check-append sequence.
+    // 2. Load active index via loadIndexUnlocked and verify `id` exists.
+    // 3. Append a tombstone entry with `supersedes = id` and free its generated ID.
+    pub fn delete(self: *MemoryStore, io: std.Io, id: []const u8) !bool {
+        while (!self.mutex.tryLock()) {}
+        defer self.mutex.unlock();
+
+        const entries = try self.loadIndexUnlocked(io);
+        defer freeEntries(self.alloc, entries);
+
+        var found = false;
+        for (entries) |e| {
+            if (std.mem.eql(u8, e.id, id)) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) return false;
+
+        var tomb = MemoryEntry{
+            .id = &.{},
+            .ts = utils.milliTimestamp(),
+            .type = "tombstone",
+            .content = @constCast(""),
+            .keywords = &.{},
+            .source_session = null,
+            .confidence = 1.0,
+            .supersedes = @constCast(id),
+            .node_ref = null,
+            .access_count = 0,
+            .last_access = 0,
+        };
+        defer if (tomb.id.len > 0) self.alloc.free(tomb.id);
+        try self.appendUnlocked(io, &tomb);
+        return true;
     }
 
     /// Increment access_count + last_access of entry `id`, rewrite entire file
     /// from index (v1 allows full file rewrite). Returns false if id is not found.
     pub fn touch(self: *MemoryStore, io: std.Io, id: []const u8) !bool {
-        const entries = try self.loadIndex(io);
+        while (!self.mutex.tryLock()) {}
+        defer self.mutex.unlock();
+
+        const entries = try self.loadIndexUnlocked(io);
         defer freeEntries(self.alloc, entries);
 
         var found = false;
@@ -559,6 +626,45 @@ test "matchKeyword ASCII case-insensitive" {
     try std.testing.expect(!matchKeyword("rust", "Uses Zig build"));
     try std.testing.expect(!matchKeyword("", "abc"));
     try std.testing.expect(!matchKeyword("toolong", "abc"));
+}
+
+test "delete appends tombstone, hides entry from loadIndex, preserves JSONL audit trail" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var buf: [128]u8 = undefined;
+    const dir = try std.fmt.bufPrint(&buf, "/tmp/test_mini_memstore_delete_{d}", .{std.c.getpid()});
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+
+    var store = try MemoryStore.init(alloc, io, dir);
+    defer store.deinit();
+
+    var e1 = MemoryEntry{
+        .id = &.{},
+        .ts = 1000,
+        .type = "semantic",
+        .content = @constCast("Entry to delete"),
+        .keywords = @constCast(&[_][]u8{@constCast("del")}),
+        .source_session = null,
+        .confidence = 1.0,
+        .supersedes = null,
+        .access_count = 0,
+        .last_access = 0,
+    };
+    try store.append(io, &e1);
+    defer alloc.free(e1.id);
+
+    try std.testing.expect(try store.delete(io, e1.id));
+
+    const entries = try store.loadIndex(io);
+    defer MemoryStore.freeEntries(alloc, entries);
+    try std.testing.expectEqual(@as(usize, 0), entries.len);
+    // Original line + tombstone line preserved in JSONL audit trail.
+    try std.testing.expectEqual(@as(usize, 2), try countLines(alloc, io, store.file_path));
+
+    // Deleting the same ID again or an unknown ID returns false.
+    try std.testing.expect(!(try store.delete(io, e1.id)));
+    try std.testing.expect(!(try store.delete(io, "mem_unknown_id")));
 }
 
 /// Count non-empty lines in file (test helper).

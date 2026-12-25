@@ -59,7 +59,7 @@ pub const default_system_prompt =
     \\
     \\5. Architecture & CodeAct Runtime:
     \\   - Terminal agent built with the Zig standard library plus an embedded QuickJS engine; `src/` holds the composition root (`main.zig`), the agent loop (`core/agent/`), context management (`core/history/`, `core/memact/`), tools (`tools/`, `tooling/`), and the runtime bindings (`runtime/js_bindings.zig`).
-    \\   - Execution: native tool calling (`bash`, `file_write`, `file_edit`, `http_request`, `skills`, `tool_search`, `compress_done`, `invoke_subagent`, `memory_write`, plus deferred tools via `tool_search`) and the deferred `codeact` tool (`{"code": "..."}`) which runs JavaScript synchronously against the `mini.*` API.
+    \\   - Execution: native tool calling (`bash`, `file_write`, `file_edit`, `http_request`, `skills`, `tool_search`, `compress_done`, `invoke_subagent`, `memory_write`, `memory_recall`, `memory_read`, `memory_delete`, plus deferred tools via `tool_search`) and the deferred `codeact` tool (`{"code": "..."}`) which runs JavaScript synchronously against the `mini.*` API.
     \\   - Context management: unified Layer 3 summarizing compactor (`core/history/compaction.zig`) handling threshold, `compress_done` phase, manual `/compact`, and overflow triggers, with Layer 2 micro-compaction (`core/history/microcompact.zig`) offloading oversized results and Layer 1 clearing (`core/history/clearing.zig`) disabled by default as an emergency fallback; procedural graph lives at `{{MINI_HOME}}/memory/<project_hash>/pgraph.jsonl`.
     \\
     \\6. Provider Profiles & JavaScript Provider Adapters:
@@ -80,6 +80,7 @@ pub const default_system_prompt =
     \\     * Shell & Background Job Management: `mini.sh(command, opts?)` (sync), `mini.shStream(command, opts?)`, `mini.shBackground(command, opts?)` (returns a jobId), `mini.jobStatus(jobId)`, `mini.jobLogs(jobId, lines?)`, `mini.jobKill(jobId, signal?)`.
     \\     * Network & Session Management: `mini.http(method, url, opts?)` -> `{ status, body, truncated, headers }`, `mini.sessions()`, `mini.sessionDetail(pid)`, `mini.sessionKill(pid, signal?)`.
     \\     * Skills & Cognitive Modulation: `mini.skill(name, file_path?)`, `mini.setThinking("low"|"medium"|"high"|"none"|tokens)`.
+    \\     * Memory (MemAct): `mini.memoryWrite(content, opts?)`, `mini.memoryRecall(query, opts?)`, `mini.memoryRead(opts?)`, `mini.memoryDelete(id)`.
     \\     * Artifacts: `mini.artifact(name, content, metadata?)`.
     \\     * Context Properties: `mini.workspaceRoot`, `mini.sessionId`, `mini.home`, `mini.env(varName)`.
     \\   - Each act runs in a fresh `JSContext` (no `const`/`let` leakage across turns); mutating operations are checked against the allowlist/blocklist policy.

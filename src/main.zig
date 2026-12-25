@@ -61,6 +61,8 @@ pub const graph_mod = @import("lib/graph.zig");
 pub const graph_store_mod = @import("core/memact/graph_store.zig");
 pub const tokens_mod = @import("core/memact/tokens.zig");
 pub const policy_mod = @import("core/memact/policy.zig");
+pub const memory_store_mod = @import("core/memact/store.zig");
+pub const memory_tool_mod = @import("tools/memory.zig");
 pub const media_lib = @import("lib/media.zig");
 pub const file_mod = @import("tools/file.zig");
 pub const cas_mod = @import("core/cas.zig");
@@ -817,6 +819,7 @@ test {
     _ = @import("lib/graph.zig");
     _ = @import("tools/bash.zig");
     _ = @import("tools/file.zig");
+    _ = @import("tools/memory.zig");
     _ = @import("acp/server.zig");
     _ = @import("ui/unicode.zig");
     _ = @import("ui/history.zig");

@@ -84,23 +84,23 @@ You can point to an alternate configuration file using the `MINI_MCP_CONFIG` env
 - **`headers`** (`object`, optional, HTTP only): Extra request headers, typically `Authorization: Bearer <token>`. Keys and values are passed through verbatim.
 - **`timeout_ms`** (`number`, optional, HTTP only, default `30000`): Per-request timeout. Raise it for servers that answer slowly (memory extraction, long-running agents).
 
-A server entry is treated as HTTP when `"type"` is `"http"` or when `url` is set without `command`; otherwise it is spawned over stdio.
+A server entry is treated as HTTP when `"type"` is `"http"` or when `url` is set without `command`; otherwise it is spawned over stdio. Both `"servers"` and standard `"mcpServers"` top-level JSON keys are accepted.
 
 ---
 
 ## 3. Tool Discovery & Namespace Prefixing
 
-Upon startup:
-1. `mini-agent` connects to each configured MCP server (spawning a child process for stdio, opening an HTTP session for `type: http`).
-2. Sends the `initialize` handshake and queries `tools/list`.
-3. Discovered tools are dynamically registered in the tool registry with a namespaced prefix:
-   ```
-   <server_name>__<tool_name>
-   ```
-   *Examples*:
-   - Server `filesystem` providing `read_file` $\to$ `filesystem__read_file`
-   - Server `database` providing `query` $\to$ `database__query`
-   - Server `github` providing `create_issue` $\to$ `github__create_issue`
+- **Streamable HTTP servers** connect on startup, perform the `initialize` handshake, and query `tools/list`.
+- **Lazy stdio servers** (default when `MINI_DEFERRED_TOOLS=1`): stdio servers are registered lazily without spawning processes at startup and connect on demand via `tool_search` (`ensureServersForSearch`) or direct `<server>__<tool>` invocation. Set `MINI_MCP_EAGER=1` (or `MINI_DEFERRED_TOOLS=0`) to spawn stdio servers eagerly on startup.
+
+Discovered tools are dynamically registered in the tool registry with a namespaced prefix:
+```
+<server_name>__<tool_name>
+```
+*Examples*:
+- Server `filesystem` providing `read_file` $\to$ `filesystem__read_file`
+- Server `database` providing `query` $\to$ `database__query`
+- Server `github` providing `create_issue` $\to$ `github__create_issue`
 
 ---
 
@@ -126,6 +126,7 @@ External MCP tools are first-class participants in `mini-agent`'s security model
 - **SSE responses**: Both `application/json` and `text/event-stream` reply bodies are accepted; the last `data:` frame carrying a JSON-RPC object wins.
 - **Status handling**: `200`, `202`, and `204` are treated as success. `202`/`204` (and any body without an RPC payload) mean "accepted, no result" — used for notifications and deferred responses. `401`/`403` surface as an explicit auth error; other statuses raise `MCP HTTP error (HTTP <code>)` with the body prefix.
 - **Timeouts**: Standard `std.http` polling; `timeout_ms` bounds the whole request/response cycle.
+- **Multimodal image results**: MCP `tools/call` responses containing `type: "image"` content blocks (`image/png`, `image/jpeg`, `image/webp`, `image/gif`) are passed through natively as multimodal content, governed by `MINI_IMAGE_INPUT_ENABLED`, `MINI_IMAGE_INPUT_MAX_PER_TURN`, and `MINI_IMAGE_INPUT_MAX_BYTES`.
 - **No bridge processes**: Because HTTP is handled in-process, no `python3 bridge.py` shim (or equivalent proxy script) is needed between `mini-agent` and a Streamable HTTP server — point `url` at the endpoint directly.
 
 ---

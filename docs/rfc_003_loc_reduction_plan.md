@@ -1,6 +1,6 @@
 # RFC 003 — Halving the Zig LOC surface (Phased Plan)
 
-Status: **Phase 1 implemented** · Phase 2–4 proposed
+Status: **Completed** (Phase 1 & Phase 5 implemented; Phases 2–4 measured and closed/rejected)
 
 ## Problem
 

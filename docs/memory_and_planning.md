@@ -1,4 +1,4 @@
-# Memory, Context Compaction & Structured Planning
+# Memory, Layered Context Compaction & Procedural Graph
 
 ## 1. MemAct Long-Term Memory System
 
@@ -10,21 +10,25 @@ MemAct stores all knowledge in an event-sourced, append-only JSONL log at:
 ```
 ~/.mini/memory/<project_hash>/memory.jsonl
 ```
-Where `<project_hash>` is the SHA-256 hash of the canonical project workspace root directory.
+Where `<project_hash>` is the FNV-1a 64-bit hash of the canonical project workspace root directory.
 
-Each JSON record conforms to the following schema:
+Each JSON record conforms to the following schema (`src/core/memact/store.zig`):
 ```json
 {
-  "id": "mem_1729281234_abc",
+  "id": "mem_19a1b2c3d4_1_a08c",
+  "ts": 1729281234000,
   "type": "semantic",
   "content": "Project uses Zig 0.16.0 with standard library only; QuickJS is statically linked.",
   "keywords": ["zig", "quickjs", "build", "dependencies"],
-  "created_at": 1729281234,
-  "accessed_at": 1729281234,
+  "source_session": "session_1",
+  "confidence": 0.9,
+  "supersedes": null,
+  "node_ref": null,
   "access_count": 1,
-  "superseded_by": null
+  "last_access": 1729281234000
 }
 ```
+Deletions append a record with `"type": "tombstone"` and `"supersedes": "<target_id>"`, removing the target from the active index while preserving the JSONL audit trail.
 
 ### 1.2. Memory Categorization
 
@@ -39,7 +43,7 @@ MemAct organizes memories into three functional categories:
 2. **Dual-Path BM25 & Keyword Retrieval**:
    - Matches terms against an in-memory BM25 index built from the active memory log.
    - Evaluates ASCII case-insensitive keyword overlap.
-   - Filters out entries marked as superseded.
+   - Filters out entries marked as superseded or tombstoned.
 3. **Budget Ranking & Injection**:
    - Ranks candidates by BM25 score and recency.
    - Takes up to `MINI_MEMACT_TOP_K` (default: 8) items within the token budget `MINI_MEMACT_MEMORY_BUDGET` (default: 2000 tokens).
@@ -51,68 +55,50 @@ MemAct organizes memories into three functional categories:
 
 ---
 
-## 2. Phase Compression & Reactive Context Compaction
+## 2. Layered Context Compaction
 
-Large tasks that span many turns can exhaust the model's context window. `mini-agent` combines proactive phase offloading with **Reactive Compaction**:
+Large tasks that span many turns can exhaust the model's context window. `mini-agent` manages context across three coordinated layers under `src/core/history/`:
 
-- **Phase Compression (`compress_done`)**: Upon finishing a discrete sub-task, the model can collapse intermediate tool calls/results into a single `[Phase Summary]` while offloading raw messages to disk.
-- **Micro-Compaction & Tool Clearing (`MINI_MICRO_COMPACT_*`, `MINI_CLEARING_*`)**: Automatically compacts oversized aged tool results and trims old tool outputs once context usage exceeds the clearing threshold, preserving the most recent `MINI_CLEARING_KEEP_TOOL_USES` turns.
+### 2.1. Layer 2 — Micro-Compaction (`microcompact.zig`)
+- Enabled by default (`MINI_MICRO_COMPACT_ENABLED=1`).
+- Targets individual aged, oversized **re-fetchable** tool results (`file_read`, `bash`, `grep`, `glob`, `http_request`) above `MINI_MICRO_COMPACT_TOOL_RESULT_THRESHOLD` (default: `4000` estimated tokens) and older than `MINI_MICRO_COMPACT_MIN_AGE_TURNS` (default: `3` user turns).
+- Mutation results (`file_edit`, `file_write`) are never shrunk here.
 
-### 2.1. The Reactive Compaction Mechanism
+### 2.2. Layer 3 — Unified Compaction (`compaction.zig`)
+Primary context compression path (`MINI_COMPACTION_ENABLED=1`), triggered by any of four signals:
+1. **Token threshold**: context ratio crosses `MINI_CTX_COMPACT_THRESHOLD` (default: `0.75`) or absolute `MINI_COMPACT_TRIGGER_TOKENS` (taking the smaller when both are set).
+2. **Phase boundary**: the model calls `compress_done(summary)` after finishing a self-contained phase.
+3. **Manual command**: the user runs `/compact [instruction]` in the REPL (bypasses the circuit breaker).
+4. **Overflow recovery**: backend returns HTTP 400 context-length exceeded.
 
-```
-[Normal Agent Loop]
-       │
-       ▼
-[Backend returns HTTP 400 Context Length Overflow]
-       │
-       ▼
-┌────────────────────────────────────────────────────────┐
-│ Reactive Compactor                                     │
-│ 1. Preserves Initial Prompt at index 0                 │
-│ 2. Extracts structured summary of acts 1..(N - K)      │
-│ 3. Collapses intermediate turns into single summary    │
-│ 4. Retains last K recent interaction turns             │
-│ 5. Re-injects task state & read skills                 │
-└──────────────────────┬─────────────────────────────────┘
-                       │
-                       ▼
-[Automatically Re-Dispatches Request to Backend]
-```
+Behavior and invariants:
+- Replaces pre-boundary history with one structured summary (offloading the replaced raw messages to disk) and keeps a verbatim recent tail (`compaction_keep_recent_min_turns=2`, extending up to `compaction_keep_recent_tokens=20000`).
+- Uses a cheap summarizer by default (`MINI_COMPACTION_CHEAP_SUMMARIZER=1`: lower reasoning effort and compact system prompt).
+- Protected by a circuit breaker that disables automatic compaction after `MINI_COMPACTION_MAX_CONSECUTIVE_FAILURES` (default: `3`) consecutive failures.
 
-### 2.2. Invariants Preserved
-- **Root Intent Preservation**: Message index 0 (the original user prompt that defined the task) is never dropped or summarized.
-- **Recent Turn Fidelity**: The most recent turns ($K$, typically 4–6 messages) are preserved verbatim so the model retains fine-grained observation state.
-- **Automatic Continuation**: The user experiences no interruption; the compaction and re-dispatch occur transparently within the turn.
+### 2.3. Layer 1 — Tool-Result Clearing (`clearing.zig`)
+- **Disabled by default** (`MINI_CLEARING_ENABLED=0`).
+- Acts as an **emergency fallback** (`MINI_CLEARING_FALLBACK_ON_BREAKER=1`) if Layer 3 fails or its circuit breaker opens.
+- Rewrites older `tool_result` bodies to a placeholder while preserving `tool_use` records, the most recent `MINI_CLEARING_KEEP_TOOL_USES` (default: `3`) tool uses, and excluded tools (`MINI_CLEARING_EXCLUDE_TOOLS`, default: `memory_write,compact`).
 
 ---
 
 ## 3. Procedural Knowledge Graph (PGraph)
 
-While MemAct handles declarative facts, the **Procedural Graph Engine** captures sequential operational knowledge: how tools, skills, and states transition during real-world tasks.
+While MemAct handles declarative facts, the **Procedural Graph Engine** records sequential operational knowledge: how tools transition during real-world tasks.
 
 ### 3.1. Architecture & Compact Representations
 
 - **Event-Sourced Graph Log**: Stored at `~/.mini/memory/<project_hash>/pgraph.jsonl`.
 - **Dual Representation**:
   - **Mutable Graph (`src/lib/graph/storage.zig`)**: Dynamic node and edge storage used during graph mutation and event replay.
-  - **CSR/CSC Arrays (`src/lib/graph/csr.zig`)**: Compiled into **Compressed Sparse Row** and **Compressed Sparse Column** views for zero-allocation, sub-millisecond traversal.
+  - **CSR/CSC Arrays (`src/lib/graph/csr.zig`)**: Compiled into **Compressed Sparse Row** and **Compressed Sparse Column** views for zero-allocation traversal and three-color DFS cycle repair.
 
 For in-depth algorithmic and data structure specifications, refer to [Graph Engine Specification](core/graph.md).
 
-### 3.2. Online Guidance Injection
-
-During each execution turn:
-1. The engine identifies active tool nodes from the recent trajectory window ($W=3$).
-2. Extracts the **2-hop neighborhood** ($H=2$) via breadth-first search on the CSR topology.
-3. Formats connected guidance notes and common pitfall warnings into an ephemeral prompt block.
-4. Alerts the model to recommended next steps without constraining its decision space.
-
-### 3.3. Automated Transition Learning
+### 3.2. Automated Transition Learning
 
 When `MINI_MEMACT_PG_AUTO_POPULATE=1`:
-- The engine tracks pairwise tool transitions across acts.
-- If a specific tool sequence (e.g., `grep` $\to$ `file_read` $\to$ `file_edit`) occurs **3 or more times**, a directed edge is automatically committed to the procedural graph with an incremented weight.
-
----
+- `AgentLoop` tracks pairwise tool transitions across acts and records them via `pg.recordTransition(...)`.
+- If a specific tool sequence (e.g., `grep` → `file_read` → `file_edit`) occurs **3 or more times**, a directed edge is automatically committed to `pgraph.jsonl` with an incremented weight.
 

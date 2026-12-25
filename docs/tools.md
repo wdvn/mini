@@ -2,6 +2,8 @@
 
 `mini-agent` exposes **19 built-in native tool schemas** in `src/tooling/registry.zig` (when `MINI_DEFERRED_TOOLS=1`, 13 essential tools are sent upfront and 6 deferred tools are revealed on demand via `tool_search`). In addition, `glob` and `grep` remain internally dispatchable and available via `mini.*` in CodeAct mode, while omitted from exposed native schemas so the model prefers `bash` or CodeAct batching.
 
+Every tool schema receives a compile-time injected `timeout_ms` property (clamped `1000..3600000`). Model-supplied estimates are floored at `defaultMs / 2` for the tool's kind; explicit operator environment overrides (`MINI_TOOL_TIMEOUT_<KIND>_MS`, `MINI_TOOL_TIMEOUT_<TOOL>_MS`, `MINI_TOOL_TIMEOUT_DEFAULT_MS`) take precedence and bypass the floor.
+
 All tools pass through the centralized policy guard in `src/tooling/registry.zig`, which strictly enforces allowlist and blocklist rules (`MINI_TOOL_ALLOWLIST`, `MINI_TOOL_BLOCKLIST`). Business-level failures (e.g., non-zero `bash` exit codes or failed `file_edit` matches) propagate `is_error = true` to both model observations and `~/.mini/metrics.db` (`tool.ok = 0`).
 
 ---
@@ -16,7 +18,12 @@ Executes a shell command on the host system, preferring `/bin/bash -c` (falling 
     "properties": {
       "command": {
         "type": "string",
-        "description": "Shell command line to execute"
+        "description": "The exact shell command to execute. Must be a non-empty string.",
+        "minLength": 1
+      },
+      "timeout_ms": {
+        "type": "integer",
+        "description": "Optional per-call timeout in milliseconds (default 600000, clamped 1000..3600000)."
       }
     },
     "required": ["command"]
@@ -24,7 +31,7 @@ Executes a shell command on the host system, preferring `/bin/bash -c` (falling 
   ```
 - **Execution Limits**:
   - Maximum output capture: 64 KB (head-truncated if exceeded).
-  - Timeout: 120 seconds default.
+  - Timeout: 600 seconds (`600000` ms) default (overridable via `timeout_ms` or `MINI_TOOL_TIMEOUT_BASH_MS`).
 - **Safety Filters**: Blocks dangerous commands matching blacklist patterns:
   - `rm -rf /` or root filesystem deletion.
   - Fork bombs (`:(){ :|:& };:`).
@@ -33,25 +40,24 @@ Executes a shell command on the host system, preferring `/bin/bash -c` (falling 
 
 ---
 
-## 2. `file_read` *(Internal / CodeAct `mini.read`)*
-Reads content from a file with line-number indexing and pagination support.
+## 2. `file_read`
+Essential built-in tool (always exposed upfront) that reads local files natively. Text files return line-numbered content (optional `offset`/`limit`). Local image files (PNG, JPEG, GIF, WebP, sniffed by magic bytes) return native multimodal image blocks attached directly to the tool result (`function_call_output.output` array on Responses API, `tool_result.content` array on Anthropic Messages API, `role: "tool"` + `user` `image_url` on Chat Completions). Controlled by `MINI_IMAGE_INPUT_ENABLED`, `MINI_IMAGE_INPUT_MAX_PER_TURN`, and `MINI_IMAGE_INPUT_MAX_BYTES`. MCP tools returning `type: "image"` content blocks use the exact same native multimodal pipeline.
 
 - **Input Schema**:
   ```json
   {
     "type": "object",
     "properties": {
-      "path": { "type": "string", "description": "Path to file" },
-      "offset": { "type": "integer", "description": "1-indexed starting line number (default: 1)" },
-      "limit": { "type": "integer", "description": "Maximum lines to read (default: 2000, max: 2000)" }
+      "path": { "type": "string", "description": "Path to local text or image file" },
+      "offset": { "type": "integer", "description": "1-based starting line offset for text files (default: 0)" },
+      "limit": { "type": "integer", "description": "Maximum lines to read for text files (default: 2000)" }
     },
     "required": ["path"]
   }
   ```
 - **Constraints**:
-  - Maximum file size: 10 MB.
-  - Maximum lines returned per call: 2000.
-  - Binary files are automatically rejected.
+  - Maximum text file size: 10 MB; maximum lines returned per call: 2000.
+  - Supported raster images are returned as native multimodal blocks; other binary files are rejected.
 
 ---
 
@@ -144,15 +150,15 @@ Performs an outbound HTTP request using Zig's native `std.http.Client` (`src/lib
   {
     "type": "object",
     "properties": {
-      "url": { "type": "string", "description": "Fully qualified target URL" },
-      "method": { "type": "string", "enum": ["GET", "POST", "PUT", "DELETE", "HEAD"], "default": "GET" },
-      "headers": { "type": "object", "description": "HTTP request headers" },
-      "body": { "type": "string", "description": "Request body payload" }
+      "url": { "type": "string", "description": "Full URL (e.g. https://api.example.com/data)" },
+      "method": { "type": "string", "enum": ["GET", "POST", "PUT", "DELETE", "PATCH"], "description": "HTTP method (default: GET)" },
+      "headers": { "type": "object", "description": "JSON object with headers (e.g. {\"Content-Type\": \"application/json\"})" },
+      "body": { "type": "string", "description": "Request body (for POST, PUT, PATCH)" }
     },
     "required": ["url"]
   }
   ```
-- **Constraints**: Response body is capped at 30 KB. Request timeout is 30 seconds.
+- **Constraints**: Response body is capped at 30 KB by default. Per-request HTTP library default timeout is 30 seconds; enclosing tool-call deadline defaults to 120 seconds (`MINI_TOOL_TIMEOUT_HTTP_MS`).
 
 ---
 
@@ -164,7 +170,7 @@ Spawns one or more isolated child subagents to execute discrete sub-tasks.
   {
     "type": "object",
     "properties": {
-      "task": { "type": "string", "description": "Self-contained task description for subagent" }
+      "task": { "type": "string", "description": "Detailed task for subagent" }
     },
     "required": ["task"]
   }
@@ -177,7 +183,7 @@ Spawns one or more isolated child subagents to execute discrete sub-tasks.
       "tasks": {
         "type": "array",
         "items": { "type": "string" },
-        "description": "List of independent task descriptions"
+        "description": "List of tasks for parallel subagents"
       }
     },
     "required": ["tasks"]
@@ -195,9 +201,12 @@ Manages session deliverables (plans, diffs, walkthroughs, diagrams) saved to dis
   {
     "type": "object",
     "properties": {
-      "name": { "type": "string", "description": "Filename of the artifact (e.g., 'plan.md')" },
-      "content": { "type": "string", "description": "Markdown or document content" },
-      "type": { "type": "string", "description": "MIME or format type (e.g., 'markdown', 'html')" }
+      "name": { "type": "string", "description": "Artifact filename (e.g., plan.md, walkthrough.md, preview.html, diagram.svg)" },
+      "content": { "type": "string", "description": "Artifact content" },
+      "title": { "type": "string", "description": "Short title for artifact" },
+      "type": { "type": "string", "enum": ["markdown", "html", "svg", "code", "diff", "text"], "description": "Artifact type (default: markdown)" },
+      "summary": { "type": "string", "description": "Brief summary of artifact content" },
+      "user_facing": { "type": "string", "enum": ["true", "false"], "description": "true if intended for user presentation" }
     },
     "required": ["name", "content"]
   }
@@ -207,21 +216,29 @@ Manages session deliverables (plans, diffs, walkthroughs, diagrams) saved to dis
 ---
 
 ## 10. `session_diagnostics`
-Analyzes session execution logs and health telemetry.
+Diagnoses previous run issues, inspects session logs (`~/.mini/sessions/journal_<pid>.jsonl`), manages running processes, and reads aggregate telemetry from the metrics store (`~/.mini/metrics.db`, default `MINI_LEDGER_BACKEND=sqlite` with `jsonl` fallback).
 
 - **Input Schema**:
   ```json
   {
     "type": "object",
     "properties": {
-      "action": { "type": "string", "enum": ["analyze_recent", "inspect_session"] },
-      "limit": { "type": "integer", "description": "Number of recent sessions to inspect" },
-      "session_id": { "type": "string", "description": "Specific session ID to detail" }
+      "operation": {
+        "type": "string",
+        "enum": ["list", "detail", "kill", "stats"],
+        "description": "list (session list), detail (session detail by PID), kill (stop process), stats (aggregate telemetry from the metrics store)"
+      },
+      "pid": { "type": "integer", "description": "PID of mini-agent or subagent process (detail, kill)" },
+      "signal": { "type": "string", "description": "Signal for kill (default: SIGTERM or SIGKILL)" },
+      "since": { "type": "string", "description": "stats only: time window such as 7d, 24h, 90m (default: all retained history)" },
+      "model": { "type": "string", "description": "stats only: filter by model name" },
+      "tool": { "type": "string", "description": "stats only: filter by tool name" },
+      "project_hash": { "type": "integer", "description": "stats only: filter by project (fnv1a_64 of the workspace root)" }
     },
-    "required": ["action"]
+    "required": ["operation"]
   }
   ```
-- **Features**: Reads `journal_*.jsonl`, classifies errors (rate limits, context overflow, 5xx outages), computes token usage distributions, and generates latency/thinking profiles.
+- **Features**: Classifies errors (rate limits, context overflow, 5xx outages), computes latency percentiles, slowest tools, provider errors, and thinking profiles.
 
 ---
 
@@ -233,24 +250,28 @@ Discovers and inspects registered skills adhering to the Multi-Tier Skills stand
   {
     "type": "object",
     "properties": {
-      "operation": { "type": "string", "enum": ["list", "detail"], "default": "list" },
-      "name": { "type": "string", "description": "Skill identifier (required for 'detail')" },
-      "file_path": { "type": "string", "description": "Relative path to sub-resource under references/, templates/, or scripts/" }
-    }
+      "operation": { "type": "string", "enum": ["list", "search", "detail"], "description": "list, search, or detail" },
+      "name": { "type": "string", "description": "Skill or tool name (for detail)" },
+      "query": { "type": "string", "description": "Keyword to match skill names and descriptions (for search)" },
+      "limit": { "type": "integer", "description": "Max matches to return (for search, default 10)" },
+      "file_path": { "type": "string", "description": "Optional sub-path relative to skill folder (e.g. 'references/api.md', 'templates/spec.md')" }
+    },
+    "required": []
   }
   ```
 
 ---
 
 ## 12. `tool_search`
-Meta-tool for deferred tool discovery. When `MINI_DEFERRED_TOOLS=1`, non-core tool schemas are omitted from the initial system prompt to save context tokens. The model calls `tool_search` to discover tools matching specific keywords.
+Meta-tool for deferred tool discovery. When `MINI_DEFERRED_TOOLS=1`, non-essential tool schemas are omitted from the initial system prompt to save context tokens. The model calls `tool_search` to discover matching hidden built-in and MCP tools (and triggers lazy stdio MCP server discovery via `ensureServersForSearch`).
 
 - **Input Schema**:
   ```json
   {
     "type": "object",
     "properties": {
-      "query": { "type": "string", "description": "Keywords describing the capability needed" }
+      "query": { "type": "string", "description": "Tool name or keyword to match against hidden tool names and descriptions" },
+      "limit": { "type": "integer", "description": "Max matches to return (default 10)" }
     },
     "required": ["query"]
   }
@@ -259,15 +280,14 @@ Meta-tool for deferred tool discovery. When `MINI_DEFERRED_TOOLS=1`, non-core to
 ---
 
 ## 13. `compress_done`
-Collapses a finished self-contained phase out of live conversation context into a concise `[Phase Summary]`, offloading raw intermediate tool calls and outputs to disk for crash recovery.
+Runs unified Layer 3 context compaction after completing a self-contained phase: offloads older messages to disk and replaces them with a structured summary incorporating your phase note.
 
 - **Input Schema**:
   ```json
   {
     "type": "object",
     "properties": {
-      "summary": { "type": "string", "description": "One-line summary of the finished phase (what was done + key outputs/paths)" },
-      "keep_tail": { "type": "string", "description": "Optional number of most-recent messages to keep verbatim (default: 8)" }
+      "summary": { "type": "string", "description": "Concise summary of what the finished phase accomplished and key outputs/paths." }
     },
     "required": ["summary"]
   }
@@ -297,25 +317,7 @@ Full Layer 4 MemAct tool suite backed by `~/.mini/memory/<project_hash>/memory.j
 
 ---
 
-## 15. `file_read`
-Deferred built-in tool (discoverable via `tool_search`) that reads local files natively. Text files return line-numbered content (optional `offset`/`limit`). Local image files (PNG, JPEG, GIF, and other supported raster formats, sniffed by magic bytes) return native multimodal image blocks attached directly to the tool result (`function_call_output.output` array on Responses API, `tool_result.content` array on Anthropic Messages API, `role: "tool"` + `user` `image_url` on Chat Completions). Controlled by `MINI_IMAGE_INPUT_ENABLED`, `MINI_IMAGE_INPUT_MAX_PER_TURN`, and `MINI_IMAGE_INPUT_MAX_BYTES`. MCP tools returning `type: "image"` content blocks use the exact same native multimodal pipeline.
-
-- **Input Schema**:
-  ```json
-  {
-    "type": "object",
-    "properties": {
-      "path": { "type": "string", "description": "Path to local text or image file" },
-      "offset": { "type": "integer", "description": "1-based starting line offset for text files (default: 0)" },
-      "limit": { "type": "integer", "description": "Maximum lines to read for text files (default: 2000)" }
-    },
-    "required": ["path"]
-  }
-  ```
-
----
-
-## 16. `codeact`
+## 15. `codeact`
 Evaluates JavaScript synchronously in the embedded QuickJS engine with access to the full `mini.*` runtime API (`mini.read`, `mini.write`, `mini.patch`, `mini.sh`, `mini.glob`, `mini.grep`, `mini.http`, `mini.sessions`, `mini.sessionDetail`, `mini.sessionKill`, `mini.setThinking`, `mini.artifact`, `mini.skill`, `mini.memoryWrite`, `mini.memoryRecall`, `mini.memoryRead`, `mini.memoryDelete`, `mini.home`). Calling `mini.read` on a local image file returns the image summary string to JS and attaches the native image block to the CodeAct result.
 
 - **Input Schema**:
@@ -326,6 +328,10 @@ Evaluates JavaScript synchronously in the embedded QuickJS engine with access to
       "code": {
         "type": "string",
         "description": "JavaScript code to execute synchronously in the CodeAct VM. Must use console.log(...) to return outputs in the observation. Accesses the global mini.* API."
+      },
+      "timeout_ms": {
+        "type": "integer",
+        "description": "Optional per-call timeout in milliseconds for the whole script (default 600000, clamped 1000..3600000)."
       }
     },
     "required": ["code"]

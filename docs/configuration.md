@@ -40,10 +40,10 @@
 | **Environment (`.env`)** | `$MINI_ENV_FILE`, then `~/.mini/.env` (legacy) | *(not read)* | **Global only**: Workspace dotenv files are no longer loaded. Use `.agent/config.json` for project settings; shell variables take absolute precedence. |
 | **Instructions (`AGENTS.md`)** | `~/.mini/AGENTS.md` | `<workspace_root>/AGENTS.md`<br>`.agent/AGENTS.md` | **Additive / Concatenated**: All files are read and appended together into `<RULE[AGENTS.md]>` in the system prompt. |
 | **Skills Library** | `~/.mini/skills/<name>/` | `.agent/skills/<name>/` | **Override**: Skills in `.agent/skills/` with matching names completely override global skills of the same name. |
-| **Slash Commands** | `~/.mini/commands/<name>.md` | `.agent/commands/<name>.md` | **Registered**: Project commands become `/<name>` in REPL; global commands serve as defaults. |
+| **Slash Commands** | *(workspace only)* | `.agent/commands/<name>.md` | **Registered**: Project commands become `/<name>` in REPL (supports `$ARGUMENTS` and `$1`..`$9`). |
 | **MCP Servers** | `~/.mini/mcp.json` | Configured via `MINI_MCP_CONFIG` | **Direct**: Defaults to `~/.mini/mcp.json` unless overridden by environment variable or project JSON config. |
-| **Memory & Graph** | `~/.mini/memory/<hash>/` | Keyed by workspace root hash | **Isolated**: Data is stored under `~/.mini/`, but strictly partitioned by the SHA-256 hash of the workspace directory. |
-| **Checkpoints & Tasks** | `~/.mini/tasks/<task_id>/` | Bounded to `workspace_root` | **Global Store, Local Scope**: Task directories live in `~/.mini/tasks/` but store the canonical workspace path. |
+| **Memory & Graph** | `~/.mini/memory/<hash>/` | Keyed by workspace root hash | **Isolated**: Data is stored under `~/.mini/`, partitioned by the FNV-1a 64-bit hash of the workspace directory. |
+| **Checkpoints & Tasks** | `~/.mini/tasks/<project_hash>/` | `tasks.jsonl` & `<task_id>/history.jsonl` | **Global Store, Local Scope**: Task stores live under `~/.mini/tasks/<project_hash>/` partitioned by workspace root FNV-1a 64-bit hash. |
 
 ---
 
@@ -138,9 +138,9 @@ Every key in `config.json` maps 1:1 to an environment variable. The **JSON Key**
 | `OPENAI_COMPAT_API_KEY` | `openai_compat_api_key` | String | — | API key for the OpenAI-compatible endpoint. Legacy alias. |
 | `MINI_MODEL` | `mini_model` | String | `gpt-4o-mini` | Unified model identifier. Takes precedence over `OPENAI_COMPAT_MODEL`. |
 | `OPENAI_COMPAT_MODEL` | `openai_compat_model` | String | `gpt-4o-mini` | Model identifier. Legacy alias. |
-| `OPENAI_COMPAT_API_HEADER` | `openai_compat_api_header` | String | `Authorization` | HTTP header name containing the API key. |
+| `MINI_API_HEADER` / `OPENAI_COMPAT_API_HEADER` | `openai_compat_api_header` | String | `Authorization` | HTTP header name containing the API key. |
 | `MINI_PROTOCOL` | `mini_protocol`, `openai_protocol` | Enum | `auto` | Protocol mode: `auto` (auto-negotiates `/chat/completions` vs `/responses`), `chat_completions`, `responses`, `messages`, or `decisions`. |
-| `MINI_PROVIDER` | `mini_provider` | String | `generic` | Provider profile identifier (`deepseek`, `qwen`, `minimax`, `glm`, `kimi`, `xai`, `openai`, `vllm`, `agnes`, `generic`). |
+| `MINI_PROVIDER` | `mini_provider` | String | `generic` | Provider profile identifier (`deepseek`, `qwen`, `minimax`, `glm`, `kimi`, `xai`, `openai`, `vllm`, `agnes`, `openrouter`, `generic`). |
 | `OPENAI_COMPAT_PROVIDER` | `openai_compat_provider`, `openai_provider` | String | `generic` | Legacy alias for the provider profile identifier. |
 | `MINI_PROVIDER_JS` | `mini_provider_js`, `openai_compat_provider_js` | String | — | Path to a custom JavaScript provider adapter script. |
 | `MINI_USE_COMPLETION_TOKENS` | `openai_compat_use_completion_tokens` | Boolean | `0` | Set `1` to send `max_completion_tokens` instead of `max_tokens` in request payloads. |
@@ -161,6 +161,8 @@ Every key in `config.json` maps 1:1 to an environment variable. The **JSON Key**
 | `MINI_TOOL_BLOCKLIST` | `tool_blocklist` | String | — | Comma-separated list of blocked tool names. |
 | `MINI_DEFERRED_TOOLS` | `deferred_tool_loading` | Boolean | `1` | Set `0` to disable deferred tool loading via the `tool_search` meta-tool. |
 | `MINI_BUDGET_MAX_TOKENS` | `budget_max_tokens` | Integer | `10000000` | Cumulative token budget cap for an entire task. |
+| `MINI_REPEAT_COMMAND_THRESHOLD` | `repeat_command_threshold` | Integer | `3` | Repeated identical tool/command threshold before injecting a loop-guard reminder (`0` disables). |
+| `MINI_READ_ONLY_RATIO_GUARD` | `read_only_ratio_guard` | Float | `0.9` | Read-only tool ratio threshold triggering an exploration-loop reminder (`0` disables). |
 
 ### 2.3. Reasoning & Thinking Controls
 
@@ -177,41 +179,54 @@ Every key in `config.json` maps 1:1 to an environment variable. The **JSON Key**
 | `MINI_THINKING_BUDGET` | `thinking_budget_tokens` | Integer | `null` | Anthropic extended thinking token budget. Values below `1024` are ignored. |
 | `MINI_MAX_TOKENS_CONTINUE_CAP` | `max_tokens_continue_cap` | Integer | `3` | Maximum automatic continuation turns if generation is truncated by `max_tokens`. |
 
-### 2.4. MemAct Context & Memory Management
+### 2.4. MemAct, Layered Context Compaction & Memory Policy
 
 | Variable | JSON Key | Type | Default | Description |
 |---|---|---|---|---|
 | `MINI_MEMACT_ENABLED` | `memact_enabled` | Boolean | `1` | Set `0` to completely disable long-term memory retrieval and extraction. |
 | `MINI_CONTEXT_WINDOW` | `context_window` | Integer | Auto | Model context window size in tokens (auto-detected from model capabilities). |
-| `MINI_CTX_COMPACT_THRESHOLD` | `ctx_compact_threshold` | Float | `0.85` | Ratio of context window usage that triggers reactive compaction. |
+| `MINI_CTX_COMPACT_THRESHOLD` | `ctx_compact_threshold`, `compaction_trigger_ratio` | Float | `0.75` | Ratio of context window usage that triggers Layer 3 unified compaction. |
 | `MINI_CTX_SAFETY_MARGIN` | `ctx_safety_margin` | Float | `0.15` | Safety margin deducted from total context capacity. |
 | `MINI_MEMACT_TOP_K` | `memact_top_k` | Integer | `8` | Maximum relevant memory records injected into the context prompt. |
 | `MINI_MEMACT_MEMORY_BUDGET` | `memact_memory_budget` | Integer | `2000` | Maximum token allotment reserved for the retrieved memory block. |
 | `MINI_MEMACT_EXTRACT` | `memact_extract` | Enum | `async` | Long-term memory extraction mode: `async` (background task), `sync`, or `off`. Automatically skipped in single-shot mode (`-e`/`--single`) unless `--memact-extract` is passed (`--no-memact-extract` disables extraction in all modes). |
 | `MINI_MEMACT_EXPANSION` | `memact_expansion` | Boolean | `1` | Set `0` to disable dual-path BM25 query expansion during memory retrieval. |
 | `MINI_MEMORY_DIR` | `memory_dir` | Path | `~/.mini/memory` | Custom directory for persisting project memory and knowledge stores. |
-| `MINI_CLEARING_ENABLED` | `clearing_enabled` | Boolean | `1` | Enable automatic old tool-result clearing as context usage rises. |
+| `MINI_MEMORY_MAX_ENTRY_TOKENS` | — | Integer | `800` | Maximum estimated tokens per `memory_write` entry. |
+| `MINI_MEMORY_MAX_WRITES_PER_SESSION` | — | Integer | `10` | Maximum accepted `memory_write` calls per session. |
+| `MINI_MEMORY_DEDUP_SIMILARITY` | — | Float | `0.90` | Similarity threshold above which a write supersedes an existing entry instead of appending. |
+| `MINI_CLEARING_ENABLED` | `clearing_enabled` | Boolean | `0` | Layer 1 proactive old tool-result clearing. Disabled by default (emergency fallback only). |
+| `MINI_CLEARING_FALLBACK_ON_BREAKER` | `clearing_fallback_on_breaker` | Boolean | `1` | Allow Layer 1 clearing as an emergency fallback when Layer 3 fails or its circuit breaker opens. |
 | `MINI_CLEARING_TRIGGER_TOKENS` | `clearing_trigger_tokens` | Integer | `0` | Explicit token count threshold to trigger clearing (`0` uses `MINI_CLEARING_THRESHOLD_RATIO`). |
 | `MINI_CLEARING_THRESHOLD_RATIO` | — | Float | `0.55` | Fraction of `clearing_effective_window` triggering clearing when trigger tokens is `0`. |
 | `MINI_CLEARING_EFFECTIVE_WINDOW` | — | Integer | `0` | Effective window override for clearing (`0` uses resolved `context_window`). |
 | `MINI_CLEARING_KEEP_TOOL_USES` | `clearing_keep_tool_uses` | Integer | `3` | Number of most recent tool uses whose outputs are preserved untouched. |
 | `MINI_CLEARING_CLEAR_AT_LEAST` | `clearing_clear_at_least` | Integer | `5000` | Minimum tokens reclaimed before clearing runs. |
 | `MINI_CLEARING_EXCLUDE_TOOLS` | `clearing_exclude_tools` | String | `memory_write,compact` | Comma-separated tool names whose results are never cleared. |
-| `MINI_MICRO_COMPACT_ENABLED` | `micro_compact_enabled` | Boolean | `1` | Compact oversized individual tool outputs after aging across turns. |
-| `MINI_MICRO_COMPACT_TOOL_RESULT_THRESHOLD` | `micro_compact_tool_result_threshold` | Integer | `8000` | Byte threshold above which aged tool results are micro-compacted. |
-| `MINI_MICRO_COMPACT_MIN_AGE_TURNS` | `micro_compact_min_age_turns` | Integer | `3` | Minimum turn age before micro-compaction applies to a tool result. |
+| `MINI_MICRO_COMPACT_ENABLED` | `micro_compact_enabled` | Boolean | `1` | Layer 2 micro-compaction for oversized individual re-fetchable tool results. |
+| `MINI_MICRO_COMPACT_TOOL_RESULT_THRESHOLD` | `micro_compact_tool_result_threshold` | Integer | `4000` | Estimated token threshold above which aged tool results are micro-compacted. |
+| `MINI_MICRO_COMPACT_MIN_AGE_TURNS` | `micro_compact_min_age_turns` | Integer | `3` | Minimum user-turn age before micro-compaction applies to a tool result. |
+| `MINI_COMPACTION_ENABLED` | `compaction_enabled` | Boolean | `1` | Layer 3 unified summarizing compaction (primary context compression path). |
+| `MINI_COMPACT_TRIGGER_TOKENS` | `compaction_trigger_tokens` | Integer | `0` | Optional absolute token ceiling for auto-compaction (`0` = ratio only; smaller wins when both set). |
+| `MINI_COMPACTION_KEEP_RECENT_TOKENS` | `compaction_keep_recent_tokens` | Integer | `20000` | Tokens of post-boundary conversation tail kept verbatim. |
+| `MINI_COMPACTION_KEEP_RECENT_MIN_TURNS` | `compaction_keep_recent_min_turns` | Integer | `2` | Minimum number of recent turns preserved verbatim across compaction. |
+| `MINI_COMPACTION_MAX_CONSECUTIVE_FAILURES` | `compaction_max_consecutive_failures` | Integer | `3` | Consecutive failed compactions before the circuit breaker disables auto mode. |
+| `MINI_COMPACTION_CUSTOM_INSTRUCTION` | `compaction_custom_instruction` | String | `""` | Custom summarization instruction replacing the default Layer 3 prompt when non-empty. |
+| `MINI_COMPACTION_CHEAP_SUMMARIZER` | `compaction_cheap_summarizer` | Boolean | `1` | Use lower reasoning effort and compact system prompt for Layer 3 summarization. |
 
 ### 2.5. Procedural Graph (PGraph)
 
+The Procedural Graph records tool transitions in `~/.mini/memory/<project_hash>/pgraph.jsonl` and promotes frequent sequences (`N >= 3`). Online prompt guidance injection is no longer active; `h`, `w`, and `advisory` remain accepted configuration knobs.
+
 | Variable | JSON Key | Type | Default | Description |
 |---|---|---|---|---|
-| `MINI_MEMACT_PG_ENABLED` | `memact_pg_enabled` | Boolean | `1` | Set `0` to disable the Procedural Knowledge Graph engine. |
-| `MINI_MEMACT_PG_ADVISORY` | `memact_pg_advisory` | Boolean | `1` | Set `0` to silence procedural advisory and checkpoint notifications in stderr. |
-| `MINI_MEMACT_PG_H` | `memact_pg_h` | Integer | `2` | Hop distance ($H$) for extracting localized graph neighborhoods around active tools. |
-| `MINI_MEMACT_PG_W` | `memact_pg_w` | Integer | `3` | Window size ($W$) of recent trajectory acts evaluated for graph localization. |
+| `MINI_MEMACT_PG_ENABLED` | `memact_pg_enabled` | Boolean | `1` | Set `0` to disable the Procedural Knowledge Graph store. |
+| `MINI_MEMACT_PG_ADVISORY` | `memact_pg_advisory` | Boolean | `1` | Retained config knob for procedural advisory notifications. |
+| `MINI_MEMACT_PG_H` | `memact_pg_h` | Integer | `2` | Retained config knob for neighborhood hop distance ($H$). |
+| `MINI_MEMACT_PG_W` | `memact_pg_w` | Integer | `3` | Window size ($W$) of recent trajectory acts tracked in memory. |
 | `MINI_MEMACT_PG_AUTO_POPULATE` | `memact_pg_auto_populate` | Boolean | `1` | Automatically learn and persist frequent tool transitions ($N \ge 3$) across sessions. |
 
-### 2.6. Durable Tasks, Sessions & Journaling
+### 2.6. Durable Tasks, Sessions, Metrics & Per-Tool Timeouts
 
 | Variable | JSON Key | Type | Default | Description |
 |---|---|---|---|---|
@@ -219,12 +234,18 @@ Every key in `config.json` maps 1:1 to an environment variable. The **JSON Key**
 | `MINI_SESSION_FILE` | `session_file` | Path | — | Direct path to a specific session JSON file. |
 | `MINI_NO_HISTORY` | `history_enabled` | Boolean | `0` | Set via `history_enabled: false` in JSON; `1` for the env var means history persistence is disabled. |
 | `MINI_JOURNAL_KEEP` | — | Integer | `100` | Number of most recent sessions retained before automatic pruning. One `journal_<pid>.jsonl` file is one session, so this is the file cap as well. |
-| `MINI_TOOL_TIMEOUT_DEFAULT_MS` | `tool_timeout_default_ms` | Integer | `0` | Default per-tool-call timeout in ms (0 = per-kind defaults). |
-| `MINI_TOOL_TIMEOUT_BASH_MS` | — | Integer | `600000` | Bash per-call timeout in ms. |
-| `MINI_TOOL_TIMEOUT_HTTP_MS` | — | Integer | `120000` | http_request per-call timeout in ms. |
-| `MINI_TOOL_TIMEOUT_MCP_MS` | — | Integer | `300000` | MCP per-call timeout in ms. |
+| `MINI_LEDGER_BACKEND` | — | Enum | `sqlite` | Store backing `session_diagnostics` and `/stats`: `sqlite` (`~/.mini/metrics.db`) or `jsonl`. |
+| `MINI_MCP_EAGER` | — | Boolean | `0` | Set `1` to spawn stdio MCP servers eagerly at startup instead of lazily on demand. |
+| `MINI_TOOL_TIMEOUT_DEFAULT_MS` | `tool_timeout_default_ms` | Integer | `0` | Default per-tool-call timeout in ms (`0` = per-kind defaults). Operator overrides bypass the `defaultMs / 2` model-estimate floor. |
+| `MINI_TOOL_TIMEOUT_INLINE_MS` | — | Integer | `30000` | Timeout override (ms) for fast inline built-in tools (`file_*`, `memory_*`, `skills`, etc.). |
+| `MINI_TOOL_TIMEOUT_BASH_MS` | — | Integer | `600000` | `bash` per-call timeout override (ms). |
+| `MINI_TOOL_TIMEOUT_HTTP_MS` | — | Integer | `120000` | `http_request` per-call timeout override (ms). |
+| `MINI_TOOL_TIMEOUT_MCP_MS` | — | Integer | `300000` | MCP per-call timeout override (ms). |
+| `MINI_TOOL_TIMEOUT_SUBAGENT_MS` | — | Integer | `1800000` | `invoke_subagent` / `batch_invoke_subagents` per-call timeout override (ms). |
+| `MINI_TOOL_TIMEOUT_CODEACT_MS` | — | Integer | `600000` | `codeact` per-call timeout override (ms). |
+| `MINI_TOOL_TIMEOUT_<TOOL>_MS` | — | Integer | — | Per-tool timeout override (ms) for any specific tool (uppercased, `-` → `_`). |
 
-### 2.8. Vision Input (Image Attachments)
+### 2.7. Vision Input (Image Attachments)
 
 > Note: Built-in image/video generation settings (`MINI_IMAGE_GEN_*`, `MINI_VIDEO_GEN_*`, `MINI_MEDIA_OUTPUT_DIR`) were removed; extensible media generation is delegated to external MCP servers (`~/.mini/mcp.json`).
 
@@ -234,7 +255,7 @@ Every key in `config.json` maps 1:1 to an environment variable. The **JSON Key**
 | `MINI_IMAGE_INPUT_MAX_PER_TURN` | `image_input_max_per_turn` | Integer | `5` | Maximum image attachments parsed/attached in a single turn. |
 | `MINI_IMAGE_INPUT_MAX_BYTES` | `image_input_max_bytes` | Integer | `10485760` | Maximum file size for input images (default: 10 MB). |
 
-### 2.9. Observability & Lifecycle Hooks
+### 2.8. Observability & Lifecycle Hooks
 
 | Variable | JSON Key | Type | Default | Description |
 |---|---|---|---|---|
@@ -242,7 +263,7 @@ Every key in `config.json` maps 1:1 to an environment variable. The **JSON Key**
 | `MINI_HOOKS_CONFIG` | `hooks_config_path` | Path | — | Path to a structured `hooks.json` configuration file. |
 | `MINI_MCP_CONFIG` | `mcp_config` | Path | `~/.mini/mcp.json` | Path to Model Context Protocol server configuration file. |
 
-### 2.10. JSON Keys Without an Environment Variable
+### 2.9. JSON Keys Without an Environment Variable
 
 A few `config.json` fields are intentionally JSON-only, because a single environment variable cannot express them (aliases handled by a resolver, or nested provider data):
 

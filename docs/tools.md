@@ -1,6 +1,6 @@
 # Built-in Tools Reference
 
-`mini-agent` exposes **16 built-in native tool schemas** in `src/tooling/registry.zig` (when `MINI_DEFERRED_TOOLS=1`, 9 essential tools are sent upfront and 7 deferred tools are revealed on demand via `tool_search`). In addition, `file_read`, `glob`, and `grep` remain internally dispatchable and available via `mini.*` in CodeAct mode, while omitted from exposed native schemas so the model prefers `bash` or CodeAct batching.
+`mini-agent` exposes **19 built-in native tool schemas** in `src/tooling/registry.zig` (when `MINI_DEFERRED_TOOLS=1`, 13 essential tools are sent upfront and 6 deferred tools are revealed on demand via `tool_search`). In addition, `glob` and `grep` remain internally dispatchable and available via `mini.*` in CodeAct mode, while omitted from exposed native schemas so the model prefers `bash` or CodeAct batching.
 
 All tools pass through the centralized policy guard in `src/tooling/registry.zig`, which strictly enforces allowlist and blocklist rules (`MINI_TOOL_ALLOWLIST`, `MINI_TOOL_BLOCKLIST`). Business-level failures (e.g., non-zero `bash` exit codes or failed `file_edit` matches) propagate `is_error = true` to both model observations and `~/.mini/metrics.db` (`tool.ok = 0`).
 
@@ -275,20 +275,25 @@ Collapses a finished self-contained phase out of live conversation context into 
 
 ---
 
-## 14. `memory_write`
-Persists a durable semantic fact to `~/.mini/memory/<project_hash>/memory.jsonl` with deduplication, per-entry token limits, and per-session write caps.
+## 14. `memory_write`, `memory_recall`, `memory_read`, `memory_delete`
+Full Layer 4 MemAct tool suite backed by `~/.mini/memory/<project_hash>/memory.jsonl` (with aliases `memory_search` → `memory_recall`, `memory_list` → `memory_read`, `memory_forget` → `memory_delete`).
 
-- **Input Schema**:
+- **`memory_write`** — persists a durable fact with secret filtering, per-entry token cap, per-session write cap, exact-duplicate skip, near-duplicate `supersedes` dedup, optional `keywords`, and explicit `supersedes`:
   ```json
   {
     "type": "object",
     "properties": {
       "content": { "type": "string", "description": "Self-contained fact worth surviving the session" },
-      "kind": { "type": "string", "description": "Optional label: decision | constraint | failing_test | file_state" }
+      "kind": { "type": "string", "description": "Optional label: decision | constraint | failing_test | file_state | semantic | episodic | project_state" },
+      "keywords": { "type": "array", "items": { "type": "string" }, "description": "Optional retrieval keywords (up to 8)" },
+      "supersedes": { "type": "string", "description": "Optional active memory ID to supersede" }
     },
     "required": ["content"]
   }
   ```
+- **`memory_recall`** — searches active memories via BM25 ranking (with ASCII case-insensitive substring fallback) and recency decay (`query` required, optional `limit` 1..50 and `type` filter).
+- **`memory_read`** — reads a specific active memory entry by `id`, or lists active entries newest-first (optional `type`, `limit` 1..100, `offset`).
+- **`memory_delete`** — deletes an active memory entry by `id` via an event-sourced tombstone record (preserving the JSONL audit trail).
 
 ---
 
@@ -311,7 +316,7 @@ Deferred built-in tool (discoverable via `tool_search`) that reads local files n
 ---
 
 ## 16. `codeact`
-Evaluates JavaScript synchronously in the embedded QuickJS engine with access to the full `mini.*` runtime API (`mini.read`, `mini.write`, `mini.patch`, `mini.sh`, `mini.glob`, `mini.grep`, `mini.http`, `mini.sessions`, `mini.sessionDetail`, `mini.sessionKill`, `mini.setThinking`, `mini.artifact`, `mini.skill`, `mini.home`). Calling `mini.read` on a local image file returns the image summary string to JS and attaches the native image block to the CodeAct result.
+Evaluates JavaScript synchronously in the embedded QuickJS engine with access to the full `mini.*` runtime API (`mini.read`, `mini.write`, `mini.patch`, `mini.sh`, `mini.glob`, `mini.grep`, `mini.http`, `mini.sessions`, `mini.sessionDetail`, `mini.sessionKill`, `mini.setThinking`, `mini.artifact`, `mini.skill`, `mini.memoryWrite`, `mini.memoryRecall`, `mini.memoryRead`, `mini.memoryDelete`, `mini.home`). Calling `mini.read` on a local image file returns the image summary string to JS and attaches the native image block to the CodeAct result.
 
 - **Input Schema**:
   ```json

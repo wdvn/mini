@@ -45,8 +45,8 @@ MemAct organizes memories into three functional categories:
    - Takes up to `MINI_MEMACT_TOP_K` (default: 8) items within the token budget `MINI_MEMACT_MEMORY_BUDGET` (default: 2000 tokens).
    - Injects the resulting block into the system context.
 
-### 1.4. Memory Extraction Lifecycle
-- **Explicit Writes**: Models can store durable facts immediately during execution using the `memory_write` tool.
+### 1.4. Memory Lifecycle & Tools
+- **Explicit Tooling**: Models can manage durable facts via `memory_write` (with policy gating, dedup, optional `keywords`, and `supersedes`), `memory_recall` (BM25 + substring fallback + recency decay), `memory_read` (lookup by ID or newest-first list), and `memory_delete` (event-sourced tombstone deletion preserving the JSONL audit trail). All four are also exposed in CodeAct as `mini.memoryWrite`, `mini.memoryRecall`, `mini.memoryRead`, and `mini.memoryDelete`.
 - **Single-Shot Optimization**: In single-shot runs (`-e` / `--single`), end-of-turn `async` extraction is skipped automatically so headless workers exit without background teardown delays (override with `--memact-extract`; disable everywhere with `--no-memact-extract`). When extraction runs, reasoning effort is temporarily clamped to `"low"`.
 
 ---

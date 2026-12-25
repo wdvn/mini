@@ -16,7 +16,7 @@
 //!
 //! ## Core tools (always sent to API)
 //! bash, file_read, file_write, file_edit, http_request, skills, tool_search,
-//! compress_done, invoke_subagent, memory_write
+//! compress_done, invoke_subagent, memory_write, memory_recall, memory_read, memory_delete
 //! (glob, grep: internal dispatch only, not exposed to the model)
 //!
 //! ## Extended tools (sent conditionally on keyword matches)
@@ -157,6 +157,10 @@ fn fromFileOutcome(res: file_tool.ToolOutcome) ToolExecOutcome {
     return .{ .output = res.output, .is_error = res.is_error, .images = res.images };
 }
 
+fn fromMemoryOutcome(res: memory_tool.ToolOutcome) ToolExecOutcome {
+    return .{ .output = res.output, .is_error = res.is_error };
+}
+
 fn executeToolInternalDetailed(alloc: Allocator, io: std.Io, name: []const u8, input_json: []const u8) !ToolExecOutcome {
     // Built-in tool dispatch
     if (std.mem.eql(u8, name, "bash")) return fromBashOutcome(try bash_tool.executeToolWithStatus(alloc, io, input_json));
@@ -172,7 +176,10 @@ fn executeToolInternalDetailed(alloc: Allocator, io: std.Io, name: []const u8, i
     if (std.mem.eql(u8, name, "artifact_read")) return okOutcome(try artifact_tool.readTool(alloc, io, input_json));
     if (std.mem.eql(u8, name, "artifact_list")) return okOutcome(try artifact_tool.listTool(alloc, io, input_json));
     if (std.mem.eql(u8, name, "compress_done")) return okOutcome(try compress.compressDoneTool(alloc, io, input_json));
-    if (std.mem.eql(u8, name, "memory_write")) return okOutcome(try memory_tool.memoryWriteTool(alloc, io, input_json));
+    if (std.mem.eql(u8, name, "memory_write")) return fromMemoryOutcome(try memory_tool.memoryWriteWithStatus(alloc, io, input_json));
+    if (std.mem.eql(u8, name, "memory_recall")) return fromMemoryOutcome(try memory_tool.memoryRecallWithStatus(alloc, io, input_json));
+    if (std.mem.eql(u8, name, "memory_read")) return fromMemoryOutcome(try memory_tool.memoryReadWithStatus(alloc, io, input_json));
+    if (std.mem.eql(u8, name, "memory_delete")) return fromMemoryOutcome(try memory_tool.memoryDeleteWithStatus(alloc, io, input_json));
     if (std.mem.eql(u8, name, "session_diagnostics")) return okOutcome(try session_diag.executeTool(alloc, io, input_json));
     if (std.mem.eql(u8, name, "skills")) return okOutcome(try executeSkills(alloc, io, input_json));
     if (std.mem.eql(u8, name, "tool_search")) return okOutcome(try executeToolSearch(alloc, input_json));
@@ -183,6 +190,9 @@ fn executeToolInternalDetailed(alloc: Allocator, io: std.Io, name: []const u8, i
     if (std.mem.eql(u8, name, "write") or std.mem.eql(u8, name, "write_file")) return fromFileOutcome(try file_tool.writeToolWithStatus(alloc, io, input_json));
     if (std.mem.eql(u8, name, "edit") or std.mem.eql(u8, name, "edit_file")) return fromFileOutcome(try file_tool.editToolWithStatus(alloc, io, input_json));
     if (std.mem.eql(u8, name, "sh") or std.mem.eql(u8, name, "shell") or std.mem.eql(u8, name, "terminal")) return fromBashOutcome(try bash_tool.executeToolWithStatus(alloc, io, input_json));
+    if (std.mem.eql(u8, name, "memory_forget")) return fromMemoryOutcome(try memory_tool.memoryDeleteWithStatus(alloc, io, input_json));
+    if (std.mem.eql(u8, name, "memory_search")) return fromMemoryOutcome(try memory_tool.memoryRecallWithStatus(alloc, io, input_json));
+    if (std.mem.eql(u8, name, "memory_list")) return fromMemoryOutcome(try memory_tool.memoryReadWithStatus(alloc, io, input_json));
 
     // MCP fallback: names follow "server__toolname" format
     while (!g_registry_mutex.tryLock()) {}
@@ -208,7 +218,8 @@ fn executeToolInternalDetailed(alloc: Allocator, io: std.Io, name: []const u8, i
 }
 
 fn executeCodeActToolDetailed(alloc: Allocator, io: std.Io, input_json: []const u8) !ToolExecOutcome {
-    const code = json.findString(input_json, "code") orelse return error.MissingCodeArgument;
+    const code = (try json.findStringOwned(alloc, input_json, "code")) orelse return error.MissingCodeArgument;
+    defer alloc.free(code);
     const engine = try quickjs.Engine.init(alloc, io);
     defer engine.deinit();
 
@@ -446,6 +457,7 @@ pub var definitions = blk: {
             "- Network: mini.http(method, url, opts?) -> { status, body, headers }\n" ++
             "- Reasoning: mini.setThinking(\"low\"|\"medium\"|\"high\"|\"none\"|tokens)\n" ++
             "- Artifacts & Skills: mini.artifact(name, content), mini.skill(name, file_path?), mini.env(name)\n" ++
+            "- Memory (MemAct): mini.memoryWrite(content, opts?), mini.memoryRecall(query, opts?), mini.memoryRead(opts?), mini.memoryDelete(id)\n" ++
             "- Metadata & Reflection: mini.workspaceRoot, mini.sessionId, mini.home, mini.sessions(), mini.sessionDetail(pid)",
         .input_schema_json =
         \\{"type":"object","properties":{"code":{"type":"string","description":"JavaScript code to execute synchronously in the CodeAct VM. Must use console.log(...) to return outputs in the observation. Accesses the global mini.* API."},"timeout_ms":{"type":"integer","description":"Optional per-call timeout in milliseconds for the whole script."}},"required":["code"]}
@@ -509,7 +521,28 @@ pub var definitions = blk: {
         .name = "memory_write",
         .description = "Persist ONE durable fact worth surviving this session: an architecture decision and why, a binding user constraint, a failing-test pattern, or an important file path. The harness applies dedup, a per-entry token cap, and a per-session write cap. Do NOT write verbatim tool output, temporary reasoning, or anything containing credentials/keys.",
         .input_schema_json =
-        \\{"type":"object","properties":{"content":{"type":"string","description":"The fact to remember, self-contained (a future reader has no access to this conversation)."},"kind":{"type":"string","description":"Optional label: decision|constraint|failing_test|file_state."}},"required":["content"]}
+        \\{"type":"object","properties":{"content":{"type":"string","description":"The fact to remember, self-contained (a future reader has no access to this conversation)."},"kind":{"type":"string","description":"Optional label: decision|constraint|failing_test|file_state|semantic|episodic|project_state."},"keywords":{"type":"array","items":{"type":"string"},"description":"Optional retrieval keywords (up to 8)."},"supersedes":{"type":"string","description":"Optional active memory ID to supersede with this updated fact."}},"required":["content"]}
+        ,
+    },
+    .{
+        .name = "memory_recall",
+        .description = "Search active project memories stored in MemAct using BM25 ranking (with ASCII case-insensitive substring fallback) and recency decay.",
+        .input_schema_json =
+        \\{"type":"object","properties":{"query":{"type":"string","description":"Search query or keywords to match against stored memories."},"limit":{"type":"integer","description":"Maximum number of entries to return (default: memact_top_k, clamped 1..50)."},"type":{"type":"string","enum":["semantic","episodic","project_state"],"description":"Optional memory type filter."}},"required":["query"]}
+        ,
+    },
+    .{
+        .name = "memory_read",
+        .description = "Read a specific active MemAct memory entry by ID, or list active project memories newest-first with optional type filtering and pagination.",
+        .input_schema_json =
+        \\{"type":"object","properties":{"id":{"type":"string","description":"Optional memory ID (e.g. mem_...) to read full details."},"type":{"type":"string","enum":["semantic","episodic","project_state"],"description":"Optional memory type filter when listing."},"limit":{"type":"integer","description":"Maximum entries to list (default: 20, clamped 1..100)."},"offset":{"type":"integer","description":"Zero-based offset when listing newest-first (default: 0)."}},"required":[]}
+        ,
+    },
+    .{
+        .name = "memory_delete",
+        .description = "Delete an active MemAct memory entry by ID using an event-sourced tombstone record (preserves JSONL audit trail).",
+        .input_schema_json =
+        \\{"type":"object","properties":{"id":{"type":"string","description":"Active memory ID to delete."}},"required":["id"]}
         ,
     },
     .{
@@ -575,17 +608,19 @@ const core_tools = [_][]const u8{
     "file_edit",      "http_request",        "invoke_subagent",
     "batch_invoke_subagents", "skills",      "session_diagnostics",
     "artifact_write", "artifact_read",       "artifact_list",
-    "compress_done",  "memory_write",
-    "file_read",
+    "compress_done",  "memory_write",        "memory_recall",
+    "memory_read",    "memory_delete",       "file_read",
 };
 
 /// Tools always sent in deferred mode (never hidden behind tool_search).
-/// Includes context-management primitives (`invoke_subagent`, `compress_done`, `memory_write`)
+/// Includes context-management primitives (`invoke_subagent`, `compress_done`,
+/// `memory_write`, `memory_recall`, `memory_read`, `memory_delete`)
 /// and `file_read` so reading files/images never mutates the tool prefix mid-session.
 const essential_tools = [_][]const u8{
-    "bash",       "file_read", "file_write", "file_edit",
-    "http_request", "skills",   "tool_search",
+    "bash",          "file_read",     "file_write",    "file_edit",
+    "http_request",  "skills",        "tool_search",
     "compress_done", "invoke_subagent", "memory_write",
+    "memory_recall", "memory_read",   "memory_delete",
 };
 
 /// Built-in tools that are hidden until promoted.
@@ -1245,6 +1280,9 @@ pub fn normalizeToolName(name: []const u8) []const u8 {
     if (std.mem.eql(u8, name, "write") or std.mem.eql(u8, name, "write_file")) return "file_write";
     if (std.mem.eql(u8, name, "edit") or std.mem.eql(u8, name, "edit_file")) return "file_edit";
     if (std.mem.eql(u8, name, "sh") or std.mem.eql(u8, name, "shell") or std.mem.eql(u8, name, "terminal")) return "bash";
+    if (std.mem.eql(u8, name, "memory_forget")) return "memory_delete";
+    if (std.mem.eql(u8, name, "memory_search")) return "memory_recall";
+    if (std.mem.eql(u8, name, "memory_list")) return "memory_read";
     return name;
 }
 

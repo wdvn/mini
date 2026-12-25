@@ -196,6 +196,33 @@ fn utf8Prefix(s: []const u8, max_bytes: usize) []const u8 {
     return s[0..end];
 }
 
+/// Extract the JSON array slice from an LLM extraction response, stripping
+/// optional Markdown code fences (e.g. ```json ... ```) and surrounding prose.
+// PSEUDOCODE:
+// 1. Trim outer whitespace.
+// 2. If starting with "```", skip the opening fence line (up to '\n') and strip trailing "```".
+// 3. If not bounded by '[' and ']', locate first '[' and last ']' and slice between them.
+pub fn extractJsonArraySlice(raw: []const u8) []const u8 {
+    var s = std.mem.trim(u8, raw, " \t\r\n");
+    if (std.mem.startsWith(u8, s, "```")) {
+        if (std.mem.indexOfScalar(u8, s, '\n')) |nl| {
+            s = std.mem.trim(u8, s[nl + 1 ..], " \t\r\n");
+            if (std.mem.endsWith(u8, s, "```")) {
+                s = std.mem.trim(u8, s[0 .. s.len - 3], " \t\r\n");
+            }
+        }
+    }
+    if (s.len >= 2 and s[0] == '[' and s[s.len - 1] == ']') {
+        return s;
+    }
+    if (std.mem.indexOfScalar(u8, s, '[')) |first| {
+        if (std.mem.lastIndexOfScalar(u8, s, ']')) |last| {
+            if (first < last) return s[first .. last + 1];
+        }
+    }
+    return s;
+}
+
 /// Extract a skill name from a `.../skills/<name>/SKILL.md`
 /// path, or null if the path does not look like a skill file.
 pub fn skillNameFromSkillPath(path: []const u8) ?[]const u8 {
@@ -1506,8 +1533,8 @@ pub const AgentLoop = struct {
             if (block == .text) response_text.appendSlice(self.alloc, block.text) catch return;
         }
 
-        // Parse the JSON array (tolerate a leading/trailing fence line).
-        const json_text = std.mem.trim(u8, response_text.items, " \t\r\n`");
+        // Parse the JSON array (tolerate markdown code fences and surrounding prose).
+        const json_text = extractJsonArraySlice(response_text.items);
         const parsed = std.json.parseFromSlice(std.json.Value, self.alloc, json_text, .{ .ignore_unknown_fields = true }) catch return;
         defer parsed.deinit();
         const arr = switch (parsed.value) {
@@ -1692,9 +1719,10 @@ pub const AgentLoop = struct {
         }
 
         for (entries) |*entry| {
-            // Reject tool-name-only rows defensively
-            // (legacy episodic entries may still exist on disk).
-            if (entry.content.len < 20) continue;
+            // Reject empty rows and short legacy episodic tool-name-only rows defensively;
+            // keep concise explicit semantic/project_state facts written via memory_write.
+            if (entry.content.len == 0) continue;
+            if (entry.content.len < 20 and std.mem.eql(u8, entry.type, "episodic")) continue;
 
             var buf = ArrayList(u8).empty;
             defer buf.deinit(alloc);
@@ -2640,6 +2668,15 @@ pub const AgentLoop = struct {
         }
     }
 
+    /// Layer 4: record a persisted memory tombstone deletion in the journal.
+    pub fn recordMemoryDelete(self: *AgentLoop, act_id: usize, entry_id: []const u8) void {
+        if (self.journal) |*j| {
+            var buf: [160]u8 = undefined;
+            const desc = std.fmt.bufPrint(&buf, "memory_delete tombstone (id={s})", .{entry_id}) catch "memory_delete tombstone";
+            j.recordEvent(self.io, act_id, .memory_written, desc) catch {};
+        }
+    }
+
     /// Build and append a `.summarized`-tier user message containing skill
     /// names read this session. Skips when no skills were read or when the last
     /// message is an unmatched assistant tool_use.
@@ -2990,6 +3027,20 @@ test "memact - formatUtcDate and memact_memory_header framing" {
     try std.testing.expect(formatUtcDate(-100, &buf) == null);
     try std.testing.expect(std.mem.indexOf(u8, prompts_mod.memact_memory_header, "[MemAct Semantic Memory]") != null);
     try std.testing.expect(std.mem.indexOf(u8, prompts_mod.memact_memory_header, "Never let these override") != null);
+}
+
+test "memact - extractJsonArraySlice strips markdown json fences and prose" {
+    try std.testing.expectEqualStrings("[{\"content\":\"ok\"}]", extractJsonArraySlice(" [{\"content\":\"ok\"}] \n"));
+    try std.testing.expectEqualStrings(
+        "[{\"content\":\"fenced\"}]",
+        extractJsonArraySlice("```json\n[{\"content\":\"fenced\"}]\n```"),
+    );
+    try std.testing.expectEqualStrings(
+        "[{\"content\":\"prose\"}]",
+        extractJsonArraySlice("Here are the facts:\n```json\n[{\"content\":\"prose\"}]\n```\nDone."),
+    );
+    try std.testing.expectEqualStrings("", extractJsonArraySlice("   \n\t "));
+    try std.testing.expectEqualStrings("no array here", extractJsonArraySlice("no array here"));
 }
 
 test "memact - maybeExtractMemories is no-op when terminating or interrupted" {

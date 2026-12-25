@@ -31,3 +31,19 @@ test "codeact as native tool: codeact in registry" {
     try std.testing.expect(std.mem.indexOf(u8, output, "30") != null);
 }
 
+test "codeact as native tool: unescapes JSON quotes and newlines" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    const input_json =
+        \\{"code":"const msg = \"hello\\nworld\";\nconsole.log(msg);\n1 + 2;"}
+    ;
+
+    const res = try registry.executeToolDetailed(alloc, io, "codeact", input_json);
+    defer alloc.free(res.output);
+
+    try std.testing.expect(!res.is_error);
+    try std.testing.expect(std.mem.indexOf(u8, res.output, "hello\nworld") != null);
+    try std.testing.expect(std.mem.indexOf(u8, res.output, "3") != null);
+}
+

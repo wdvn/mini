@@ -41,8 +41,10 @@ pub const signals = loop.signals;
 pub const act_queue = loop.act_queue;
 
 // Parsing helpers
+pub const isCodeActLanguage = parsing.isCodeActLanguage;
 pub const extractJsCodeBlock = parsing.extractJsCodeBlock;
 pub const convertXmlToolTagsToJs = parsing.convertXmlToolTagsToJs;
+pub const extractXmlToolCallsIntoResponse = parsing.extractXmlToolCallsIntoResponse;
 pub const findJsCodeInResponse = parsing.findJsCodeInResponse;
 
 // Loop monitor helpers

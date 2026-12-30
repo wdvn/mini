@@ -194,7 +194,7 @@ fn jsMiniGlob(ctx: ?*c.JSContext, this_val: c.JSValue, argc: c_int, argv: [*c]c.
 
     if (guardAndDispatchPre(engine, ctx, "glob", pattern, "Security Policy Error: mini.glob (glob) is blocked")) |v| return v;
 
-    const base_path = if (argc >= 2 and c.JS_IsUndefined(argv[1]) == 0 and c.JS_IsNull(argv[1]) == 0)
+    const base_path = if (argc >= 2 and !c.JS_IsUndefined(argv[1]) and !c.JS_IsNull(argv[1]))
         jsStringSlice(ctx, argv[1], engine.alloc)
     else
         null;
@@ -266,7 +266,7 @@ fn jsMiniGrep(ctx: ?*c.JSContext, this_val: c.JSValue, argc: c_int, argv: [*c]c.
 
     if (guardAndDispatchPre(engine, ctx, "grep", pattern, "Security Policy Error: mini.grep (grep) is blocked")) |v| return v;
 
-    const path = if (argc >= 2 and c.JS_IsUndefined(argv[1]) == 0 and c.JS_IsNull(argv[1]) == 0)
+    const path = if (argc >= 2 and !c.JS_IsUndefined(argv[1]) and !c.JS_IsNull(argv[1]))
         jsStringSlice(ctx, argv[1], engine.alloc)
     else
         null;
@@ -301,12 +301,12 @@ fn jsMiniRead(ctx: ?*c.JSContext, this_val: c.JSValue, argc: c_int, argv: [*c]c.
     var offset: usize = 1;
     var limit: usize = 2000;
 
-    if (argc >= 2 and c.JS_IsNumber(argv[1]) != 0) {
+    if (argc >= 2 and c.JS_IsNumber(argv[1])) {
         var v: i32 = 1;
         _ = c.JS_ToInt32(ctx, &v, argv[1]);
         if (v > 0) offset = @intCast(v);
     }
-    if (argc >= 3 and c.JS_IsNumber(argv[2]) != 0) {
+    if (argc >= 3 and c.JS_IsNumber(argv[2])) {
         var v: i32 = 2000;
         _ = c.JS_ToInt32(ctx, &v, argv[2]);
         if (v > 0) limit = @intCast(v);
@@ -372,7 +372,7 @@ fn jsMiniWrite(ctx: ?*c.JSContext, this_val: c.JSValue, argc: c_int, argv: [*c]c
 
 fn makeOkResult(ctx: ?*c.JSContext, ok: bool, msg: []const u8) c.JSValue {
     const obj = c.JS_NewObject(ctx);
-    _ = c.JS_SetPropertyStr(ctx, obj, "ok", c.JS_NewBool(ctx, if (ok) 1 else 0));
+    _ = c.JS_SetPropertyStr(ctx, obj, "ok", c.JS_NewBool(ctx, ok));
     _ = c.JS_SetPropertyStr(ctx, obj, "message", c.JS_NewStringLen(ctx, msg.ptr, msg.len));
     return obj;
 }
@@ -433,7 +433,7 @@ fn jsMiniExists(ctx: ?*c.JSContext, this_val: c.JSValue, argc: c_int, argv: [*c]
 
     const cwd = std.Io.Dir.cwd();
     const exists = if (cwd.statFile(engine.io, path, .{})) |_| true else |_| false;
-    return c.JS_NewBool(ctx, if (exists) 1 else 0);
+    return c.JS_NewBool(ctx, exists);
 }
 
 // ---------------------------------------------------------------------------
@@ -455,8 +455,8 @@ fn jsMiniStat(ctx: ?*c.JSContext, this_val: c.JSValue, argc: c_int, argv: [*c]c.
 
     const obj = c.JS_NewObject(ctx);
     _ = c.JS_SetPropertyStr(ctx, obj, "size", c.JS_NewInt64(ctx, @intCast(stat_res.size)));
-    _ = c.JS_SetPropertyStr(ctx, obj, "isFile", c.JS_NewBool(ctx, if (stat_res.kind == .file) 1 else 0));
-    _ = c.JS_SetPropertyStr(ctx, obj, "isDir", c.JS_NewBool(ctx, if (stat_res.kind == .directory) 1 else 0));
+    _ = c.JS_SetPropertyStr(ctx, obj, "isFile", c.JS_NewBool(ctx, stat_res.kind == .file));
+    _ = c.JS_SetPropertyStr(ctx, obj, "isDir", c.JS_NewBool(ctx, stat_res.kind == .directory));
     _ = c.JS_SetPropertyStr(ctx, obj, "modified", c.JS_NewInt64(ctx, @as(i64, @truncate(stat_res.mtime.nanoseconds))));
     return obj;
 }
@@ -480,7 +480,7 @@ fn makeShResult(ctx: ?*c.JSContext, ok: bool, exit_code: i32, stdout: []const u8
     // 2. Populate exitCode, ok, stdout, stderr
     const obj = c.JS_NewObject(ctx);
     _ = c.JS_SetPropertyStr(ctx, obj, "exitCode", c.JS_NewInt32(ctx, exit_code));
-    _ = c.JS_SetPropertyStr(ctx, obj, "ok", c.JS_NewBool(ctx, if (ok) 1 else 0));
+    _ = c.JS_SetPropertyStr(ctx, obj, "ok", c.JS_NewBool(ctx, ok));
     _ = c.JS_SetPropertyStr(ctx, obj, "stdout", c.JS_NewStringLen(ctx, stdout.ptr, stdout.len));
     _ = c.JS_SetPropertyStr(ctx, obj, "stderr", c.JS_NewStringLen(ctx, stderr.ptr, stderr.len));
     return obj;
@@ -519,7 +519,7 @@ fn jsMiniSh(ctx: ?*c.JSContext, this_val: c.JSValue, argc: c_int, argv: [*c]c.JS
     defer engine.alloc.free(command);
 
     var timeout_ms: ?u64 = null;
-    if (argc > 1 and c.JS_IsObject(argv[1]) != 0) {
+    if (argc > 1 and c.JS_IsObject(argv[1])) {
         if (jsOptInt(ctx, argv[1], "timeout_ms")) |v| {
             if (v > 0) timeout_ms = @intCast(v);
         }
@@ -702,7 +702,7 @@ fn jsMiniJobStatus(ctx: ?*c.JSContext, this_val: c.JSValue, argc: c_int, argv: [
     const status = pm.getJobStatus(job_id) orelse return JS_NULL;
 
     const obj = c.JS_NewObject(ctx);
-    _ = c.JS_SetPropertyStr(ctx, obj, "running", c.JS_NewBool(ctx, if (status.running) 1 else 0));
+    _ = c.JS_SetPropertyStr(ctx, obj, "running", c.JS_NewBool(ctx, status.running));
     _ = c.JS_SetPropertyStr(ctx, obj, "pid", c.JS_NewInt32(ctx, status.pid));
     if (status.exit_code) |ec| {
         _ = c.JS_SetPropertyStr(ctx, obj, "exitCode", c.JS_NewInt32(ctx, ec));
@@ -723,7 +723,7 @@ fn jsMiniJobLogs(ctx: ?*c.JSContext, this_val: c.JSValue, argc: c_int, argv: [*c
     defer engine.alloc.free(job_id);
 
     var max_lines: usize = 50;
-    if (argc >= 2 and c.JS_IsNumber(argv[1]) != 0) {
+    if (argc >= 2 and c.JS_IsNumber(argv[1])) {
         var v: i32 = 50;
         _ = c.JS_ToInt32(ctx, &v, argv[1]);
         if (v > 0) max_lines = @intCast(v);
@@ -750,7 +750,7 @@ fn jsMiniJobKill(ctx: ?*c.JSContext, this_val: c.JSValue, argc: c_int, argv: [*c
     const job_id = jsStringSlice(ctx, argv[0], engine.alloc) orelse return c.JS_ThrowTypeError(ctx, "invalid jobId");
     defer engine.alloc.free(job_id);
 
-    const sig = if (argc >= 2 and c.JS_IsString(argv[1]) != 0)
+    const sig = if (argc >= 2 and c.JS_IsString(argv[1]))
         jsStringSlice(ctx, argv[1], engine.alloc)
     else
         null;
@@ -758,7 +758,7 @@ fn jsMiniJobKill(ctx: ?*c.JSContext, this_val: c.JSValue, argc: c_int, argv: [*c
 
     const pm = process_manager.getProcessManager(engine.alloc);
     const ok = pm.killJob(job_id, sig);
-    return c.JS_NewBool(ctx, if (ok) 1 else 0);
+    return c.JS_NewBool(ctx, ok);
 }
 
 // ---------------------------------------------------------------------------
@@ -770,7 +770,7 @@ fn jsMiniJobKill(ctx: ?*c.JSContext, this_val: c.JSValue, argc: c_int, argv: [*c
 fn jsOptString(ctx: ?*c.JSContext, obj: c.JSValue, key: [*:0]const u8, alloc: Allocator) ?[]u8 {
     const v = c.JS_GetPropertyStr(ctx, obj, key);
     defer c.JS_FreeValue(ctx, v);
-    if (c.JS_IsUndefined(v) != 0 or c.JS_IsNull(v) != 0) return null;
+    if (c.JS_IsUndefined(v) or c.JS_IsNull(v)) return null;
     return jsStringSlice(ctx, v, alloc);
 }
 
@@ -778,7 +778,7 @@ fn jsOptString(ctx: ?*c.JSContext, obj: c.JSValue, key: [*:0]const u8, alloc: Al
 fn jsOptInt(ctx: ?*c.JSContext, obj: c.JSValue, key: [*:0]const u8) ?i64 {
     const v = c.JS_GetPropertyStr(ctx, obj, key);
     defer c.JS_FreeValue(ctx, v);
-    if (c.JS_IsUndefined(v) != 0 or c.JS_IsNull(v) != 0) return null;
+    if (c.JS_IsUndefined(v) or c.JS_IsNull(v)) return null;
     var out: i64 = 0;
     if (c.JS_ToInt64(ctx, &out, v) != 0) return null;
     return out;
@@ -789,7 +789,7 @@ fn jsOptInt(ctx: ?*c.JSContext, obj: c.JSValue, key: [*:0]const u8) ?i64 {
 fn jsObjectToJsonString(ctx: ?*c.JSContext, obj: c.JSValue, alloc: Allocator) ?[]u8 {
     const s = c.JS_JSONStringify(ctx, obj, JS_UNDEFINED, JS_UNDEFINED);
     defer c.JS_FreeValue(ctx, s);
-    if (c.JS_IsString(s) == 0) return null;
+    if (!c.JS_IsString(s)) return null;
     return jsStringSlice(ctx, s, alloc);
 }
 
@@ -807,11 +807,11 @@ const HttpJsOptions = struct {
 
 fn parseHttpJsOptions(ctx: ?*c.JSContext, opts_val: c.JSValue, alloc: Allocator) HttpJsOptions {
     var opts = HttpJsOptions{};
-    if (c.JS_IsObject(opts_val) == 0) return opts;
+    if (!c.JS_IsObject(opts_val)) return opts;
     opts.body_opt = jsOptString(ctx, opts_val, "body", alloc);
     const hv = c.JS_GetPropertyStr(ctx, opts_val, "headers");
     defer c.JS_FreeValue(ctx, hv);
-    if (c.JS_IsObject(hv) != 0) {
+    if (c.JS_IsObject(hv)) {
         opts.headers_json_opt = jsObjectToJsonString(ctx, hv, alloc);
     }
     if (jsOptInt(ctx, opts_val, "max_body_size")) |v| {
@@ -843,7 +843,7 @@ fn makeHttpResult(ctx: ?*c.JSContext, res: *const http_lib.Response) c.JSValue {
     const obj = c.JS_NewObject(ctx);
     _ = c.JS_SetPropertyStr(ctx, obj, "status", c.JS_NewInt32(ctx, @intCast(res.status)));
     _ = c.JS_SetPropertyStr(ctx, obj, "body", c.JS_NewStringLen(ctx, res.body.ptr, res.body.len));
-    _ = c.JS_SetPropertyStr(ctx, obj, "truncated", c.JS_NewBool(ctx, if (res.truncated) 1 else 0));
+    _ = c.JS_SetPropertyStr(ctx, obj, "truncated", c.JS_NewBool(ctx, res.truncated));
     _ = c.JS_SetPropertyStr(ctx, obj, "headers", buildHttpHeadersObject(ctx, res.headers));
     return obj;
 }
@@ -1013,7 +1013,7 @@ fn jsMiniSessionKill(ctx: ?*c.JSContext, this_val: c.JSValue, argc: c_int, argv:
         return c.JS_ThrowTypeError(ctx, "pid must be an integer");
     }
 
-    const signal = if (argc >= 2 and c.JS_IsUndefined(argv[1]) == 0 and c.JS_IsNull(argv[1]) == 0)
+    const signal = if (argc >= 2 and !c.JS_IsUndefined(argv[1]) and !c.JS_IsNull(argv[1]))
         jsStringSlice(ctx, argv[1], engine.alloc)
     else
         null;
@@ -1087,28 +1087,27 @@ fn jsMiniSetThinking(ctx: ?*c.JSContext, this_val: c.JSValue, argc: c_int, argv:
     engine.renewActivity();
     if (argc < 1) return c.JS_ThrowTypeError(ctx, "mini.setThinking requires 1 argument (string level or number budget)");
 
-    if (c.JS_IsNumber(argv[0]) != 0) {
+    if (c.JS_IsNumber(argv[0])) {
         var budget: i32 = 0;
         if (c.JS_ToInt32(ctx, &budget, argv[0]) == 0) {
             setThinkingBudget(budget);
-            return c.JS_NewBool(ctx, 1);
+            return c.JS_NewBool(ctx, true);
         }
     }
 
-    if (c.JS_IsString(argv[0]) != 0) {
+    if (c.JS_IsString(argv[0])) {
         const str = jsStringSlice(ctx, argv[0], engine.alloc) orelse return c.JS_ThrowTypeError(ctx, "invalid string argument");
         defer engine.alloc.free(str);
 
         if (parseEffortString(str)) |override| {
             setPendingThinkingOverride(override);
-            return c.JS_NewBool(ctx, 1);
+            return c.JS_NewBool(ctx, true);
         }
         return c.JS_ThrowTypeError(ctx, "level must be 'low', 'medium', 'high', 'none', or a token budget number");
     }
 
     return c.JS_ThrowTypeError(ctx, "argument must be string or number");
 }
-
 
 // ---------------------------------------------------------------------------
 // mini.skill(name, file_path?)
@@ -1128,7 +1127,7 @@ fn jsMiniSkill(ctx: ?*c.JSContext, this_val: c.JSValue, argc: c_int, argv: [*c]c
         return c.JS_ThrowTypeError(ctx, "skill name must be a string");
     defer engine.alloc.free(name_slice);
 
-    const file_path_slice = if (argc >= 2 and c.JS_IsUndefined(argv[1]) == 0 and c.JS_IsNull(argv[1]) == 0)
+    const file_path_slice = if (argc >= 2 and !c.JS_IsUndefined(argv[1]) and !c.JS_IsNull(argv[1]))
         jsStringSlice(ctx, argv[1], engine.alloc)
     else
         null;
@@ -1185,13 +1184,13 @@ fn jsMiniMemoryWrite(ctx: ?*c.JSContext, this_val: c.JSValue, argc: c_int, argv:
     w.writeAll("{\"content\":") catch return JS_EXCEPTION;
     w.printJsonString(content) catch return JS_EXCEPTION;
 
-    if (argc >= 2 and c.JS_IsUndefined(argv[1]) == 0 and c.JS_IsNull(argv[1]) == 0) {
-        if (c.JS_IsString(argv[1]) != 0) {
+    if (argc >= 2 and !c.JS_IsUndefined(argv[1]) and !c.JS_IsNull(argv[1])) {
+        if (c.JS_IsString(argv[1])) {
             const kind = jsStringSlice(ctx, argv[1], engine.alloc) orelse return JS_EXCEPTION;
             defer engine.alloc.free(kind);
             w.writeAll(",\"kind\":") catch return JS_EXCEPTION;
             w.printJsonString(kind) catch return JS_EXCEPTION;
-        } else if (c.JS_IsObject(argv[1]) != 0) {
+        } else if (c.JS_IsObject(argv[1])) {
             if (jsOptString(ctx, argv[1], "kind", engine.alloc)) |kind| {
                 defer engine.alloc.free(kind);
                 w.writeAll(",\"kind\":") catch return JS_EXCEPTION;
@@ -1204,7 +1203,7 @@ fn jsMiniMemoryWrite(ctx: ?*c.JSContext, this_val: c.JSValue, argc: c_int, argv:
             }
             const kv = c.JS_GetPropertyStr(ctx, argv[1], "keywords");
             defer c.JS_FreeValue(ctx, kv);
-            if (c.JS_IsObject(kv) != 0) {
+            if (c.JS_IsObject(kv)) {
                 if (jsObjectToJsonString(ctx, kv, engine.alloc)) |kw_json| {
                     defer engine.alloc.free(kw_json);
                     w.writeAll(",\"keywords\":") catch return JS_EXCEPTION;
@@ -1263,13 +1262,13 @@ fn jsMiniMemoryRecall(ctx: ?*c.JSContext, this_val: c.JSValue, argc: c_int, argv
     w.writeAll("{\"query\":") catch return JS_EXCEPTION;
     w.printJsonString(query) catch return JS_EXCEPTION;
 
-    if (argc >= 2 and c.JS_IsUndefined(argv[1]) == 0 and c.JS_IsNull(argv[1]) == 0) {
-        if (c.JS_IsNumber(argv[1]) != 0) {
+    if (argc >= 2 and !c.JS_IsUndefined(argv[1]) and !c.JS_IsNull(argv[1])) {
+        if (c.JS_IsNumber(argv[1])) {
             var lim: i64 = 0;
             if (c.JS_ToInt64(ctx, &lim, argv[1]) == 0) {
                 w.print(",\"limit\":{d}", .{lim}) catch return JS_EXCEPTION;
             }
-        } else if (c.JS_IsObject(argv[1]) != 0) {
+        } else if (c.JS_IsObject(argv[1])) {
             if (jsOptInt(ctx, argv[1], "limit")) |lim| {
                 w.print(",\"limit\":{d}", .{lim}) catch return JS_EXCEPTION;
             }
@@ -1324,13 +1323,13 @@ fn jsMiniMemoryRead(ctx: ?*c.JSContext, this_val: c.JSValue, argc: c_int, argv: 
     w.writeByte('{') catch return JS_EXCEPTION;
     var need_comma = false;
 
-    if (argc >= 1 and c.JS_IsUndefined(argv[0]) == 0 and c.JS_IsNull(argv[0]) == 0) {
-        if (c.JS_IsString(argv[0]) != 0) {
+    if (argc >= 1 and !c.JS_IsUndefined(argv[0]) and !c.JS_IsNull(argv[0])) {
+        if (c.JS_IsString(argv[0])) {
             const id = jsStringSlice(ctx, argv[0], engine.alloc) orelse return JS_EXCEPTION;
             defer engine.alloc.free(id);
             w.writeAll("\"id\":") catch return JS_EXCEPTION;
             w.printJsonString(id) catch return JS_EXCEPTION;
-        } else if (c.JS_IsObject(argv[0]) != 0) {
+        } else if (c.JS_IsObject(argv[0])) {
             if (jsOptString(ctx, argv[0], "id", engine.alloc)) |id| {
                 defer engine.alloc.free(id);
                 w.writeAll("\"id\":") catch return JS_EXCEPTION;
